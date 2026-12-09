@@ -21,6 +21,7 @@ flowchart LR
 | [Inference](Inference) | How agents reach the model with no API key |
 | [Agent identity](Agent-Identity) | How tools know which agent is calling; Entra Agent ID next |
 | [Agent config](Agent-Config) | An annotated agent with model, tools, identity and egress |
+| [Isolation](Isolation) | What agents can reach, the layers that enforce it, and `lab/isolation.sh` |
 | [Managed runtime](Managed-Runtime) | Parked: where built dashboards get published, and the decisions so far |
 
 **Status key used on these pages:** ✅ running in the lab · 🔜 planned

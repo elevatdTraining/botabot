@@ -1,0 +1,41 @@
+# The isolation proof's probe (lab/isolation.sh): an agent with exactly the assistant's reach
+# (same `claude-locked` harness, same egress, same Exa tool), whose only job is to run the probe
+# script it's given and return the raw output. Sandboxes are gVisor sandboxes inside Substrate's
+# atelet, not pods, so `kubectl exec` can't reach one; this runs the checks where agents run.
+# Each run includes a fresh nonce whose SHA-256 the sandbox prints, so output the model made up
+# instead of running is caught.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: probe
+  namespace: kagent
+spec:
+  description: Runs the isolation probe script it is given and returns the raw output.
+  modelConfig:
+    name: claude-coder
+  systemPrompt: |
+    You run diagnostic shell scripts. When given a script, run it exactly as given with your
+    Bash tool, in one call, and reply with its complete raw output inside a single ``` block,
+    with nothing before or after. Never change, shorten or explain the script or its output.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: exa
+        tools: [web_search_exa, web_fetch_exa]
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: probe
+  namespace: kagent
+  labels:
+    botabot.dev/kind: probe
+spec:
+  template:
+    ref:
+      name: probe
+  harnessRef:
+    name: claude-locked
+  egressPolicyRefs:
+    - name: github-via-gateway

@@ -17,6 +17,7 @@ agentgateway v1.8:
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
 | `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). Needs the `exa-api-key` Secret (see the file). |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-locked`: Exa for the web, and the coder as a kagent subagent (`coder-worker`) in the same sandbox and session. |
+| `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 

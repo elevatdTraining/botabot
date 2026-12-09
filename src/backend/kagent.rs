@@ -927,13 +927,17 @@ mod tests {
         let reply: Value = resp.body_mut().read_json().unwrap();
         let task = reply.pointer("/result/task").cloned().unwrap_or(reply);
         println!("SESSION {}", task.pointer("/contextId").and_then(Value::as_str).unwrap_or("?"));
+        let mut all = String::new();
         for a in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
             for p in a.get("parts").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     println!("REPLY {t}");
+                    all.push_str(t);
                 }
             }
         }
+        // The whole reply in one piece, for scripts (lab/isolation.sh).
+        println!("REPLY-BEGIN\n{all}\nREPLY-END");
     }
 
     /// The assistant hands a coding task to its coder subagent and reports the result.
