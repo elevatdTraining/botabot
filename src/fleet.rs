@@ -654,6 +654,29 @@ impl Fleet {
         true
     }
 
+    /// What the other agents and the person said since session `ix` last did anything, for a
+    /// conversation of several agents (each has its own kagent session and sees only its own turns).
+    fn catch_up_for(&self, ix: usize, group: &[usize], cx: &App) -> Option<String> {
+        if group.len() < 2 {
+            return None;
+        }
+        let since = self.sessions[ix].read(cx).times.last().copied();
+        let mut lines = Vec::new();
+        for &other in group.iter().filter(|&&i| i != ix) {
+            let s = self.sessions[other].read(cx);
+            let agent = s.config.kagent_agent.rsplit('/').next().unwrap_or(&s.config.kagent_agent).to_owned();
+            for (entry, at) in s.transcript.iter().zip(&s.times) {
+                let (who, text) = match entry {
+                    Entry::User(t) => ("You".to_owned(), t),
+                    Entry::Assistant(t) => (agent.clone(), t),
+                    _ => continue,
+                };
+                lines.push(crate::catchup::Line { at: *at, who, text: text.clone() });
+            }
+        }
+        crate::catchup::catch_up(&lines, since, crate::catchup::CAP)
+    }
+
     /// Brings `agent` into the selected session's conversation, as a new kagent session.
     fn add_member(&mut self, agent: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
@@ -813,7 +836,11 @@ impl Fleet {
                 // Whoever was addressed stays the one you're talking to.
                 let ix = to.map_or(sel, |m| group[m]);
                 self.selected = Some(ix);
-                self.sessions[ix].update(cx, |s, cx| s.send_prompt(text, cx));
+                let sent = match self.catch_up_for(ix, &group, cx) {
+                    Some(context) => format!("{context}{text}"),
+                    None => text.clone(),
+                };
+                self.sessions[ix].update(cx, |s, cx| s.send_prompt_with(text, sent, cx));
             }
             Parsed::Add(agent) if agent.is_empty() => {
                 self.adding = true;

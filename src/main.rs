@@ -3,6 +3,7 @@
 
 mod auth;
 mod backend;
+mod catchup;
 mod commands;
 mod fleet;
 mod history;

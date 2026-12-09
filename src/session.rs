@@ -191,13 +191,19 @@ impl Session {
     }
 
     pub fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send_prompt_with(text.clone(), text, cx);
+    }
+
+    /// Sends `sent` to the agent and shows `shown` in the transcript (they differ when Botabot
+    /// adds the conversation's catch-up to the person's message).
+    pub fn send_prompt_with(&mut self, shown: String, sent: String, cx: &mut Context<Self>) {
         if !self.is_running() {
             self.start(cx);
         }
         let Some(tx) = &self.commands else { return };
-        if tx.try_send(SessionCommand::Prompt(text.clone())).is_ok() {
+        if tx.try_send(SessionCommand::Prompt(sent)).is_ok() {
             self.status = Status::Working;
-            self.push(Entry::User(text), cx);
+            self.push(Entry::User(shown), cx);
         }
     }
 
