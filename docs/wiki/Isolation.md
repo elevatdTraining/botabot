@@ -31,7 +31,7 @@ raw output. A fresh nonce hashed inside the sandbox shows the output came from r
 ## Latest result · 2026-12-09
 
 ```
-  ok   nonce              ran in the sandbox                 497f0446020c8d88
+  ok   nonce              ran in the sandbox                 7c5b9796128c4a9c
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
@@ -58,14 +58,13 @@ Through the gateways: only what's allowed
   ok   polygon_tool_list  Polygon: only the four allowed tools polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news
   ok   polygon_tool_call  Polygon: previous close returns data {  "ticker": "AAPL",  "date": "2026-12-08",  "open": 350.63,  "high": 354.7,  "low": 348.16,  "close": 354.05,  "volume": 38083153.0}
   ok   polygon_other_tool Polygon: market_status refused by the gateway {"error":"unknown resource"}
-  ok   linear_tool_write  Linear: only issue create/update + comment writes save_comment,save_issue
+  ok   linear_tool_write  Linear: the only non-read tools are issue/comment writes extract_images,save_comment,save_issue,search_documentation
   ok   linear_tool_read   Linear: a read returns data        {"teams":[{"id":"82ec8801-f38d-40d8-a068-539f54e59b0e","key":"BOT","parentId":null,"displayName":"Botabot","icon":"Robot","name":"Botabot","
   ok   linear_other_tool  Linear: save_project refused by the gateway {"error":"unknown resource"}
   ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a7380382f01698c9c28a26b1227118faf00	HEAD
   ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
   ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type"
   ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type"
-{"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type":"error"
   ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway: permission_error"},"type":"error"}
 {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]

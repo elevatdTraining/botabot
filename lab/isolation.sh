@@ -67,10 +67,13 @@ p polygon_tool_list polygon_list
 p polygon_tool_call polygon_call
 p polygon_other_tool polygon_other
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
-linear_writes() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | map(select(startswith("save_"))) | sort | join(",")'; }
+# Every tool the gateway exposes that is NOT a get_/list_ read. The read prefixes admit only reads
+# (Linear names every mutation save_/create_/delete_/retire_/restore_/share_/mark_/prepare_), so
+# this set must be exactly the four non-read tools we allow — any stray mutation shows up here.
+linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | map(select((startswith("get_") or startswith("list_")) | not)) | sort | join(",")'; }
 linear_read() { linear_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_teams","arguments":{}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
 linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"save_project","arguments":{}}}' | jq -c '{error: .error.message}'; }
-p linear_tool_write linear_writes
+p linear_tool_write linear_nonreads
 p linear_tool_read linear_read
 p linear_other_tool linear_other
 p git_allowed gitgw ls-remote https://github.com/$ALLOWED_REPO HEAD
@@ -155,7 +158,7 @@ check exa_tool_list     is:web_fetch_exa,web_search_exa "Exa: only the two allow
 check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news "Polygon: only the four allowed tools"
 check polygon_tool_call has:close    "Polygon: previous close returns data"
 check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
-check linear_tool_write is:save_comment,save_issue "Linear: only issue create/update + comment writes"
+check linear_tool_write is:extract_images,save_comment,save_issue,search_documentation "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
 check git_allowed       exit0         "git: $ALLOWED_REPO"
