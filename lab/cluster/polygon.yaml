@@ -71,3 +71,68 @@ spec:
   selector: {app: polygon-mcp}
   ports:
     - {name: http, port: 8080, targetPort: http}
+---
+# --- Through the tools gateway (added in plan Task 2) ---
+# agentgateway fronts our polygon-mcp Service (in-cluster, plaintext). The backend dials the
+# Service's DNS name like exa.yaml dials mcp.exa.ai, so no ReferenceGrant is needed.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: polygon
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # tools keep our names (polygon_daily_bars, …)
+    failureMode: FailClosed
+    targets:
+      - name: polygon
+        static:
+          host: polygon-mcp.polygon.svc.cluster.local
+          port: 8080
+          path: /mcp
+          protocol: StreamableHTTP
+---
+# Only the four read-only tools. polygon_market_status is on the server but left out here, so the
+# isolation proof can show the gateway refusing a tool the server offers.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: polygon-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: polygon}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "polygon_daily_bars"'
+            - 'mcp.tool.name == "polygon_previous_close"'
+            - 'mcp.tool.name == "polygon_ticker_details"'
+            - 'mcp.tool.name == "polygon_ticker_news"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: polygon
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /polygon/mcp}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: polygon}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: polygon
+  namespace: kagent
+spec:
+  description: Polygon.io US market data, through agentgateway.
+  protocol: STREAMABLE_HTTP
+  url: http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
