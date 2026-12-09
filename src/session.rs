@@ -270,7 +270,7 @@ impl Session {
                 _ => self.push(Entry::Assistant(text), cx),
             },
             SessionEvent::ToolUse { id, name, input } => {
-                let summary = summarize_input(&input);
+                let (name, summary) = tool_display(&name, &input);
                 self.push(Entry::Tool { id, name, summary, result: None }, cx);
             }
             SessionEvent::ToolResult { id, is_error, text } => {
@@ -349,6 +349,16 @@ impl Drop for Session {
     }
 }
 
+/// How a tool call is shown: the assistant's handoff to its coder subagent (Claude Code's `Agent`
+/// tool) is a "Coding agent" card titled with the task; anything else keeps its own name.
+pub fn tool_display(name: &str, input: &Value) -> (String, String) {
+    if name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder") {
+        let task = input.get("description").or_else(|| input.get("prompt")).and_then(Value::as_str).unwrap_or_default();
+        return ("Coding agent".to_owned(), truncate(task.lines().next().unwrap_or(task), 160));
+    }
+    (name.to_owned(), summarize_input(input))
+}
+
 /// One-line, human-friendly summary of a tool input.
 pub fn summarize_input(input: &Value) -> String {
     for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill"] {
@@ -369,5 +379,19 @@ pub fn truncate(s: &str, max: usize) -> String {
         let mut t: String = s.chars().take(max).collect();
         t.push('…');
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn subagent_call_is_a_coding_agent_card() {
+        let handoff = json!({"description": "Create and run hello.sh", "prompt": "Create the file…", "subagent_type": "coder"});
+        assert_eq!(tool_display("Agent", &handoff), ("Coding agent".to_owned(), "Create and run hello.sh".to_owned()));
+        let bash = json!({"command": "ls -la"});
+        assert_eq!(tool_display("Bash", &bash), ("Bash".to_owned(), summarize_input(&bash)));
     }
 }

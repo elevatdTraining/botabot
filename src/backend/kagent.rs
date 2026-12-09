@@ -725,6 +725,21 @@ fn push_status(status: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut H
     }
 }
 
+/// Marks, in a stream's `seen` set, a subagent handoff that hasn't answered yet.
+const SUBAGENT_OPEN: &str = "subagent-open:";
+
+/// The subagent's own report from Claude Code's hand-back text: the fixed preamble (up to "The
+/// report follows:"), the two-space indent of each line, and the `agentId:` / `<usage>` trailer
+/// removed. Text in any other shape is returned as it is.
+fn handback_report(text: &str) -> String {
+    let Some((_, report)) = text.split_once("The report follows:\n") else { return text.to_owned() };
+    let mut lines: Vec<&str> = report.lines().collect();
+    if let Some(end) = lines.iter().position(|l| l.starts_with("agentId:")) {
+        lines.truncate(end);
+    }
+    lines.iter().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_owned()
+}
+
 fn push_parts(parts: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut HashSet<String>) {
     for part in parts.and_then(Value::as_array).into_iter().flatten() {
         // Streams repeat content (status updates, then the final artifact); show it once.
@@ -744,17 +759,34 @@ fn push_parts(parts: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut Has
                 // kagent (ADK) encodes tool calls as data parts.
                 if let Some(name) = data.get("name").and_then(Value::as_str) {
                     let id = data.get("id").and_then(Value::as_str).unwrap_or(name).to_owned();
+                    // A handoff to a subagent (Claude Code's `Agent` tool) is one card. kagent
+                    // streams the subagent's own tool calls between the handoff and its answer
+                    // with nothing marking them as the subagent's, so they're folded by position.
+                    let open_key = format!("{SUBAGENT_OPEN}{id}");
+                    if name == "Agent" {
+                        if data.get("response").is_some() {
+                            seen.remove(&open_key);
+                        } else {
+                            seen.insert(open_key);
+                        }
+                    } else if seen.iter().any(|k| k.starts_with(SUBAGENT_OPEN)) {
+                        continue;
+                    }
                     if let Some(response) = data.get("response") {
                         let text = match response {
                             Value::String(s) => s.clone(),
                             // ADK wraps plain results as {"result": "..."}; MCP tools as {"content": [...]}.
+                            // Claude Code's subagent answers come as {"result": [content blocks]}.
                             other => match (other.get("result"), other.get("content")) {
                                 (Some(Value::String(r)), _) => r.clone(),
-                                (_, Some(content @ Value::Array(_))) => super::stream_json::content_text(content),
+                                (Some(content @ Value::Array(_)), _) | (_, Some(content @ Value::Array(_))) => {
+                                    super::stream_json::content_text(content)
+                                }
                                 _ => serde_json::to_string_pretty(other).unwrap_or_default(),
                             },
                         };
                         let is_error = response.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let text = if name == "Agent" { handback_report(&text) } else { text };
                         out.push(SessionEvent::ToolResult { id, is_error, text });
                     } else {
                         out.push(SessionEvent::ToolUse {
@@ -948,6 +980,27 @@ mod tests {
         for s in list_sessions(&var("BOTABOT_LIVE_KAGENT"), &var("BOTABOT_LIVE_AGENT")).unwrap() {
             println!("SESSION {} | {} turns | {:?} | last: {:?}", s.title, s.turns, s.updated, s.last_prompt);
         }
+    }
+
+    /// A handoff, as kagent 1.0.1 streamed it (recorded in the spike): one Coding agent card with
+    /// the coder's report, none of the coder's own tool calls, then the assistant's reply.
+    #[test]
+    fn subagent_stream_shows_one_card() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut seen = HashSet::new();
+        let mut events = Vec::new();
+        for line in include_str!("testdata/subagent_stream.jsonl").lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            events.extend(translate(&from_v1(&v), &shared, &mut seen, true));
+        }
+        let uses: Vec<&String> = events.iter().filter_map(|e| match e { SessionEvent::ToolUse { name, .. } => Some(name), _ => None }).collect();
+        assert_eq!(uses, ["Agent"], "only the handoff is a card");
+        let results: Vec<&String> = events.iter().filter_map(|e| match e { SessionEvent::ToolResult { text, .. } => Some(text), _ => None }).collect();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].starts_with("I created `/data/workspace/hello.sh`"), "report only: {:?}", results[0]);
+        assert!(!results[0].contains("Subagent hand-back") && !results[0].contains("agentId:") && !results[0].contains("<usage>"));
+        let text: String = events.iter().filter_map(|e| match e { SessionEvent::AssistantChunk(t) | SessionEvent::AssistantText(t) => Some(t.as_str()), _ => None }).collect();
+        assert!(text.contains("hello"), "the assistant's reply: {text}");
     }
 
     #[test]
