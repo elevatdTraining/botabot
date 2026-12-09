@@ -1,0 +1,138 @@
+# Polygon.io market data, and nothing else. Agents get the Polygon tools from the `tools`
+# agentgateway; the gateway allows only four of them and logs every call. This is our own small
+# MCP wrapper (lab/polygon-mcp/) over the Polygon REST API, not the upstream (now "Massive")
+# server — so the transport is ours, there's no startup call to a third party, and the tool
+# surface is exactly what we wrote. The key lives in this pod's env (never in a sandbox); the pod
+# reaches api.polygon.io as an ordinary workload, while sandboxes can't reach it at all.
+#
+#   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──▶ polygon-mcp ──Bearer key──▶ api.polygon.io
+#
+# The key (lab/out/polygon.env holds it bare) is loaded from the VM, never committed:
+#   kubectl -n polygon create secret generic polygon-api-key --from-file=api-key=lab/out/polygon.env
+#
+# Image built on the VM and loaded into kind (an ordinary pod, so `kind load` works):
+#   docker build -t botabot/polygon-mcp:0.1 lab/polygon-mcp && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.1
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: polygon
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: polygon-mcp
+  namespace: polygon
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: polygon-mcp}
+  template:
+    metadata:
+      labels: {app: polygon-mcp}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: polygon-mcp
+          image: botabot/polygon-mcp:0.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - name: POLYGON_API_KEY
+              valueFrom:
+                secretKeyRef: {name: polygon-api-key, key: api-key}
+          readinessProbe:
+            tcpSocket: {port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: polygon-mcp
+  namespace: polygon
+spec:
+  selector: {app: polygon-mcp}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# --- Through the tools gateway (added in plan Task 2) ---
+# agentgateway fronts our polygon-mcp Service (in-cluster, plaintext). The backend dials the
+# Service's DNS name like exa.yaml dials mcp.exa.ai, so no ReferenceGrant is needed.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: polygon
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # tools keep our names (polygon_daily_bars, …)
+    failureMode: FailClosed
+    targets:
+      - name: polygon
+        static:
+          host: polygon-mcp.polygon.svc.cluster.local
+          port: 8080
+          path: /mcp
+          protocol: StreamableHTTP
+---
+# Only the four read-only tools. polygon_market_status is on the server but left out here, so the
+# isolation proof can show the gateway refusing a tool the server offers.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: polygon-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: polygon}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "polygon_daily_bars"'
+            - 'mcp.tool.name == "polygon_previous_close"'
+            - 'mcp.tool.name == "polygon_ticker_details"'
+            - 'mcp.tool.name == "polygon_ticker_news"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: polygon
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /polygon/mcp}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: polygon}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: polygon
+  namespace: kagent
+spec:
+  description: Polygon.io US market data, through agentgateway.
+  protocol: STREAMABLE_HTTP
+  url: http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp

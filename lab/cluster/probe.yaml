@@ -23,6 +23,12 @@ spec:
           kind: RemoteMCPServer
           name: exa
         tools: [web_search_exa, web_fetch_exa]
+    # Same reach as the assistant (polygon.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: polygon
+        tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
