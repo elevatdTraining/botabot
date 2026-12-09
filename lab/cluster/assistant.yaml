@@ -35,6 +35,10 @@ spec:
     polygon_ticker_details, polygon_ticker_news). The data is delayed and limited to about 5 checks
     a minute, so ask for a few things at a time, not hundreds; if a check is rate-limited, say so.
 
+    You can create, update and comment on Linear issues with the Linear tools. Everything you create
+    is recorded as the person you're helping, so check the team and the title with them before you
+    create an issue, and be sparing with calls.
+
     If something you need isn't available (a tool, access, a file), say so plainly. Never look
     for a way around it.
   tools:
@@ -48,6 +52,11 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: linear
+        tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
     - subAgent:
         name: coder
         description: >-
