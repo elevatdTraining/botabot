@@ -8,7 +8,7 @@ agentgateway v1.8:
 | `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a Kubernetes service-account token for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
 | `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here and hold only a placeholder key. |
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
-| `coder.yaml` | A coding agent: Claude Code on the `claude-default` harness, in a gVisor sandbox (label `botabot.dev/kind=coding`). |
+| `coder.yaml` | The coding agent on `claude-locked` (label `botabot.dev/kind=coding`), with whoami and Exa; `coder-worker`, the same instructions (ConfigMap `coder-prompt`) with no MCP tools, for the assistant's subagent. |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
 | `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
 | `kagent-auth.yaml` | Multi-user: Entra sign-in checked at that gateway, each person sees only their own sessions, and nothing else can reach the controller. |
@@ -16,6 +16,7 @@ agentgateway v1.8:
 | `claude-locked.yaml` | The `claude-locked` harness: kagent's Claude Code runtime plus managed settings that deny WebSearch and WebFetch, with Python (pandas), curl and jq added (`lab/harness/`). Agents use it instead of `claude-default`. |
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
 | `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). Needs the `exa-api-key` Secret (see the file). |
+| `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-locked`: Exa for the web, and the coder as a kagent subagent (`coder-worker`) in the same sandbox and session. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 

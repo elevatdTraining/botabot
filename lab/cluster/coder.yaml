@@ -22,27 +22,22 @@ spec:
     # Claude Code appends /v1/messages itself.
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
 ---
-apiVersion: api.kagent.dev/v1alpha3
-kind: AgentTemplate
+# The coder's instructions, shared by both templates below so they can't drift apart.
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: coder
+  name: coder-prompt
   namespace: kagent
-spec:
-  description: Writes, runs and fixes code in its own sandboxed workspace.
-  modelConfig:
-    name: claude-coder
-  tools:
-    # Shows the identity this agent's tool calls carry (lab/cluster/whoami-mcp.yaml).
-    - mcp:
-        server:
-          kind: RemoteMCPServer
-          name: whoami
-  systemPrompt: |
+data:
+  prompt.md: |
     You are a careful software engineer working in a sandboxed workspace.
     Work in /data/workspace. Before changing code, read what is there; after changing it,
     run it or its tests and report what you ran and what happened. Keep changes small and
     explain them briefly. If something you need is missing (a tool, a credential, network
     access), say so instead of working around it.
+    You have no direct internet access. Search or read the public web only with the Exa tools
+    (web_search_exa, web_fetch_exa) when you have them; if you don't, say what you would look up.
+    Python 3 (with pandas), curl, jq and git are installed.
 
     GitHub: you work as the person you're helping, never as yourself. You reach GitHub only
     through the git gateway, which allows the elevatdTraining and BubbleTimeCapsule
@@ -65,6 +60,43 @@ spec:
     requests, push the branch and tell the person to open the pull request.
     If git or the gateway says GitHub isn't linked, stop and tell the person: Botabot will ask
     them to link GitHub, and they'll ask you to try again. Never look for another way in.
+---
+# The standalone coding agent (Claude Code mode): the person works with it directly.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: coder
+  namespace: kagent
+spec:
+  description: Writes, runs and fixes code in its own sandboxed workspace.
+  modelConfig:
+    name: claude-coder
+  systemPromptFrom: {name: coder-prompt, key: prompt.md}
+  tools:
+    # Shows the identity this agent's tool calls carry (lab/cluster/whoami-mcp.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: whoami
+    # Web search and page reading, only through the gateway (exa.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: exa
+        tools: [web_search_exa, web_fetch_exa]
+---
+# The same coder as the assistant's subagent (assistant.yaml). kagent's Claude runtime doesn't let
+# a subagent have MCP tools of its own yet, so this one has none; the assistant searches for it.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: coder-worker
+  namespace: kagent
+spec:
+  description: Writes, runs and fixes code; the assistant's subagent.
+  modelConfig:
+    name: claude-coder
+  systemPromptFrom: {name: coder-prompt, key: prompt.md}
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

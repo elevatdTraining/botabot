@@ -904,6 +904,42 @@ mod tests {
         }
     }
 
+    /// The assistant hands a coding task to its coder subagent and reports the result.
+    /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=kagent/assistant cargo test -- --ignored live_assistant_hands_off --nocapture`
+    #[test]
+    #[ignore]
+    fn live_assistant_hands_off() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (url, agent_ref) = (var("BOTABOT_LIVE_KAGENT"), var("BOTABOT_LIVE_AGENT"));
+        let (ns, name) = agent_ref.split_once('/').unwrap();
+        let target = Target { base: base_url(&url).to_owned(), ns: ns.into(), name: name.into() };
+        let token = bearer(&agent_ref).unwrap();
+        let prompt = "Have the coding agent write and run a Python one-liner that prints 6*7, then tell me the answer.";
+        let body = rpc("SendMessage", json!({
+            "message": {"role": "ROLE_USER", "messageId": uuid::Uuid::new_v4().to_string(), "parts": [{"text": prompt}]},
+            "configuration": {"blocking": true}}));
+        let mut resp = post(&target.endpoint(Proto::V1), &body, false, token.as_deref(), Proto::V1).unwrap();
+        let reply: Value = resp.body_mut().read_json().unwrap();
+        let task = reply.pointer("/result/task").cloned().unwrap_or(reply);
+        let mut handed_off = false;
+        let mut text = String::new();
+        for a in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
+            for p in a.get("parts").and_then(Value::as_array).into_iter().flatten() {
+                if p.pointer("/data/name").and_then(Value::as_str) == Some("Agent")
+                    && p.pointer("/data/args/subagent_type").and_then(Value::as_str) == Some("coder")
+                {
+                    handed_off = true;
+                }
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+        println!("REPLY {text}");
+        assert!(handed_off, "the assistant didn't hand the task to the coder");
+        assert!(text.contains("42"), "reply without the answer: {text}");
+    }
+
     /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=ns/name cargo test -- --ignored live_sessions`
     #[test]
     #[ignore]

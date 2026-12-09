@@ -1,5 +1,9 @@
 # Agent config
 
+> ✅ Now running: `assistant` (Exa + a `coder` subagent) and `coder`, both on the `claude-locked`
+> harness; Exa behind the `tools` gateway; `llm-guard` at the model gateway. See
+> `lab/cluster/assistant.yaml`, `exa.yaml`, `llm-guard.yaml`, `claude-locked.yaml`.
+
 One coding agent, wired for model access, tools, identity and egress. Fields are kagent 1.0
 (`api.kagent.dev/v1alpha3`) and agentgateway (`agentgateway.dev/v1alpha1`).
 ✅ = running in the lab · 🔜 = planned.

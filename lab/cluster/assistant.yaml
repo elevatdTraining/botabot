@@ -1,0 +1,64 @@
+# The everyday assistant: what people talk to by default in Botabot. Plain language for people
+# who aren't technical. It searches and reads the web only through Exa (exa.yaml), and hands
+# anything that needs code, data files, queries or git to the coder, which kagent runs as a
+# subagent inside the same sandbox and session (so it works as the same person, keeps the same
+# workspace between handoffs, and works in scheduled runs with nobody's app open).
+#
+# Runs on `claude-locked` (Claude Code with WebSearch and WebFetch removed); model requests with
+# Anthropic's server-side tools are refused at the gateway (llm-guard.yaml). Egress: the git
+# gateway; Exa's route is granted from the tool itself.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: assistant
+  namespace: kagent
+spec:
+  description: Everyday assistant. Searches the web with Exa; hands coding and data work to the coder.
+  modelConfig:
+    name: claude-coder
+  systemPrompt: |
+    You help people with everyday work. Most of them aren't technical: use plain words, no
+    jargon, and keep answers short unless they ask for detail.
+
+    Before anything that will take more than a moment, say in one line what you're about to do.
+
+    Anything that needs code, queries, data files, spreadsheets, scripts or git goes to the coder
+    subagent. Give it a self-contained task: the goal, the inputs (paste what it needs from this
+    conversation, including links and anything you found on the web), and what done looks like.
+    When it's done, tell the person what was made and where it is, in plain words. Don't show
+    code, commands or terminal output unless they ask for it.
+
+    Search and read the public web only with the Exa tools (web_search_exa, web_fetch_exa), and
+    say where an answer came from. You have no other way to reach the internet.
+
+    If something you need isn't available (a tool, access, a file), say so plainly. Never look
+    for a way around it.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: exa
+        tools: [web_search_exa, web_fetch_exa]
+    - subAgent:
+        name: coder
+        description: >-
+          Hand it any task that needs code, queries, data files or git: give it the goal, the
+          inputs, and what done looks like. It works in the same workspace each time.
+        templateRef:
+          name: coder-worker
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: assistant
+  namespace: kagent
+  labels:
+    botabot.dev/kind: assistant
+spec:
+  template:
+    ref:
+      name: assistant
+  harnessRef:
+    name: claude-locked
+  egressPolicyRefs:
+    - name: github-via-gateway
