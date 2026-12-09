@@ -13,6 +13,7 @@ agentgateway v1.8:
 | `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
 | `kagent-auth.yaml` | Multi-user: Entra sign-in checked at that gateway, each person sees only their own sessions, and nothing else can reach the controller. |
 | `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
+| `claude-locked.yaml` | The `claude-locked` harness: kagent's Claude Code runtime plus managed settings that deny WebSearch and WebFetch, with Python (pandas), curl and jq added (`lab/harness/`). Agents use it instead of `claude-default`. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 
@@ -209,3 +210,18 @@ kubectl -n kagent logs -f deploy/whoami-mcp
 
 The same pattern carries to real tools: put an in-cluster GitHub MCP server behind agentgateway,
 and "open a pull request" is the gated action.
+
+## The lab registry
+
+Substrate's `atelet` pulls runtime images itself, by digest, so images we build (like
+`lab/harness/`) go to a registry on the kind network rather than `kind load`:
+
+```sh
+docker run -d --restart=always --name kind-registry --network kind --ip 172.18.0.250 \
+  -v kind-registry:/var/lib/registry -p 127.0.0.1:5001:5000 registry:2
+docker build -t localhost:5001/botabot/claude-locked:0.1 lab/harness
+docker push localhost:5001/botabot/claude-locked:0.1
+```
+
+Refer to images as `172.18.0.250:5000/<name>@sha256:<digest>`. A private-range address makes
+atelet use plain HTTP; a hostname makes it try HTTPS, and the pull fails.

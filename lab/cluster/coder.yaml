@@ -78,7 +78,7 @@ spec:
     ref:
       name: coder
   harnessRef:
-    name: claude-default
+    name: claude-locked
   # GitHub only through the git gateway (github-access.yaml), never github.com directly.
   egressPolicyRefs:
     - name: github-via-gateway
