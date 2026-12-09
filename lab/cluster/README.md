@@ -15,6 +15,7 @@ agentgateway v1.8:
 | `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
 | `claude-locked.yaml` | The `claude-locked` harness: kagent's Claude Code runtime plus managed settings that deny WebSearch and WebFetch, with Python (pandas), curl and jq added (`lab/harness/`). Agents use it instead of `claude-default`. |
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
+| `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). Needs the `exa-api-key` Secret (see the file). |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 

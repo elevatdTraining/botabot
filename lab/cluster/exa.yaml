@@ -1,0 +1,89 @@
+# Web search and page reading through Exa, and nothing else. Agents get Exa's MCP tools from the
+# `tools` agentgateway; the gateway adds Exa's API key (the sandbox never sees it), allows only two
+# of Exa's tools, and logs every call. Anthropic's own web search is refused at the model gateway
+# (llm-guard.yaml) and removed from Claude Code (claude-locked.yaml), so this is the only way an
+# agent searches or reads the public web.
+#
+#   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──x-api-key──▶ mcp.exa.ai
+#
+# The key (lab/out/exa.env holds it bare) is loaded from the VM, never committed:
+#   kubectl -n agentgateway-system create secret generic exa-api-key --from-file=api-key=exa.env
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tools
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+      allowedRoutes:
+        namespaces: {from: Same}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: exa
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # tools keep Exa's names (web_search_exa, web_fetch_exa)
+    failureMode: FailClosed
+    targets:
+      - name: exa
+        static:
+          host: mcp.exa.ai
+          port: 443
+          path: /mcp
+          protocol: StreamableHTTP
+          policies:
+            tls: {sni: mcp.exa.ai}
+            auth:
+              secretRef: {name: exa-api-key, key: api-key}
+              location:
+                header: {name: x-api-key}
+---
+# Only search and page reading. Exa's other tools (agent_run, agent_run_status: multi-step
+# research run on Exa's side) are refused here, whatever an agent's definition lists.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: exa-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: exa}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "web_search_exa"'
+            - 'mcp.tool.name == "web_fetch_exa"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: exa
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /exa/mcp}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: exa}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: exa
+  namespace: kagent
+spec:
+  description: Exa web search and page reading, through agentgateway.
+  protocol: STREAMABLE_HTTP
+  url: http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
