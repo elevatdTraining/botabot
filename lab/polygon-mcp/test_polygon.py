@@ -70,6 +70,29 @@ def test_ticker_news_url_and_shape():
     assert got == {"news": [{"title": "Apple up", "url": "https://n/1", "published": "2026-12-01T00:00:00Z", "publisher": "Wire"}]}
 
 
+def test_previous_close_empty_results_is_readable_error():
+    # Polygon returns HTTP 200 with no results for an unknown/typo'd ticker — must not crash.
+    got = shape_response("polygon_previous_close", 200, {"ticker": "APPL", "status": "OK", "resultsCount": 0, "results": []})
+    assert "error" in got and "APPL" in got["error"]
+    assert "date" not in got
+
+
+def test_previous_close_missing_results_key_is_readable_error():
+    got = shape_response("polygon_previous_close", 200, {"ticker": "X", "status": "OK"})
+    assert "error" in got
+
+
+def test_daily_bars_empty_results_is_empty_not_crash():
+    got = shape_response("polygon_daily_bars", 200, {"status": "OK", "results": []})
+    assert got == {"bars": []}
+
+
+def test_daily_bars_row_missing_keys_does_not_crash():
+    got = shape_response("polygon_daily_bars", 200, {"status": "OK", "results": [{"t": 0}]})
+    assert got["bars"][0]["date"] == "1970-01-01"
+    assert got["bars"][0]["close"] is None
+
+
 def test_error_is_surfaced():
     got = shape_response("polygon_daily_bars", 429, {"status": "ERROR", "error": "exceeded the request limit"})
     assert "error" in got

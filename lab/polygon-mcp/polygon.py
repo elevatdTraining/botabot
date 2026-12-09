@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 
 
 def _date(ms):
+    if ms is None:
+        return None
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
@@ -40,17 +42,23 @@ def shape_response(tool, status, body):
         return {"error": f"polygon returned {status}: {msg}"}
 
     if tool == "polygon_daily_bars":
+        # Aggregates come back HTTP 200 with an empty/short results list (unknown ticker, or a range
+        # with no trading days) and an occasional row missing a field — shape it, never index hard.
         bars = [
-            {"date": _date(r["t"]), "open": r["o"], "high": r["h"], "low": r["l"], "close": r["c"], "volume": r["v"]}
+            {"date": _date(r.get("t")), "open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"), "volume": r.get("v")}
             for r in body.get("results", [])
         ]
         return {"bars": bars}
 
     if tool == "polygon_previous_close":
-        r = (body.get("results") or [{}])[0]
+        results = body.get("results") or []
+        if not results:
+            # An unknown/typo'd ticker is a 200 with no results, not an HTTP error.
+            return {"error": f"no data for {body.get('ticker') or 'that ticker'}"}
+        r = results[0]
         return {
             "ticker": body.get("ticker") or r.get("T"),
-            "date": _date(r["t"]),
+            "date": _date(r.get("t")),
             "open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"), "volume": r.get("v"),
         }
 
