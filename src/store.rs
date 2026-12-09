@@ -45,6 +45,11 @@ pub struct Settings {
     pub claude_code_mode: bool,
 }
 
+/// The kagent controller the fleet used most recently, if any.
+pub fn last_kagent_url(configs: &[SessionConfig]) -> Option<String> {
+    configs.iter().rev().map(|c| c.kagent_url.trim()).find(|u| !u.is_empty()).map(str::to_owned)
+}
+
 /// The agent a new conversation starts with.
 pub fn default_agent(claude_code_mode: bool) -> &'static str {
     if claude_code_mode { "kagent/coder" } else { "kagent/assistant" }
@@ -88,6 +93,13 @@ mod tests {
     fn old_settings_load_with_claude_code_mode_off() {
         let s: Settings = serde_json::from_str(r#"{"appearance":"system","server_url":null}"#).unwrap();
         assert!(!s.claude_code_mode);
+    }
+
+    #[test]
+    fn last_kagent_url_is_the_most_recent_nonempty() {
+        let cfg = |u: &str| SessionConfig { kagent_url: u.into(), ..Default::default() };
+        assert_eq!(last_kagent_url(&[cfg("http://a:8083"), cfg(""), cfg(" http://b:8083 "), cfg("")]), Some("http://b:8083".to_owned()));
+        assert_eq!(last_kagent_url(&[cfg("")]), None);
     }
 
     #[test]

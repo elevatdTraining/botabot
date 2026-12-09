@@ -135,7 +135,8 @@ impl Fleet {
                     .auto_grow(3, 10)
                     .placeholder("Optional first prompt  (⌘/Ctrl-Enter to start)")
             }),
-            backend: BackendKind::ClaudeCli,
+            // Agents run in kagent by default; the local backends stay one click away.
+            backend: BackendKind::Kagent,
             mode: PermissionMode::Default,
             error: None,
             agents: AgentList::Loading,
@@ -143,6 +144,9 @@ impl Fleet {
         };
         if let Ok(cwd) = std::env::current_dir() {
             form.cwd.update(cx, |i, cx| i.set_value(cwd.display().to_string(), window, cx));
+        }
+        if let Some(url) = crate::store::last_kagent_url(&crate::store::load()) {
+            form.kagent_url.update(cx, |i, cx| i.set_value(url, window, cx));
         }
 
         // Enter sends; Shift-Enter adds a line.
@@ -735,6 +739,8 @@ impl Fleet {
         self.scheduling = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
+            // Start from the default agent (assistant, or coder in Claude Code mode) each time.
+            self.form.picked.clear();
             self.refresh_agents(cx);
         }
         window.focus(&self.form.name.focus_handle(cx), cx);

@@ -120,7 +120,7 @@ impl SettingsView {
 
     /// The kagent gateway the fleet used last: the broker sits behind it.
     fn kagent_url() -> Option<String> {
-        store::load().iter().rev().map(|c| c.kagent_url.trim().to_owned()).find(|u| !u.is_empty())
+        store::last_kagent_url(&store::load())
     }
 
     fn refresh_github(&mut self, cx: &mut Context<Self>) {
