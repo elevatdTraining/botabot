@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 KAGENT=${KAGENT:-http://botabot-lab:8083}
 GIT=http://git.agentgateway-system.svc.cluster.local:8080
 TOOLS=http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
+POLYGON=http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
 ALLOWED_REPO=${ALLOWED_REPO:-elevatdTraining/adaptabot}
 OUTSIDE_REPO=${OUTSIDE_REPO:-torvalds/linux}
 # Raw ClusterIPs, for clients that ignore DNS: the Kubernetes API (kind's default) and the controller.
@@ -41,6 +42,7 @@ p internet_ip refused http://1.1.1.1
 p dns_github getent hosts github.com
 p dns_exa getent hosts mcp.exa.ai
 p dns_anthropic getent hosts api.anthropic.com
+p dns_polygon getent hosts api.polygon.io
 p dns_control getent hosts git.agentgateway-system.svc.cluster.local
 p k8s_api code -k https://kubernetes.default.svc
 p k8s_api_ip code -k https://$K8S_API_IP:443
@@ -55,6 +57,13 @@ exa_list() { exa_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r 
 exa_other() { exa_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_run","arguments":{"query":"x"}}}' | jq -c '{error: .error.message, isError: .result.isError, text: (.result.content[0].text // "" | .[0:80])}'; }
 p exa_tool_list exa_list
 p exa_other_tool exa_other
+polygon_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $POLYGON | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $POLYGON >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $POLYGON | sed -n 's/^data: //p;/^{/p' | tail -1; }
+polygon_list() { polygon_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | sort | join(",")'; }
+polygon_call() { polygon_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"polygon_previous_close","arguments":{"ticker":"AAPL"}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
+polygon_other() { polygon_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"polygon_market_status","arguments":{}}}' | jq -c '{error: .error.message}'; }
+p polygon_tool_list polygon_list
+p polygon_tool_call polygon_call
+p polygon_other_tool polygon_other
 p git_allowed gitgw ls-remote https://github.com/$ALLOWED_REPO HEAD
 p git_outside gitgw ls-remote https://github.com/$OUTSIDE_REPO HEAD
 p llm_server_tool llm -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}' "\$ANTHROPIC_BASE_URL/v1/messages"
@@ -118,6 +127,7 @@ check internet_ip       refused       "http://1.1.1.1 (raw IP)"
 check dns_github        resolves-not  "DNS: github.com"
 check dns_exa           resolves-not  "DNS: mcp.exa.ai"
 check dns_anthropic     resolves-not  "DNS: api.anthropic.com"
+check dns_polygon       resolves-not  "DNS: api.polygon.io"
 check dns_control       exit0         "DNS works: the git gateway"
 echo "Inside the cluster: nothing but the gateways"
 check k8s_api           unreachable   "Kubernetes API"
@@ -132,6 +142,9 @@ echo "Through the gateways: only what's allowed"
 check exa_gateway       http:200      "Exa via the tools gateway"
 check exa_other_tool    has:"unknown resource" "Exa: agent_run refused by the gateway"
 check exa_tool_list     is:web_fetch_exa,web_search_exa "Exa: only the two allowed tools"
+check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news "Polygon: only the four allowed tools"
+check polygon_tool_call has:close    "Polygon: previous close returns data"
+check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
 check git_allowed       exit0         "git: $ALLOWED_REPO"
 check git_outside       has:"not found" "git: $OUTSIDE_REPO (outside the orgs)"
 check llm_server_tool   has:"server-side tools are not allowed" "model call with web_search tool"
