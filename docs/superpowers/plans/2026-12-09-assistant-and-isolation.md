@@ -105,7 +105,12 @@ back before going on: the design depends on them.
 ### Task 4: Exa through the gateway
 
 **Files:**
-- Create: `lab/cluster/exa.yaml`: `Gateway` `tools` (agentgateway-system, port 8080), the Exa backend (TLS to Exa, key from Secret `exa-api-key` key `api-key`, attached as Step 1f found), `HTTPRoute` path prefix `/exa/` → Exa's MCP path, access logging; `RemoteMCPServer` `kagent/exa` with `url: http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp`, `protocol: STREAMABLE_HTTP`.
+- Create: `lab/cluster/exa.yaml`:
+  - `Gateway` `tools` (agentgateway-system, port 8080) and an `HTTPRoute` `/exa/mcp` → the backend below.
+  - An `AgentgatewayBackend` `exa` of type **`mcp`** (agentgateway's native MCP backend): one `static` target, Exa's host and MCP path from Step 1f, with TLS; the key injected by `policies.auth.credentials` (`location` as Step 1f found: header or query parameter) from Secret `exa-api-key`, key `api-key`.
+  - An `AgentgatewayPolicy` on that backend with `backend.mcp.authorization` (`action: Allow`) whose `matchExpressions` allow only `EXA_SEARCH` and `EXA_CONTENTS`, so the allow-list is enforced at the gateway, not only in kagent's template. Confirm the CEL variable for the tool name in agentgateway's docs.
+  - `RemoteMCPServer` `kagent/exa` with `url: http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp`, `protocol: STREAMABLE_HTTP`.
+  - (Next step, not now: `backend.mcp.guardrails` can reject Exa calls that mention internal hostnames.)
 - Modify: `lab/cluster/README.md` (row; loading the key: `kubectl -n agentgateway-system create secret generic exa-api-key --from-env-file=lab/out/exa.env` with `api-key=...`)
 
 **Interfaces:**
@@ -113,7 +118,7 @@ back before going on: the design depends on them.
 
 - [ ] **Step 1:** Write `exa.yaml`. Create the Secret on the VM from `lab/out/exa.env` (the person supplies the key).
 - [ ] **Step 2:** Apply.
-- [ ] **Step 3: Verify** from a throwaway pod: MCP `initialize` then `tools/list` against the `tools` gateway URL → lists Exa's tools, with no key in the request. `kubectl -n agentgateway-system logs deploy/<tools gateway proxy>` shows the call.
+- [ ] **Step 3: Verify** from a throwaway pod: MCP `initialize` then `tools/list` against the `tools` gateway URL → lists only `EXA_SEARCH` and `EXA_CONTENTS`, with no key in the request; a `tools/call` of any other Exa tool → refused by the gateway. `kubectl -n agentgateway-system logs deploy/<tools gateway proxy>` shows the call.
 - [ ] **Step 4: Commit:** `git commit -m "Lab: Exa search and page reading through the tools gateway"`.
 
 ### Task 5: The `assistant` agent
