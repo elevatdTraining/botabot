@@ -1,0 +1,95 @@
+# Creating and working on Linear issues, and nothing destructive. Agents get Linear's MCP tools
+# from the `tools` agentgateway; the gateway adds the user's Linear API key (the sandbox never
+# sees it), allows only the create/update/comment/read tools, and logs every call. Deletes, admin,
+# and project/release mutations are refused here whatever an agent's definition lists.
+#
+#   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──Bearer key──▶ mcp.linear.app
+#
+# Linear's hosted MCP accepts a personal API key as a bearer token, so this is the Exa pattern with
+# no wrapper. agentgateway's auth defaults to the Authorization header with the `Bearer ` prefix,
+# so a plain secretRef is all the backend needs.
+#
+# The key (lab/out/linear.env holds it bare) is loaded from the VM, never committed:
+#   kubectl -n agentgateway-system create secret generic linear-api-key --from-file=api-key=lab/out/linear.env
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: linear
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # tools keep Linear's names (save_issue, list_teams, ...)
+    failureMode: FailClosed
+    targets:
+      - name: linear
+        static:
+          host: mcp.linear.app
+          port: 443
+          path: /mcp
+          protocol: StreamableHTTP
+          policies:
+            tls: {sni: mcp.linear.app}
+            auth:
+              # Default location: Authorization header, `Bearer ` prefix. The key owner (the user)
+              # is who every create/comment is attributed to in Linear.
+              secretRef: {name: linear-api-key, key: api-key}
+---
+# Create, update, comment, and read only. save_issue and save_comment both create and update.
+# Every other write Linear offers — save_project / save_milestone / save_release* /
+# save_status_update / save_document / save_*_label, every delete_* / create_* / retire_* /
+# restore_* / share_* / unshare_* / prepare_*_upload / mark_notification — is refused here.
+#
+# Reads are allowed by prefix (get_/list_), not by an exact name list like exa.yaml/polygon.yaml.
+# Linear names every mutation save_/create_/delete_/retire_/restore_/share_/unshare_/mark_/prepare_,
+# so get_/list_ matches only reads — no mutation slips through today. The tradeoff: a future Linear
+# tool named get_*/list_* is admitted without review. That is bounded (reads are non-mutating and
+# only reach data this key already can read) and continuously checked — isolation.sh asserts the
+# set of exposed non-read tools is exactly {extract_images, save_comment, save_issue,
+# search_documentation}, so any new mutating tool fails the proof. A new *read* tool would be
+# auto-exposed; if that ever matters (a read with side effects, or one exposing secrets), switch
+# reads to an exact == list here.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: linear-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: linear}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name.startsWith("get_")'
+            - 'mcp.tool.name.startsWith("list_")'
+            - 'mcp.tool.name == "search_documentation"'
+            - 'mcp.tool.name == "extract_images"'
+            - 'mcp.tool.name == "save_issue"'
+            - 'mcp.tool.name == "save_comment"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: linear
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /linear/mcp}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: linear}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: linear
+  namespace: kagent
+spec:
+  description: Create, update, comment on and read Linear issues, through agentgateway.
+  protocol: STREAMABLE_HTTP
+  url: http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp

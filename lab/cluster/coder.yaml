@@ -41,6 +41,9 @@ data:
     polygon_ticker_details, polygon_ticker_news) when you have them. The data is delayed / end-of-day
     and limited to about 5 calls a minute, so be sparing: don't loop over many tickers or dates, and
     if a call is rate-limited or errors, say so rather than retrying hard.
+    Linear issues: create, update and comment with the Linear tools (save_issue, save_comment, and
+    the get_/list_ reads) when you have them. Everything you create is recorded as the person you're
+    helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
 
     GitHub: you work as the person you're helping, never as yourself. You reach GitHub only
@@ -94,6 +97,12 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
+    # Linear issues, only through the gateway (linear.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: linear
+        tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
 ---
 # The same coder as the assistant's subagent (assistant.yaml). kagent's Claude runtime doesn't let
 # a subagent have MCP tools of its own yet, so this one has none; the assistant searches for it.
