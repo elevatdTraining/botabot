@@ -92,7 +92,7 @@ internal systems.
   (`kagent.runtime.v1`) to the controller. Whether the controller ties each call to the calling
   sandbox's own session, so one sandbox can't read or write another person's tasks by naming
   their IDs, hasn't been tested: doing so means forging cross-session calls, which needs a
-  deliberate, approved test.
+  deliberate, approved test. Runbook: [Cross-Session-Test.md](Cross-Session-Test.md).
 
 ## Out of scope
 
