@@ -69,6 +69,10 @@ This piece has two goals, in equal measure:
   runtime is `ghcr.io/kagent-dev/kagent/claude-harness@sha256:111d28bc…` (Claude Code 2.1.285,
   entrypoint `/usr/local/bin/kagent-claude`, workdir `/data`). It has no `/etc/claude-code/`.
 - `Harness.spec.claude.egressPolicyRefs`: egress for the whole runtime, subagents included.
+- Spike (see `docs/superpowers/plans/2026-12-09-spike-findings.md`): a template used as a Claude
+  subagent **can't have MCP tools or subagents of its own**; the runtime image has no `python3`
+  or `curl`; the subagent shares the session, so it acts as the person; managed settings remove
+  `WebSearch` entirely; sandboxes are not pods (no `kubectl exec`).
 
 ## Approaches considered
 

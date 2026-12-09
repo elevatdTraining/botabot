@@ -6,3 +6,4 @@
 /lab/tofu/*.tfstate*
 /dist
 /.direnv
+.superpowers/
