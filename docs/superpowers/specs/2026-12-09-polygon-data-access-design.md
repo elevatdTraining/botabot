@@ -11,6 +11,12 @@ the gateway pattern we proved with Exa, so it's a fast win that also gives the b
 payoff on top of the isolation story. Market data is the same for everyone, so this needs no
 per-user identity — that harder pattern comes next, with Google Sheets.
 
+> **Note (2026-12-09):** Polygon.io rebranded to Massive.com on 2025-10-30 (same company; existing
+> keys still work, `api.polygon.io` still serves). The upstream "official" MCP server moved to
+> `massive-com/mcp_massive` and is experimental, installs from a git tag, documents no HTTP bind,
+> and calls massive.com at startup. So approach A is realized as **our own small MCP wrapper over
+> the Polygon REST API**, not a repackaging of the upstream server.
+
 ## Goals
 
 - The assistant and coder can pull US market data through a locked-down gateway tool.
@@ -45,11 +51,14 @@ per-user identity — that harder pattern comes next, with Google Sheets.
 
 ## Approaches
 
-- **A — self-host as a Streamable-HTTP service, remote target (chosen).** Run `mcp_polygon` with
-  `MCP_TRANSPORT=streamable-http` as our own Deployment, key in its env from a Secret, and point
-  an `AgentgatewayBackend` at it — the exact shape we proved for Exa. Key stays in our infra, the
-  tool allow-list is clean, the image is pinned by digest. Cost: we run and update one container
-  of experimental upstream code.
+- **A — our own small MCP wrapper, self-hosted behind the gateway (chosen).** A ~150-line
+  Python + FastMCP server exposing a handful of read-only tools over the Polygon REST API
+  (`api.polygon.io`), run as our own Deployment with the key in its env from a Secret, fronted by
+  an `AgentgatewayBackend` — the exact shape we proved for Exa. Key stays in our infra, the tool
+  surface is exactly what we write, the transport (host/port/`/mcp`) is ours to set, and there's
+  no startup call to a third party. Cost: we maintain a small service (like `llm-guard`,
+  `git-broker`). Chosen over repackaging the experimental upstream `mcp_massive` (undocumented
+  HTTP bind, git-tag install, startup call to massive.com).
 - **B — gateway launches it as a stdio subprocess (`uvx mcp_polygon`).** Rejected: needs
   `uvx`/Python in the gateway image, is the standalone config shape rather than our Kubernetes
   CRDs, and welds experimental code into the gateway process.
@@ -61,9 +70,10 @@ per-user identity — that harder pattern comes next, with Google Sheets.
 
 Mirrors `exa.yaml`, self-hosted:
 
-- **`polygon-mcp` Deployment + Service** (namespace `polygon`): runs the pinned `mcp_polygon` with
-  `MCP_TRANSPORT=streamable-http`, `POLYGON_API_KEY` from Secret `polygon-api-key`,
-  `imagePullPolicy: Never`, image built into the lab registry and referenced by digest.
+- **`polygon-mcp` Deployment + Service** (namespace `polygon`): runs our wrapper (Python + FastMCP,
+  Streamable HTTP on `0.0.0.0:8080` at `/mcp`), `POLYGON_API_KEY` from Secret `polygon-api-key`,
+  `imagePullPolicy: Never`, built on the VM and `kind`-loaded (pattern: `llm-guard`); we pin our
+  Python deps.
 - **`AgentgatewayBackend` `polygon`:** `mcp`, `prefixMode: Never`, `FailClosed`, static target →
   the `polygon-mcp` Service over StreamableHTTP. In-cluster, so plaintext — no external TLS/SNI
   (unlike Exa's remote endpoint).
@@ -79,9 +89,10 @@ Mirrors `exa.yaml`, self-hosted:
   is US market data, delayed and limited to ~5 calls/minute, so be sparing; name the allowed
   tools.
 
-**Tool allow-list** (the builder confirms the exact names against the pinned version's
-`tools/list`): price bars over time (`get_aggs` / `list_aggs`), `get_previous_close`,
-`get_ticker_details`, and ticker news. A delayed snapshot tool only if it works on the free tier.
+**Tools** (we name them): `polygon_daily_bars` (OHLC bars over a date range), `polygon_previous_close`,
+`polygon_ticker_details`, `polygon_ticker_news` — all read-only and free-tier. The server also
+exposes `polygon_market_status`, deliberately **left out** of the gateway allow-list, so the proof
+can show the gateway refusing a tool the server offers. All work on delayed/EOD data.
 
 **Isolation proof** (`lab/isolation.sh`, same style as the Exa checks):
 - `polygon_tool_list` — the gateway lists only the allowed tools.
@@ -92,10 +103,9 @@ Mirrors `exa.yaml`, self-hosted:
 
 ## What's left to the builder
 
-- The exact tool names from the pinned `mcp_polygon` version.
-- The Dockerfile for the `polygon-mcp` image (Python + the pinned package + the streamable-http
-  entrypoint).
-- Whether a delayed snapshot tool is worth including on the free tier.
+- The wrapper's code and Dockerfile (Python + FastMCP + httpx, pinned), and the exact Polygon REST
+  endpoints each tool calls.
+- The shape of each tool's response (compact JSON, not Polygon's raw payload).
 - Confirm the `polygon-mcp` pod's egress to `api.polygon.io` works in the lab.
 
 ## Demo
