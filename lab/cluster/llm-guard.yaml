@@ -1,0 +1,91 @@
+# llm-guard: the model gateway refuses Anthropic's server-side tools. agentgateway's `llm` route
+# asks llm-guard (external authorization, with the request body) about every model request
+# before it reaches Anthropic. llm-guard refuses any request that declares web search, web fetch
+# or code execution (`web_search_*`, `web_fetch_*`, `code_execution_*`): those run on Anthropic's
+# side, outside the sandbox and the gateway. Web search goes through Exa instead (exa.yaml).
+#
+# This holds whatever the agent's runtime does: Claude Code's managed settings (claude-locked.yaml)
+# already remove WebSearch, and this is the layer under it. agentgateway fails closed: if
+# llm-guard is down, or a body is too big to check, the request is refused.
+#
+# Source: lab/llm-guard/. Image built on the VM and loaded into kind (an ordinary pod, so
+# `kind load` works):  docker build -t botabot/llm-guard:0.1 lab/llm-guard && kind load docker-image --name botabot-lab botabot/llm-guard:0.1
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-guard
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-guard
+  namespace: llm-guard
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: llm-guard}
+  template:
+    metadata:
+      labels: {app: llm-guard}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: guard
+          image: botabot/llm-guard:0.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-guard
+  namespace: llm-guard
+spec:
+  selector: {app: llm-guard}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# agentgateway (agentgateway-system) may call the llm-guard Service.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-to-llm-guard
+  namespace: llm-guard
+spec:
+  from:
+    - {group: agentgateway.dev, kind: AgentgatewayPolicy, namespace: agentgateway-system}
+  to:
+    - {group: "", kind: Service, name: llm-guard}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-guard
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: anthropic}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: llm-guard, namespace: llm-guard, port: 8080}
+      failureMode: FailClosed
+      forwardBody:
+        maxSize: 33554432   # 32 MiB, Anthropic's own request limit; larger is refused
+      http:
+        allowedRequestHeaders: [content-encoding, x-forwarded-for]
