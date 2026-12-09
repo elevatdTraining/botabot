@@ -417,7 +417,8 @@ fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
                 .filter_map(|p| p.get("text").and_then(Value::as_str))
                 .collect();
             if !text.is_empty() {
-                out.push(SessionEvent::UserPrompt(text.join("\n")));
+                // Botabot sends a catch-up ahead of the prompt; show only what the person typed.
+                out.push(SessionEvent::UserPrompt(crate::catchup::strip(&text.join("\n")).to_owned()));
             }
         }
         let ids = json!({"taskId": task.get("id"), "contextId": task.get("contextId")});
@@ -430,6 +431,8 @@ fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
         let mut status = ids.clone();
         status["status"] = json!({"state": task.pointer("/status/state").cloned().unwrap_or(Value::Null)});
         out.extend(translate(&from_v1(&json!({"statusUpdate": status})), &shared, &mut seen, true));
+        // A turn that ended mid-handoff never got the answer that closes the card.
+        seen.retain(|k| !k.starts_with(SUBAGENT_OPEN));
     }
     out.retain(|e| !matches!(e, SessionEvent::SessionId(_)));
     out
@@ -846,6 +849,30 @@ mod tests {
         assert!(matches!(&entries[3], Entry::User(t) if t == "second"));
         assert!(matches!(&entries[4], Entry::Notice(t) if t == "task failed"));
         assert_eq!(entries.len(), 5);
+    }
+
+    /// A turn that ended during a handoff leaves the coding agent's card open; the next turn's
+    /// tool calls are still shown. A prompt sent with a catch-up shows as what the person typed.
+    #[test]
+    fn replay_closes_an_unanswered_handoff_and_hides_catch_up() {
+        let tasks: Vec<Value> = serde_json::from_str(r#"[
+          {"id":"t1","contextId":"c","status":{"state":"TASK_STATE_CANCELED","timestamp":"2026-12-08T19:35:00Z"},
+           "history":[{"role":"ROLE_USER","parts":[{"text":"Earlier in this conversation:\n\nYou: hi\n\n---\n\nbuild it"}]}],
+           "artifacts":[
+             {"artifactId":"a1","parts":[{"data":{"id":"h1","name":"Agent","args":{"subagent_type":"coder","description":"Build"}},
+               "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]}
+           ]},
+          {"id":"t2","contextId":"c","status":{"state":"TASK_STATE_COMPLETED","timestamp":"2026-12-08T19:40:00Z"},
+           "history":[{"role":"ROLE_USER","parts":[{"text":"again"}]}],
+           "artifacts":[
+             {"artifactId":"b1","parts":[{"data":{"id":"f2","name":"Bash","args":{"command":"ls"}},
+               "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]}
+           ]}
+        ]"#).unwrap();
+        let entries = crate::history::entries_from_events(replay_tasks(tasks), 100);
+        use crate::session::Entry;
+        assert!(matches!(&entries[0], Entry::User(t) if t == "build it"));
+        assert!(entries.iter().any(|e| matches!(e, Entry::Tool { name, .. } if name == "Bash")));
     }
 
     /// Against a real kagent: `BOTABOT_LIVE_KAGENT=http://host:8083

@@ -664,7 +664,8 @@ impl Fleet {
         if group.len() < 2 {
             return None;
         }
-        let since = self.sessions[ix].read(cx).times.last().copied();
+        let target = self.sessions[ix].read(cx);
+        let since = crate::session::last_turn(&target.transcript, &target.times);
         let mut lines = Vec::new();
         for &other in group.iter().filter(|&&i| i != ix) {
             let s = self.sessions[other].read(cx);

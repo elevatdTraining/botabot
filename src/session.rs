@@ -349,6 +349,17 @@ impl Drop for Session {
     }
 }
 
+/// When the person or the agent last said something: Botabot's own notices (started, resumed,
+/// denied) don't count, so an agent that just joined hasn't spoken yet.
+pub fn last_turn(transcript: &[Entry], times: &[std::time::SystemTime]) -> Option<std::time::SystemTime> {
+    transcript
+        .iter()
+        .zip(times)
+        .rev()
+        .find(|(e, _)| matches!(e, Entry::User(_) | Entry::Assistant(_)))
+        .map(|(_, t)| *t)
+}
+
 /// How a tool call is shown: the assistant's handoff to its coder subagent (Claude Code's `Agent`
 /// tool) is a "Coding agent" card titled with the task; anything else keeps its own name.
 pub fn tool_display(name: &str, input: &Value) -> (String, String) {
@@ -386,6 +397,15 @@ pub fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn last_turn_ignores_notices() {
+        use std::time::{Duration, SystemTime};
+        let t = |n| SystemTime::UNIX_EPOCH + Duration::from_secs(n);
+        let transcript = vec![Entry::User("hi".into()), Entry::Assistant("hello".into()), Entry::Notice("Resumed kagent session".into())];
+        assert_eq!(last_turn(&transcript, &[t(1), t(2), t(3)]), Some(t(2)));
+        assert_eq!(last_turn(&[Entry::Notice("Started kagent session".into())], &[t(5)]), None);
+    }
 
     #[test]
     fn subagent_call_is_a_coding_agent_card() {

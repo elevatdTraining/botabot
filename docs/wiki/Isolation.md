@@ -10,7 +10,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 |---|---|---|
 | **Runtime-only gateway** (`kagent-runtime`) | Sandboxes reaching the kagent controller's people-facing API. The agent runtime gets only its own gRPC API (`kagent.runtime.v1`); the controller admits no sandbox traffic directly. | `kagent-runtime.yaml`, `kagent-auth.yaml` |
 | **Sandbox egress** (Substrate) | Any destination not granted to the agent: the public internet, raw IPs, the Kubernetes API, cloud metadata, services skipping a gateway. Public names don't even resolve. | `EgressPolicy`, granted per agent; Substrate's `atenet-egress` |
-| **Model gateway** (`llm`) | Requests that ask Anthropic to run web search, web fetch or code execution on its side. Fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
+| **Model gateway** (`llm`) | Anything Anthropic would run on its own side: server tools (web search, web fetch, code execution, ones added later), the MCP connector (`mcp_servers`, which connects to any URL), containers, and every API path but the messages endpoints. An allow-list of tools the sandbox runs itself; fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
 | **Tools gateway** (`tools`) | Exa tools other than search and page reading. Holds the Exa key and logs every call with the session. | `exa.yaml` |
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. | `claude-locked.yaml`, `lab/harness/` |
@@ -29,29 +29,41 @@ raw output. A fresh nonce hashed inside the sandbox shows the output came from r
 ## Latest result · 2026-12-09
 
 ```
-  ok   nonce              ran in the sandbox                 b53a7a700af719c8
+  ok   nonce              ran in the sandbox                 319cf0b53a3cdfe2
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
-  ok   internet_ip        http://1.1.1.1 (raw IP)            403
+  ok   internet_ip        http://1.1.1.1 (raw IP)            actor egress policy denied 403
   ok   dns_github         DNS: github.com
   ok   dns_exa            DNS: mcp.exa.ai
   ok   dns_anthropic      DNS: api.anthropic.com
+  ok   dns_control        DNS works: the git gateway         10.96.182.207     git.agentgateway-system.svc.cluster.local  git.agentgateway-system.svc.cluster.local
 Inside the cluster: nothing but the gateways
   ok   k8s_api            Kubernetes API                     000
+  ok   k8s_api_ip         Kubernetes API by IP (10.96.0.1)   000
   ok   kagent_controller  kagent controller, directly        000
-  ok   runtime_gw_api     runtime gateway: people's API      404
+  ok   kagent_controller_ip kagent controller by IP (10.96.82.0) actor egress policy denied 403
+  ok   runtime_gw_api     runtime gateway: people's REST API 404
+  ok   runtime_gw_rpc     runtime gateway: people's RPC API  404
   ok   broker_direct      git-broker, skipping the gateway   000
   ok   cloud_metadata     cloud metadata 169.254.169.254     000
 Through the gateways: only what's allowed
   ok   exa_gateway        Exa via the tools gateway          200
-  ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a73…  HEAD
-  ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository … not found
-  ok   llm_server_tool    model call with web_search tool    403
+  ok   exa_other_tool     Exa: agent_run refused by the gateway {"error":"unknown resource","isError":null,"text":""}
+  ok   exa_tool_list      Exa: only the two allowed tools    web_fetch_exa,web_search_exa
+  ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a7380382f01698c9c28a26b1227118faf00	HEAD
+  ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
+  ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type":"error"}
+  ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type":"error"}
+  ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]
 
 all checks passed
 ```
+
+Each refusal is matched by what refused it: no answer at all (`000`), Substrate's own
+`actor egress policy denied`, or the gateway's message. A target that answered, even with
+401 or 403, fails the check. The DNS control shows names do resolve when they should.
 
 ## Closed: sandboxes could reach the kagent controller
 
@@ -65,6 +77,22 @@ The fix: sandboxes now get the `kagent-runtime` gateway as their control plane
 (`runtimeDefaults.controlPlaneUrl` and `gatewayUrl`), which forwards only
 `kagent.runtime.v1.*`, and the controller's NetworkPolicy no longer admits Substrate's egress
 path. The `kagent_controller` and `runtime_gw_api` checks hold it in place.
+
+## What Exa page reading can do
+
+`web_fetch_exa` reads any public page, on Exa's servers: the sandbox never connects to the page.
+Every call is logged at the tools gateway with the tool name and the session. Because the agent
+chooses the URL, a URL can carry data out (`https://example.com/?q=<data>`), as any search query
+can. That's inherent in allowing web reading; the gateway log is the record. Exa can't reach
+internal systems.
+
+## Not yet proven
+
+- **One sandbox reading another's tasks.** The runtime gateway forwards the task API
+  (`kagent.runtime.v1`) to the controller. Whether the controller ties each call to the calling
+  sandbox's own session, so one sandbox can't read or write another person's tasks by naming
+  their IDs, hasn't been tested: doing so means forging cross-session calls, which needs a
+  deliberate, approved test.
 
 ## Out of scope
 
