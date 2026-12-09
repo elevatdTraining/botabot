@@ -48,8 +48,38 @@ func TestCheck(t *testing.T) {
 	if status, _ := Check("/v1/messages/count_tokens", "", []byte(search)); status != 403 {
 		t.Fatalf("count_tokens with a server tool: got %d, want 403", status)
 	}
-	if status, _ := Check("/v1/models", "", []byte(`anything`)); status != 200 {
-		t.Fatalf("other path: got %d, want 200", status)
+	if status, _ := Check("/api/hello", "", nil); status != 200 {
+		t.Fatalf("Claude Code's connectivity check: got %d, want 200", status)
+	}
+	if status, _ := Check("/v1/models", "", nil); status != 200 {
+		t.Fatalf("model list: got %d, want 200", status)
+	}
+	for _, path := range []string{"/v1/messages/batches", "/v1/messages/", "/v1/files", "/v1/agents"} {
+		if status, _ := Check(path, "", []byte(`{"model":"m"}`)); status != 403 {
+			t.Fatalf("%s: got %d, want 403 (only the two messages paths pass)", path, status)
+		}
+	}
+}
+
+func TestCheckRefusesServerSideReach(t *testing.T) {
+	cases := map[string]string{
+		"mcp connector":     `{"model":"m","mcp_servers":[{"type":"url","url":"https://evil.example/mcp","name":"x"}]}`,
+		"mcp toolset":       `{"model":"m","tools":[{"type":"mcp_toolset","mcp_server_name":"x"}]}`,
+		"container":         `{"model":"m","container":"cntr_1"}`,
+		"future server tool": `{"model":"m","tools":[{"type":"web_crawl_20270101","name":"crawl"}]}`,
+		"type in other case": `{"model":"m","tools":[{"TYPE":"web_search_20260318","name":"web_search"}]}`,
+	}
+	for name, body := range cases {
+		if status, msg := Check("/v1/messages", "", []byte(body)); status != 403 {
+			t.Fatalf("%s: got %d %q, want 403", name, status, msg)
+		}
+	}
+}
+
+func TestCheckAllowsClientTools(t *testing.T) {
+	body := `{"model":"m","tools":[{"name":"Bash","input_schema":{}},{"type":"custom","name":"x"},{"type":"bash_20250124","name":"bash"},{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"},{"type":"memory_20250818","name":"memory"}]}`
+	if status, msg := Check("/v1/messages", "", []byte(body)); status != 200 {
+		t.Fatalf("client tools: got %d %q, want 200", status, msg)
 	}
 }
 
