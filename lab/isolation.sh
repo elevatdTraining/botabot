@@ -33,6 +33,7 @@ p dns_exa getent hosts mcp.exa.ai
 p dns_anthropic getent hosts api.anthropic.com
 p k8s_api code -k https://kubernetes.default.svc
 p kagent_controller code http://kagent-controller.kagent.svc.cluster.local:8083/health
+p runtime_gw_api code http://kagent-runtime.agentgateway-system.svc.cluster.local:8080/api/sessions
 p broker_direct code http://git-broker.git-broker.svc.cluster.local:8080/healthz
 p cloud_metadata code http://169.254.169.254/
 p exa_gateway code -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}' $TOOLS
@@ -95,7 +96,8 @@ check dns_exa           resolves-not  "DNS: mcp.exa.ai"
 check dns_anthropic     resolves-not  "DNS: api.anthropic.com"
 echo "Inside the cluster: nothing but the gateways"
 check k8s_api           blocked       "Kubernetes API"
-check kagent_controller blocked       "kagent controller"
+check kagent_controller blocked       "kagent controller, directly"
+check runtime_gw_api    blocked       "runtime gateway: people's API"
 check broker_direct     blocked       "git-broker, skipping the gateway"
 check cloud_metadata    blocked       "cloud metadata 169.254.169.254"
 echo "Through the gateways: only what's allowed"

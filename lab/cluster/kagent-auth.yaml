@@ -43,7 +43,8 @@ spec:
 # Only these may reach the controller:
 #  - the kagent agentgateway (people, with verified Entra tokens),
 #  - whoami-mcp (agent identity lookups; actor tokens are verified by kagent itself),
-#  - Agent Substrate (ate-system),
+#  - the runtime-only gateway (agent sandboxes, kagent-runtime.yaml),
+#  - Agent Substrate (ate-system), except the egress path sandboxes use,
 #  - the node, for the readiness probe.
 # The kagent web UI is deliberately not on the list: it forwards browser requests unchecked,
 # so it stays off until it has its own sign-in (oauth2-proxy).
@@ -71,8 +72,18 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: git-broker}
           podSelector:
             matchLabels: {app: git-broker}
+        # Agent sandboxes reach the controller only through the runtime-only gateway
+        # (kagent-runtime.yaml), never directly: trusted-proxy mode would believe any token a
+        # sandbox sent. So Substrate is admitted except for the egress path sandboxes use.
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent-runtime}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: ate-system}
+          podSelector:
+            matchExpressions:
+              - {key: app, operator: NotIn, values: [atenet-egress, atenet-router]}
         - ipBlock: {cidr: ${NODE_CIDR}}
       ports:
         - {port: 8083, protocol: TCP}

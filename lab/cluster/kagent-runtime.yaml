@@ -1,0 +1,53 @@
+# The only way agent sandboxes reach the kagent controller: a gateway that forwards just the
+# runtime's own gRPC API (kagent.runtime.v1: task store, bootstrap) and nothing else.
+#
+# Why: the agent runtime inside each sandbox must talk to the controller, but the controller
+# serves everything on one port, including the people-facing API, and in trusted-proxy mode it
+# believes any token it's given (kagent 1.0.1 has no mode that checks tokens itself). So
+# sandboxes get this door instead of the controller, and the controller's NetworkPolicy
+# (kagent-auth.yaml) no longer admits Substrate's egress path. lab/isolation.sh checks both.
+#
+#   sandbox ──▶ Substrate egress ──▶ agentgateway "kagent-runtime" ──/kagent.runtime.v1.*──▶ controller
+#
+# kagent hands sandboxes this address as their control plane:
+#   helm upgrade kagent … --reuse-values \
+#     --set config.runtimeDefaults.controlPlaneUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: kagent-runtime
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+      allowedRoutes:
+        namespaces: {from: Same}
+        kinds: [{kind: GRPCRoute}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: kagent-runtime
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: kagent-runtime
+  rules:
+    - matches:
+        - method: {type: RegularExpression, service: 'kagent\.runtime\.v1\..+'}
+      backendRefs:
+        - {kind: Service, name: kagent-controller, namespace: kagent, port: 8083}
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-runtime-to-kagent-controller
+  namespace: kagent
+spec:
+  from:
+    - {group: gateway.networking.k8s.io, kind: GRPCRoute, namespace: agentgateway-system}
+  to:
+    - {group: "", kind: Service, name: kagent-controller}

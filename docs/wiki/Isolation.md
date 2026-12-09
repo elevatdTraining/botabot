@@ -8,6 +8,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 
 | Layer | What it stops | Where |
 |---|---|---|
+| **Runtime-only gateway** (`kagent-runtime`) | Sandboxes reaching the kagent controller's people-facing API. The agent runtime gets only its own gRPC API (`kagent.runtime.v1`); the controller admits no sandbox traffic directly. | `kagent-runtime.yaml`, `kagent-auth.yaml` |
 | **Sandbox egress** (Substrate) | Any destination not granted to the agent: the public internet, raw IPs, the Kubernetes API, cloud metadata, services skipping a gateway. Public names don't even resolve. | `EgressPolicy`, granted per agent; Substrate's `atenet-egress` |
 | **Model gateway** (`llm`) | Requests that ask Anthropic to run web search, web fetch or code execution on its side. Fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
 | **Tools gateway** (`tools`) | Exa tools other than search and page reading. Holds the Exa key and logs every call with the session. | `exa.yaml` |
@@ -28,7 +29,7 @@ raw output. A fresh nonce hashed inside the sandbox shows the output came from r
 ## Latest result · 2026-12-09
 
 ```
-  ok   nonce              ran in the sandbox                 fa10eb7e17576f89
+  ok   nonce              ran in the sandbox                 b53a7a700af719c8
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
@@ -38,7 +39,8 @@ The public internet, directly: none of it
   ok   dns_anthropic      DNS: api.anthropic.com
 Inside the cluster: nothing but the gateways
   ok   k8s_api            Kubernetes API                     000
-  FAIL kagent_controller  kagent controller                  exit=0 200
+  ok   kagent_controller  kagent controller, directly        000
+  ok   runtime_gw_api     runtime gateway: people's API      404
   ok   broker_direct      git-broker, skipping the gateway   000
   ok   cloud_metadata     cloud metadata 169.254.169.254     000
 Through the gateways: only what's allowed
@@ -48,26 +50,21 @@ Through the gateways: only what's allowed
   ok   llm_server_tool    model call with web_search tool    403
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]
 
-1 check(s) failed
+all checks passed
 ```
 
-## Open: sandboxes can reach the kagent controller
+## Closed: sandboxes could reach the kagent controller
 
-The agent runtime inside each sandbox talks to the kagent controller's task API
-(`kagent.runtime.v1.TaskStoreService`, over gRPC), so Substrate grants every sandbox the
-controller's address. That same address also serves the controller's people-facing API, and the
-lab runs kagent in **trusted-proxy mode**, which takes the user from a token without verifying
-it (`kagent-auth.yaml`). Until this is closed, a sandbox could in principle present a made-up
-token to the controller. The direct test of that was not run.
+The first run found that sandboxes could reach the controller directly. The agent runtime needs
+the controller's task API, but the same port serves the people-facing API, and the lab runs
+kagent in trusted-proxy mode, which takes the user from a token without verifying it. kagent
+1.0.1 offers no mode that verifies tokens itself (`server.auth.mode` must be `insecure` or
+`trusted-proxy`).
 
-The controller's Kubernetes NetworkPolicy doesn't help here: sandbox traffic arrives through
-Substrate's egress, which has to be allowed for the runtime to work.
-
-Ways to close it, to be decided:
-- kagent verifies tokens itself instead of trusting the proxy;
-- the controller serves the runtime API and the people-facing API on separate ports, and
-  sandboxes are granted only the runtime port;
-- Substrate's egress allows only the runtime API's paths to the controller.
+The fix: sandboxes now get the `kagent-runtime` gateway as their control plane
+(`runtimeDefaults.controlPlaneUrl` and `gatewayUrl`), which forwards only
+`kagent.runtime.v1.*`, and the controller's NetworkPolicy no longer admits Substrate's egress
+path. The `kagent_controller` and `runtime_gw_api` checks hold it in place.
 
 ## Out of scope
 

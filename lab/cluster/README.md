@@ -12,6 +12,7 @@ agentgateway v1.8:
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
 | `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
 | `kagent-auth.yaml` | Multi-user: Entra sign-in checked at that gateway, each person sees only their own sessions, and nothing else can reach the controller. |
+| `kagent-runtime.yaml` | Sandboxes' only way to the kagent controller: a gateway forwarding just the runtime's gRPC API (`kagent.runtime.v1`). kagent hands it out as `runtimeDefaults.controlPlaneUrl` and `gatewayUrl` (helm, below). |
 | `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
 | `claude-locked.yaml` | The `claude-locked` harness: kagent's Claude Code runtime plus managed settings that deny WebSearch and WebFetch, with Python (pandas), curl and jq added (`lab/harness/`). Agents use it instead of `claude-default`. |
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
@@ -72,8 +73,14 @@ AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=<node IP>/32 \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
 helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \
-  --set config.server.auth.userIdClaim=oid --set config.server.auth.serviceAccount.authority=kubernetes
+  --set config.server.auth.userIdClaim=oid --set config.server.auth.serviceAccount.authority=kubernetes \
+  --set config.runtimeDefaults.controlPlaneUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080 \
+  --set config.runtimeDefaults.gatewayUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
 ```
+
+Sandboxes never reach the controller itself: trusted-proxy mode would believe any token they
+sent. They get `kagent-runtime.yaml`'s gateway instead, and the NetworkPolicy above admits
+Substrate except its egress path (apply `kagent-runtime.yaml` before switching the helm values).
 
 Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`.
 
