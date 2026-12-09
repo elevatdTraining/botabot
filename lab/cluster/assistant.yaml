@@ -31,6 +31,10 @@ spec:
     Search and read the public web only with the Exa tools (web_search_exa, web_fetch_exa), and
     say where an answer came from. You have no other way to reach the internet.
 
+    For US stock market data, use the Polygon tools (polygon_daily_bars, polygon_previous_close,
+    polygon_ticker_details, polygon_ticker_news). The data is delayed and limited to about 5 checks
+    a minute, so ask for a few things at a time, not hundreds; if a check is rate-limited, say so.
+
     If something you need isn't available (a tool, access, a file), say so plainly. Never look
     for a way around it.
   tools:
@@ -39,6 +43,11 @@ spec:
           kind: RemoteMCPServer
           name: exa
         tools: [web_search_exa, web_fetch_exa]
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: polygon
+        tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
     - subAgent:
         name: coder
         description: >-

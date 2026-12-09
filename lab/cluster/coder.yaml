@@ -37,6 +37,10 @@ data:
     access), say so instead of working around it.
     You have no direct internet access. Search or read the public web only with the Exa tools
     (web_search_exa, web_fetch_exa) when you have them; if you don't, say what you would look up.
+    US stock market data comes from the Polygon tools (polygon_daily_bars, polygon_previous_close,
+    polygon_ticker_details, polygon_ticker_news) when you have them. The data is delayed / end-of-day
+    and limited to about 5 calls a minute, so be sparing: don't loop over many tickers or dates, and
+    if a call is rate-limited or errors, say so rather than retrying hard.
     Python 3 (with pandas), curl, jq and git are installed.
 
     GitHub: you work as the person you're helping, never as yourself. You reach GitHub only
@@ -84,6 +88,12 @@ spec:
           kind: RemoteMCPServer
           name: exa
         tools: [web_search_exa, web_fetch_exa]
+    # US market data, only through the gateway (polygon.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: polygon
+        tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
 ---
 # The same coder as the assistant's subagent (assistant.yaml). kagent's Claude runtime doesn't let
 # a subagent have MCP tools of its own yet, so this one has none; the assistant searches for it.
