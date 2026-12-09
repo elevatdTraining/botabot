@@ -320,8 +320,13 @@ impl Fleet {
                 this.form.agents = match result {
                     Ok(agents) => {
                         this.form.picked.retain(|p| agents.contains(p));
-                        if agents.len() == 1 && this.form.picked.is_empty() {
-                            this.form.picked = agents.clone();
+                        let default = crate::store::default_agent(crate::store::load_settings().claude_code_mode);
+                        if this.form.picked.is_empty() {
+                            if agents.iter().any(|a| a == default) {
+                                this.form.picked = vec![default.to_owned()];
+                            } else if agents.len() == 1 {
+                                this.form.picked = agents.clone();
+                            }
                         }
                         AgentList::Loaded(agents)
                     }

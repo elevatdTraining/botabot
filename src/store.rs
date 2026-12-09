@@ -40,6 +40,14 @@ pub struct Settings {
     pub appearance: crate::theme::Appearance,
     /// The Botabot server to sign in to, e.g. https://botabot.example.org.
     pub server_url: Option<String>,
+    /// New conversations start with the coding agent, worked with directly. Off: they start with
+    /// the everyday assistant, which hands coding work to the coder and reports back.
+    pub claude_code_mode: bool,
+}
+
+/// The agent a new conversation starts with.
+pub fn default_agent(claude_code_mode: bool) -> &'static str {
+    if claude_code_mode { "kagent/coder" } else { "kagent/assistant" }
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -69,5 +77,22 @@ pub fn save_settings(settings: &Settings) {
             }
         }
         Err(e) => log::warn!("could not serialize settings: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_load_with_claude_code_mode_off() {
+        let s: Settings = serde_json::from_str(r#"{"appearance":"system","server_url":null}"#).unwrap();
+        assert!(!s.claude_code_mode);
+    }
+
+    #[test]
+    fn default_agent_follows_mode() {
+        assert_eq!(default_agent(false), "kagent/assistant");
+        assert_eq!(default_agent(true), "kagent/coder");
     }
 }

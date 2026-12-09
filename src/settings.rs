@@ -96,11 +96,14 @@ pub struct SettingsView {
     github: GitHubLinks,
     server_url: Entity<InputState>,
     status: ServerStatus,
+    claude_code_mode: bool,
 }
 
 impl SettingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved = store::load_settings().server_url;
+        let settings = store::load_settings();
+        let claude_code_mode = settings.claude_code_mode;
+        let saved = settings.server_url;
         let server_url = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("https://botabot.example.org");
             if let Some(url) = &saved {
@@ -108,7 +111,7 @@ impl SettingsView {
             }
             input
         });
-        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, server_url, status: ServerStatus::NotSignedIn };
+        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, server_url, status: ServerStatus::NotSignedIn, claude_code_mode };
         if let (Some(url), Some(_)) = (saved, auth::account()) {
             this.refresh(url, cx);
         }
@@ -276,6 +279,18 @@ impl SettingsView {
             chip(SharedString::from(format!("appearance-{}", a.label())), a.label(), a == current)
                 .on_click(move |_, window, cx| theme::set_appearance(a, window, cx))
         });
+        let mode = self.claude_code_mode;
+        let modes = [(false, "Off"), (true, "On")].into_iter().map(|(on, label)| {
+            chip(SharedString::from(format!("claude-code-mode-{label}")), label, on == mode).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.claude_code_mode = on;
+                    let mut settings = store::load_settings();
+                    settings.claude_code_mode = on;
+                    store::save_settings(&settings);
+                    cx.notify();
+                },
+            ))
+        });
         div()
             .flex()
             .flex_col()
@@ -284,6 +299,11 @@ impl SettingsView {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
             .child(div().text_xs().text_color(theme::text_muted()).child("Follow the system, or always use light or dark."))
             .child(div().pt_2().flex().gap_2().children(choices))
+            .child(div().pt_6().font_weight(FontWeight::SEMIBOLD).child("Claude Code mode"))
+            .child(div().text_xs().text_color(theme::text_muted()).child(
+                "Work with the coding agent directly. Off: your assistant hands coding work to it and reports back.",
+            ))
+            .child(div().pt_2().flex().gap_2().children(modes))
     }
 
     fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
