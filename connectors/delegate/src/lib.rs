@@ -273,6 +273,8 @@ struct Turn {
     /// Text from a final status message or a Message reply.
     message_text: String,
     bytes: usize,
+    /// Result events read (an error envelope is not one).
+    events: usize,
 }
 
 const FINAL_STATES: [&str; 6] = ["completed", "failed", "canceled", "rejected", "input-required", "auth-required"];
@@ -303,6 +305,7 @@ impl Turn {
             return Err(format!("the agent's server refused the request (A2A error {code})"));
         }
         let Some(result) = envelope.get("result") else { return Ok(()) };
+        self.events += 1;
         let (kind, inner) = [
             ("task", "task"),
             ("message", "message"),
@@ -352,6 +355,16 @@ impl Turn {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A final state has been seen, and for `completed` some answer text too (a reply that only
+    /// comes in a final Task after the status update is still waited for).
+    fn finished(&self) -> bool {
+        match self.state.as_deref() {
+            Some("completed") => !self.answer().trim().is_empty(),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     fn answer(&self) -> String {
@@ -407,13 +420,16 @@ pub fn init_logging() {
     }
 }
 
+/// (caller, parent session, target).
+type ContextKey = (String, String, String);
+
 /// The delegation service. Cheap to clone; clones share the child-context map.
 #[derive(Clone)]
 pub struct Delegate {
     config: Arc<Config>,
-    /// (parent session, target) → the child's kagent context id. In memory: after a restart a new
-    /// child context starts.
-    contexts: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// (caller, parent session, target) → the child's kagent context id. In memory: after a
+    /// restart a new child context starts.
+    contexts: Arc<Mutex<HashMap<ContextKey, String>>>,
     client: reqwest::Client,
 }
 
@@ -470,10 +486,23 @@ impl Delegate {
                 "the task must be 1 to {MAX_TASK_CHARS} characters (it has {task_chars}); say what you need in fewer words"
             )));
         }
-        let key = (c.session.clone(), target.to_string());
-        let known = self.contexts.lock().unwrap().get(&key).cloned();
+        let key = (c.caller.clone(), c.session.clone(), target.to_string());
+        let mut known = self.contexts.lock().unwrap().get(&key).cloned();
         let started = Instant::now();
-        let (end, context_id) = self.turn(target, &c.token, &args.task, known.clone()).await;
+        let (mut end, mut context_id, progressed) = self.turn(target, &c.token, &args.task, known.clone()).await;
+        // kagent refused the stored child context before the turn started (it may have been
+        // deleted): forget it and try once in a new context.
+        if known.is_some() && !progressed && matches!(end, TurnEnd::Broken(_)) {
+            log::info!(
+                "ask_agent caller={} target={target} session={} context={} outcome=stale-context-retry",
+                c.caller,
+                c.session,
+                known.as_deref().unwrap_or("-")
+            );
+            self.contexts.lock().unwrap().remove(&key);
+            known = None;
+            (end, context_id, _) = self.turn(target, &c.token, &args.task, None).await;
+        }
         if let Some(ctx) = &context_id {
             self.contexts.lock().unwrap().insert(key, ctx.clone());
         }
@@ -538,14 +567,15 @@ impl Delegate {
     }
 
     /// Sends `task` to `target` (in `context`, if known) and reads its stream to a final state or
-    /// the timeout. Returns how it ended and the child's context id, if one was seen.
+    /// the timeout. Returns how it ended, the child's context id (if one was sent or seen), and
+    /// whether the agent reported anything (a turn refused up front reported nothing).
     async fn turn(
         &self,
         target: &str,
         token: &Secret,
         task: &str,
         context: Option<String>,
-    ) -> (TurnEnd, Option<String>) {
+    ) -> (TurnEnd, Option<String>, bool) {
         let mut message =
             json!({"role": "ROLE_USER", "messageId": uuid::Uuid::new_v4().to_string(), "parts": [{"text": task}]});
         if let Some(ctx) = &context {
@@ -559,7 +589,7 @@ impl Delegate {
             Ok(r) => turn.end(r, false),
             Err(_) => turn.end(Ok(()), true),
         };
-        (end, turn.context_id)
+        (end, turn.context_id, turn.events > 0)
     }
 
     async fn stream(&self, target: &str, token: &Secret, body: &Value, turn: &mut Turn) -> Result<(), String> {
@@ -585,7 +615,7 @@ impl Delegate {
             200..=299 => {}
             401 => return Err("kagent refused the person's token (401)".into()),
             403 => return Err("kagent refused: the person has no Botabot role (403)".into()),
-            404 => return Err("kagent has no such agent (404)".into()),
+            404 => return Err("kagent couldn't reach the agent's conversation (404)".into()),
             s => return Err(format!("kagent returned {s}")),
         }
         let is_sse = resp
@@ -612,6 +642,10 @@ impl Delegate {
                     data.push_str(rest.trim_start());
                 } else if line.is_empty() && !data.is_empty() {
                     Self::event(turn, &std::mem::take(&mut data))?;
+                    // kagent may keep the stream open after the final state: stop here.
+                    if turn.finished() {
+                        return Ok(());
+                    }
                 }
             }
         }

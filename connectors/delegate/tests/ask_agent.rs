@@ -28,6 +28,10 @@ enum Reply {
     End(&'static str, &'static str),
     /// A task, then nothing more: the stream stays open.
     Hang(&'static str),
+    /// A complete answer, then the stream stays open.
+    Linger(&'static str, &'static str),
+    /// HTTP 404, as kagent answers for a context it no longer has.
+    NotFound,
 }
 
 /// One request the fake kagent saw: path, Authorization, A2A-Version, JSON body.
@@ -90,6 +94,15 @@ async fn fake_kagent(kagent: Kagent) -> String {
                 let ctx = ctx(fresh);
                 Body::from_stream(sse(vec![task(&ctx, "TASK_STATE_WORKING")]).chain(futures::stream::pending()))
             }
+            Reply::Linger(fresh, text) => {
+                let ctx = ctx(fresh);
+                let chunk = json!({"artifactUpdate": {"taskId": "t1", "contextId": ctx, "artifact": {"artifactId": "a1", "parts": [{"text": text}]}}});
+                Body::from_stream(
+                    sse(vec![task(&ctx, "TASK_STATE_WORKING"), chunk, status(&ctx, "TASK_STATE_COMPLETED")])
+                        .chain(futures::stream::pending()),
+                )
+            }
+            Reply::NotFound => return (StatusCode::NOT_FOUND, "no such session").into_response(),
         };
         ([("content-type", "text/event-stream")], stream).into_response()
     }
@@ -444,4 +457,57 @@ fn config_parses_targets() {
     {
         assert!(Config::parse_targets(bad).is_err(), "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn contexts_are_per_caller() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-a", "one"), Reply::Complete("ctx-b", "two")]);
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "one").await["context_id"], "ctx-a");
+    // The same session id from another caller is another parent: its own child context.
+    let probe = Who { caller: Some("kagent/probe"), ..ASSISTANT };
+    assert_eq!(ask(&e.url, probe, "kagent/mail", "two").await["context_id"], "ctx-b");
+    assert!(e.seen()[1].body["params"]["message"].get("contextId").is_none(), "{:?}", e.seen()[1].body);
+}
+
+#[tokio::test]
+async fn stale_context_starts_a_new_one() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-1", "one"), Reply::NotFound, Reply::Complete("ctx-2", "two")]);
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "one").await["context_id"], "ctx-1");
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
+    assert_eq!(v["answer"], "two", "{v}");
+    assert_eq!(v["context_id"], "ctx-2");
+    let seen = e.seen();
+    assert_eq!(seen[1].body["params"]["message"]["contextId"], "ctx-1");
+    assert!(seen[2].body["params"]["message"].get("contextId").is_none(), "the retry starts afresh");
+    // The new context is the one kept.
+    e.script(&[Reply::Complete("ctx-unused", "three")]);
+    ask(&e.url, ASSISTANT, "kagent/mail", "three").await;
+    assert_eq!(e.seen()[3].body["params"]["message"]["contextId"], "ctx-2");
+}
+
+#[tokio::test]
+async fn stale_context_retry_fails_too() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-1", "one"), Reply::NotFound, Reply::NotFound]);
+    ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
+    let msg = v["error"].as_str().unwrap();
+    assert!(msg.contains("conversation") && msg.contains("404") && !msg.contains("no such agent"), "{msg}");
+    assert_eq!(e.seen().len(), 3, "one retry only");
+    // The stale context is forgotten.
+    e.script(&[Reply::Complete("ctx-3", "three")]);
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "three").await["context_id"], "ctx-3");
+    assert!(e.seen()[3].body["params"]["message"].get("contextId").is_none());
+}
+
+#[tokio::test]
+async fn stops_reading_at_the_final_state() {
+    let e = env_with(StatusCode::NO_CONTENT, Duration::from_secs(10)).await;
+    e.script(&[Reply::Linger("ctx-l", "done")]);
+    let started = std::time::Instant::now();
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
+    assert_eq!(v["answer"], "done", "{v}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
 }
