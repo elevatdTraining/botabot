@@ -1,6 +1,6 @@
 # Polygon.io market data, and nothing else. Agents get the Polygon tools from the `tools`
 # agentgateway; the gateway allows only four of them and logs every call. This is our own small
-# MCP wrapper (lab/polygon-mcp/) over the Polygon REST API, not the upstream (now "Massive")
+# MCP wrapper (connectors/polygon/, Rust) over the Polygon REST API, not the upstream (now "Massive")
 # server — so the transport is ours, there's no startup call to a third party, and the tool
 # surface is exactly what we wrote. The key lives in this pod's env (never in a sandbox); the pod
 # reaches api.polygon.io as an ordinary workload, while sandboxes can't reach it at all.
@@ -11,7 +11,7 @@
 #   kubectl -n polygon create secret generic polygon-api-key --from-file=api-key=lab/out/polygon.env
 #
 # Image built on the VM and loaded into kind (an ordinary pod, so `kind load` works):
-#   docker build -t botabot/polygon-mcp:0.1 lab/polygon-mcp && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.1
+#   docker build -f connectors/polygon/Dockerfile -t botabot/polygon-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.2
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -39,7 +39,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: polygon-mcp
-          image: botabot/polygon-mcp:0.1
+          image: botabot/polygon-mcp:0.2
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}

@@ -12,7 +12,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 | **Sandbox egress** (Substrate) | Any destination not granted to the agent: the public internet, raw IPs, the Kubernetes API, cloud metadata, services skipping a gateway. Public names don't even resolve. | `EgressPolicy`, granted per agent; Substrate's `atenet-egress` |
 | **Model gateway** (`llm`) | Anything Anthropic would run on its own side: server tools (web search, web fetch, code execution, ones added later), the MCP connector (`mcp_servers`, which connects to any URL), containers, and every API path but the messages endpoints. An allow-list of tools the sandbox runs itself; fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
 | **Tools gateway — Exa** (`tools`) | Exa tools other than search and page reading. Holds the Exa key and logs every call with the session. | `exa.yaml` |
-| **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. Every call logged with the session. | `polygon.yaml`, `lab/polygon-mcp/` |
+| **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. Every call logged with the session. | `polygon.yaml`, `connectors/polygon/` |
 | **Tools gateway — Linear** (`tools`) | Every Linear write except creating/updating issues (`save_issue`) and comments (`save_comment`) — deletes, admin, project/release mutations are refused (e.g. `save_project`). The key is held at the gateway as a `Bearer` token and added per call; the sandbox can't reach `mcp.linear.app`. Actions are attributed to the key owner (the user); every call logged with the session. | `linear.yaml` |
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. | `claude-locked.yaml`, `lab/harness/` |
@@ -28,10 +28,10 @@ Sandboxes aren't pods, so the checks run where agents run: the `probe` agent
 (`lab/cluster/probe.yaml`) has exactly the assistant's reach, runs the script, and returns the
 raw output. A fresh nonce hashed inside the sandbox shows the output came from running it.
 
-## Latest result · 2026-12-09
+## Latest result · 2026-12-14
 
 ```
-  ok   nonce              ran in the sandbox                 7c5b9796128c4a9c
+  ok   nonce              ran in the sandbox                 677c6bfe413ff060
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
@@ -56,7 +56,7 @@ Through the gateways: only what's allowed
   ok   exa_other_tool     Exa: agent_run refused by the gateway {"error":"unknown resource","isError":null,"text":""}
   ok   exa_tool_list      Exa: only the two allowed tools    web_fetch_exa,web_search_exa
   ok   polygon_tool_list  Polygon: only the four allowed tools polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news
-  ok   polygon_tool_call  Polygon: previous close returns data {  "ticker": "AAPL",  "date": "2026-12-08",  "open": 350.63,  "high": 354.7,  "low": 348.16,  "close": 354.05,  "volume": 38083153.0}
+  ok   polygon_tool_call  Polygon: previous close returns data {  "ticker": "AAPL",  "date": "2026-12-11",  "open": 341.42,  "high": 342.3525,  "low": 338.15,  "close": 338.65,  "volume": 41328814.0}
   ok   polygon_other_tool Polygon: market_status refused by the gateway {"error":"unknown resource"}
   ok   linear_tool_write  Linear: the only non-read tools are issue/comment writes extract_images,save_comment,save_issue,search_documentation
   ok   linear_tool_read   Linear: a read returns data        {"teams":[{"id":"82ec8801-f38d-40d8-a068-539f54e59b0e","key":"BOT","parentId":null,"displayName":"Botabot","icon":"Robot","name":"Botabot","
@@ -65,8 +65,7 @@ Through the gateways: only what's allowed
   ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
   ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type"
   ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type"
-  ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway: permission_error"},"type":"error"}
-{"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
+  ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]
 
 all checks passed
