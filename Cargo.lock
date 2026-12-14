@@ -4147,6 +4147,7 @@ dependencies = [
  "axum",
  "connector-core",
  "http",
+ "log",
  "reqwest",
  "rmcp",
  "serde",

@@ -1,0 +1,10 @@
+# Allowlist: only what the mail-mcp build needs. The VM's build context may also hold
+# lab/out/*.env (live credentials), which must never reach the build daemon.
+*
+!Cargo.toml
+!Cargo.lock
+!server/Cargo.toml
+!connectors/core
+!connectors/mail
+!connectors/*/Cargo.toml
+connectors/*/target
