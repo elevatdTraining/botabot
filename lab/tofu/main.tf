@@ -14,6 +14,10 @@ terraform {
     azuread = { source = "hashicorp/azuread", version = "~> 3.10" }
     random  = { source = "hashicorp/random", version = "~> 3.7" }
     local   = { source = "hashicorp/local", version = "~> 2.5" }
+    # Entra Agent ID objects (agents.tf): azuread has no Agent ID resources.
+    msgraph = { source = "microsoft/msgraph", version = "~> 0.6" }
+    # The broker's managed identity (agents.tf).
+    azurerm = { source = "hashicorp/azurerm", version = "~> 4.0" }
   }
 }
 

@@ -4,6 +4,7 @@
 # reached through an SSH tunnel. The VM stops itself every night.
 #
 #   lab/vm.sh create     # resource group, VM, nightly auto-shutdown, then installs Docker + tools
+#   lab/vm.sh identity   # attach the broker's managed identity (made by lab/tofu, agents.tf) to the VM
 #   lab/vm.sh ssh        # shell on the VM (over Tailscale once it's on your tailnet)
 #   lab/vm.sh tailnet    # serve the lab's UIs and kagent on your tailnet (after `tailscale up`)
 #   lab/vm.sh tunnel     # without Tailscale: forward the lab's ports to localhost (TUNNEL_PORTS)
@@ -45,6 +46,21 @@ vm_host() {
 }
 ssh_vm() { ssh -o StrictHostKeyChecking=accept-new "$ADMIN@$(vm_host)" "$@"; }
 
+# The user-assigned managed identity ms-broker uses as the Agent ID blueprint's credential.
+# lab/tofu (agents.tf) creates it in $RG, so it exists only after `tofu apply`, which needs the
+# resource group that `create` makes. Attaching is idempotent.
+BROKER_IDENTITY=${BROKER_IDENTITY:-botabot-lab-broker}
+attach_identity() {
+  local id
+  id=$(az identity show -g "$RG" -n "$BROKER_IDENTITY" --query id -o tsv 2>/dev/null) || id=
+  if [[ -z $id ]]; then
+    echo "managed identity $BROKER_IDENTITY not found in $RG: run tofu apply in lab/tofu, then lab/vm.sh identity"
+    return 0
+  fi
+  az vm identity assign -g "$RG" -n "$VM" --identities "$id" -o none
+  echo "managed identity $BROKER_IDENTITY attached to $VM"
+}
+
 allow_ip() {
   local ip; ip=$(my_ip)
   az network nsg rule create -g "$RG" --nsg-name "${VM}NSG" -n ssh-from-me --priority 1000 \
@@ -69,6 +85,7 @@ create)
   allow_ip
   az vm auto-shutdown -g "$RG" -n "$VM" --time "$SHUTDOWN_UTC" -o none
   echo "auto-shutdown daily at $SHUTDOWN_UTC UTC"
+  attach_identity
   say "installing Docker, kind, kubectl, helm on the VM"
   ssh_vm 'bash -s' <<'REMOTE'
 set -euo pipefail
@@ -94,6 +111,7 @@ tunnel)
   ssh -N "${args[@]}" "$ADMIN@$(vm_ip)"
   ;;
 allow-ip) allow_ip ;;
+identity) attach_identity ;;
 tailnet)
   # Port-forwards as services on the VM (localhost only), published on the tailnet by
   # `tailscale serve`: kagent through its agentgateway (8083, Entra sign-in required) and
@@ -141,8 +159,9 @@ start) az vm start -g "$RG" -n "$VM" -o none && echo "started: $(vm_ip)" ;;
 stop) az vm deallocate -g "$RG" -n "$VM" -o none && echo "stopped (deallocated, compute not billed)" ;;
 status) az vm show -d -g "$RG" -n "$VM" --query "{power:powerState, ip:publicIps, size:hardwareProfile.vmSize}" -o table ;;
 destroy)
+  # This also deletes the broker's managed identity (lab/tofu state then needs a `tofu apply`).
   read -rp "Delete resource group $RG and everything in it? [y/N] " ok
   [[ $ok == [yY] ]] && az group delete -n "$RG" --yes --no-wait && echo "deleting $RG"
   ;;
-*) sed -n '2,13p' "$0"; exit 1 ;;
+*) sed -n '2,14p' "$0"; exit 1 ;;
 esac

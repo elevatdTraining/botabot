@@ -38,6 +38,43 @@ provider "registry.opentofu.org/hashicorp/azuread" {
   ]
 }
 
+provider "registry.opentofu.org/hashicorp/azurerm" {
+  version     = "4.81.0"
+  constraints = "~> 4.0"
+  hashes = [
+    "h1:+SK0igaGkoHG872vP6Q8Haqfn6bb9f93bpwwtfXQYjo=",
+    "h1:/BPm6F9H7OA+0YUbYFLzo/11O9JwKyQF9xtqGysP4fM=",
+    "h1:3GpAIyIEvHp715KDMWwQXR3D5/T6y4ym9guOvnEsTRw=",
+    "h1:4+KKAPuCkQ4mMcnY8lV9117FEt0IVOFX6sb0i1V0wHQ=",
+    "h1:CQD+Nc/yArsvbnqSUsRFXSg8dEt1HY9zdzPLHVHZ17s=",
+    "h1:JfSDFlyoomcxMaesZCqmf4R1AM0x6H2EOQUHTowh2gw=",
+    "h1:VTqM+VVLaJR7fld2I6kSIecR9J46cP3lpKzZpHHMTvA=",
+    "h1:aV5LUZ6xHHowYZ9tTk0KeMzaDfwrQC4SBntjq+OQIZk=",
+    "h1:h0YZJJXvcNEaJSkbLDhK3QjZrCb/zfSpYuM78mCLZpA=",
+    "h1:hbiwWQ9tZ1ajGcbr+ami9hzLD3EqyO8nOjy5L7l9MxA=",
+    "h1:lfSfUaLWqBdpAlb6d3KScGGPMyVSKi94nPjviBkqpYU=",
+    "h1:oEUfYv79aNXEMu5FhiTgwo9lpHcvKtU1pBNY2rjOCeM=",
+    "h1:sZ4atLmq9quI2eyU4pkf68eWbg194MhgFMZe3iLa9N0=",
+    "h1:tXnzefiSTHO3DBLBVGZSZ03y7+opr2hwbDpaWnNyQcc=",
+    "h1:v+SZNctpFiplpLtyKK14QfUo+nTOx2TChVGkhMcP4EQ=",
+    "zh:00039b380b581a6a2ceb9f6caf2a9f6a963b50d0cbb63effa6faf7933b4b9324",
+    "zh:0cf3daf3aed4dfc8c3ad9a92113303799ef6977b61e23077173ada1d2355520c",
+    "zh:3244bb91bcb5b5f4bd8f18a149cbb53cee2b286fda33e3934e363bd15360b5c2",
+    "zh:3d2aaf5f8085f5c6514353525c2e60e82942d4fa5c0dca51e461b737468d47c5",
+    "zh:3f93ee9f6066ed22ff1f2fa90bfa0b2a6521bb3c38675b5bc83f217689963a0c",
+    "zh:44f67168d661504c18da6e00c2cc87cd2c57c1d171a348e4e8e5d18953a8a193",
+    "zh:5712823959db99c11f56215afa059cc6fc791ae927fce8ecebba454d9f32c240",
+    "zh:5a85351f237b72e6c2f417e4ff70b96d1f7090012d20cb7655230b60e266e4cf",
+    "zh:63529f04136918ccfa1bb3e081d33e5cbd9d217efb5376d09179f07d5392b1d3",
+    "zh:7a8c870fa01019586065094ed96409836c5e03b4e6d9b8a01623f2632173e880",
+    "zh:a510081c7da2e086cbda0261e86190e7988eb2f078ccac5b3b8d838cbac85c40",
+    "zh:a6ae0f84089f7f86f0a5db29afb35e84804b61cba1413c2fee1af45d450479f2",
+    "zh:d25410d042051ce4f3f35d9eb7127a6693d1969e165ecc12fea7b059b562f2a8",
+    "zh:faf96f32e7bd9bf4886a34635c93e80f512214228531e7548ac5b2e3b93a525d",
+    "zh:fc915f76beaf9afd0934057a5c5a460846dabfeb5a9a1f4d8b7c7f0aacbfffc8",
+  ]
+}
+
 provider "registry.opentofu.org/hashicorp/local" {
   version     = "2.9.1"
   constraints = "~> 2.5"
@@ -109,5 +146,36 @@ provider "registry.opentofu.org/hashicorp/random" {
     "zh:c3ac24d397eae054aca2290e20943e0c767592cc661c890850c25ac01829308d",
     "zh:eafba4127ebadcc5ed0e427935c66fb5e2da7cfdaae39a66d52f4a50d51faf1e",
     "zh:f39d4bce213ed9bba3474bad468136af08ff6c4c33adaafcc10c1f78067adfe3",
+  ]
+}
+
+provider "registry.opentofu.org/microsoft/msgraph" {
+  version     = "0.6.0"
+  constraints = "~> 0.6"
+  hashes = [
+    "h1:2Aogrkc5x8RtelKGLWtKexNtYBc3zph+LZhsWPuisf8=",
+    "h1:4Aj2nC458tnheteWhot9p5slrEC5UDHNenCMVSTy484=",
+    "h1:7+pKrSEHkge6Ci4a5mCPEmhAZHms0mQYXO+DtI3AClQ=",
+    "h1:8ahmI+e/kWbgEKC0PRy0GqgoImU4OBP0jjHZd2oi0Jk=",
+    "h1:Ms3h/lnltS+okrULgL/RR0PypjfRFHDS7ZQyoquw+kE=",
+    "h1:TJPddEd+ZPUAom0p1LMYdxdxbJixvOVTxkBXDALZNC8=",
+    "h1:VhBqm5+NXmOehaLtZMm+lCEV6bEgmxsgejY1d10vahI=",
+    "h1:YFajq5guHHBMMPGU7FveP/j/xGWdxNCU4/bYtpQQw8A=",
+    "h1:fa21T3WmIWCIyxixtFvx8ty+PH7JqTi6orqV0Mgrk9M=",
+    "h1:mrTkBCgR5zJN1hKqpICdcDMtS9t8XZmKmrz2h6mKsPU=",
+    "h1:os8GGn9wMIib/TFBvVzt7dil69EAb6VG5eQ5VuJ914c=",
+    "h1:thpC+BE++PC/7kgUN1iScM34x/iamxP1iA+GkHSVyfc=",
+    "zh:2a25a1746390cbff51b26ac61cb9445c5e2d9e6a6ccecad827c40dda8181e049",
+    "zh:3439e30c9d111fb08fddfd98546fbe4adcfa557e6159772d7d9729b15844aab7",
+    "zh:370116fb9b500ad7c8b56e3a013ce48f5c52ed0bedde11a4d907b334e57282e8",
+    "zh:96355a73a3bb8481d5e8a96eb7c7b5659e6c808301fa16f6512e0e0c1fb2bcf3",
+    "zh:9777f19f2757feb406b0683bc7050402327fdd552ba9910fcd785d399067d736",
+    "zh:99644c1b847c8e3621d7fc378d5d8d4723f702b94460ec2026aae33aa89a1ca9",
+    "zh:9e2092022efd534696e5029a35874a6cb78f1d047e86f34bbe6d73ca20297d5d",
+    "zh:b40c0c74b8f0fca32780249b8e8d864d7bd8e2073e4e592665a726d750b8cf4e",
+    "zh:b8a4bd3ef121356a60e6f4986e3517b0f180e1976ed9b3422259bfdd8757751d",
+    "zh:d7e273575aff1ccf71f09355534da05f10ac829ad3e6737d89221cc0c011a898",
+    "zh:ddf491f4fd4792c8a570f74b08b17385e61365bb2abddd7f9b51f5e09a8f7a50",
+    "zh:f6618b98acc1bbcbf6c0ba7ea328d3a4ededece4c0bbfaf50316b8c92990651f",
   ]
 }
