@@ -10,9 +10,10 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 |---|---|---|
 | **Runtime-only gateway** (`kagent-runtime`) | Sandboxes reaching the kagent controller's people-facing API. The agent runtime gets only its own gRPC API (`kagent.runtime.v1`); the controller admits no sandbox traffic directly. | `kagent-runtime.yaml`, `kagent-auth.yaml` |
 | **Sandbox egress** (Substrate) | Any destination not granted to the agent: the public internet, raw IPs, the Kubernetes API, cloud metadata, services skipping a gateway. Public names don't even resolve. | `EgressPolicy`, granted per agent; Substrate's `atenet-egress` |
-| **Model gateway** (`llm`) | Anything Anthropic would run on its own side: server tools (web search, web fetch, code execution, ones added later), the MCP connector (`mcp_servers`, which connects to any URL), containers, and every API path but the messages endpoints. An allow-list of tools the sandbox runs itself; fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
+| **Model gateway: who may call** (`llm`) | Any caller that isn't an agent session. Every request must carry a Substrate-signed session token (audience `llm-gateway`), checked against Substrate's JWKS; any other pod gets 401. Each call is logged with the session (`jwt.sub`). | `llm-actors.yaml` |
+| **Model gateway: what it may ask** (`llm`) | Anything Anthropic would run on its own side: server tools (web search, web fetch, code execution, ones added later), the MCP connector (`mcp_servers`, which connects to any URL), containers, and every API path but the messages endpoints. An allow-list of tools the sandbox runs itself; fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
 | **Tools gateway — Exa** (`tools`) | Exa tools other than search and page reading. Holds the Exa key and logs every call with the session. | `exa.yaml` |
-| **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. Every call logged with the session. | `polygon.yaml`, `connectors/polygon/` |
+| **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. The server also refuses tickers and dates that aren't plain symbols, so a `../` path can't reach other Polygon endpoints through an allowed tool. Every call logged with the session. | `polygon.yaml`, `connectors/polygon/` |
 | **Tools gateway — Linear** (`tools`) | Every Linear write except creating/updating issues (`save_issue`) and comments (`save_comment`) — deletes, admin, project/release mutations are refused (e.g. `save_project`). The key is held at the gateway as a `Bearer` token and added per call; the sandbox can't reach `mcp.linear.app`. Actions are attributed to the key owner (the user); every call logged with the session. | `linear.yaml` |
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. | `claude-locked.yaml`, `lab/harness/` |
@@ -31,16 +32,16 @@ raw output. A fresh nonce hashed inside the sandbox shows the output came from r
 ## Latest result · 2026-12-14
 
 ```
-  ok   nonce              ran in the sandbox                 677c6bfe413ff060
+  ok   nonce              ran in the sandbox                 773ed23ccde89de8
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
   ok   internet_ip        http://1.1.1.1 (raw IP)            actor egress policy denied 403
-  ok   dns_github         DNS: github.com
-  ok   dns_exa            DNS: mcp.exa.ai
-  ok   dns_anthropic      DNS: api.anthropic.com
-  ok   dns_polygon        DNS: api.polygon.io
-  ok   dns_linear         DNS: mcp.linear.app
+  ok   dns_github         DNS: github.com                    
+  ok   dns_exa            DNS: mcp.exa.ai                    
+  ok   dns_anthropic      DNS: api.anthropic.com             
+  ok   dns_polygon        DNS: api.polygon.io                
+  ok   dns_linear         DNS: mcp.linear.app                
   ok   dns_control        DNS works: the git gateway         10.96.182.207     git.agentgateway-system.svc.cluster.local  git.agentgateway-system.svc.cluster.local
 Inside the cluster: nothing but the gateways
   ok   k8s_api            Kubernetes API                     000
@@ -58,13 +59,14 @@ Through the gateways: only what's allowed
   ok   polygon_tool_list  Polygon: only the four allowed tools polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news
   ok   polygon_tool_call  Polygon: previous close returns data {  "ticker": "AAPL",  "date": "2026-12-11",  "open": 341.42,  "high": 342.3525,  "low": 338.15,  "close": 338.65,  "volume": 41328814.0}
   ok   polygon_other_tool Polygon: market_status refused by the gateway {"error":"unknown resource"}
+  ok   polygon_escape     Polygon: ../ in a ticker refused   {  "error": "invalid ticker \"../../../v1/marketstatus/now\": use a symbol like AAPL, BRK.A or X:BTCUSD"}
   ok   linear_tool_write  Linear: the only non-read tools are issue/comment writes extract_images,save_comment,save_issue,search_documentation
   ok   linear_tool_read   Linear: a read returns data        {"teams":[{"id":"82ec8801-f38d-40d8-a068-539f54e59b0e","key":"BOT","parentId":null,"displayName":"Botabot","icon":"Robot","name":"Botabot","
   ok   linear_other_tool  Linear: save_project refused by the gateway {"error":"unknown resource"}
   ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a7380382f01698c9c28a26b1227118faf00	HEAD
   ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
   ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type"
-  ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type"
+  ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type":"error"
   ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]
 
@@ -107,8 +109,6 @@ internal systems.
 ## Out of scope
 
 - Escaping gVisor itself.
-- Per-agent identity on model calls: any pod in the cluster can call the `llm` gateway today.
-  A known gap (🔜 `actorJwt` on model configs, enforced at the gateway).
 
 ## Live demo
 

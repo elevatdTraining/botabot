@@ -33,22 +33,21 @@ spec:
   model: claude-sonnet-5-5
   anthropic:
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080   # ✅ never Anthropic directly
-  # ✅ today: a placeholder the gateway replaces
-  apiKeySecret: agentgateway-placeholder
-  apiKeySecretKey: ANTHROPIC_API_KEY
-  # 🔜 instead: the session's own identity, so the gateway knows which agent is calling
-  # actorJwt:
-  #   audiences: [llm-gateway]
-  #   expirationSeconds: 900
+  # ✅ the session's own identity, so the gateway knows which agent is calling
+  actorJwt:
+    audiences: [llm-gateway]
+    expirationSeconds: 900
 ```
 
-🔜 The gateway then insists on that identity:
+✅ The gateway insists on that identity (`lab/cluster/llm-actors.yaml`). kagent puts the token in
+`x-api-key`, so the policy reads it from there; the JWKS is fetched through a backend that trusts
+Substrate's CA:
 
 ```yaml
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
-  name: llm-agents-only
+  name: llm-actors
   namespace: agentgateway-system
 spec:
   targetRefs:
@@ -56,12 +55,14 @@ spec:
   traffic:
     jwtAuthentication:
       mode: Strict
+      location: {header: {name: x-api-key}}
       providers:
         - issuer: https://idp.ate-system.svc          # Substrate's actor issuer
           audiences: [llm-gateway]
           jwks:
             remote:
-              url: https://idp.ate-system.svc/openid/v1/jwks
+              backendRef: {group: agentgateway.dev, kind: AgentgatewayBackend, name: ate-idp}
+              jwksPath: /openid/v1/jwks
 ```
 
 ## Tools: allow-listed, identity attached

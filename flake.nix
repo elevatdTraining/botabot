@@ -185,11 +185,11 @@
             '';
           };
 
-          # kind + kagent + agentgateway + Entra lab (see lab/README.md). Needs Docker running.
+          # Lab tools only (the default shell has them too); see lab/README.md.
           lab = pkgs.mkShell {
             packages = with pkgs; [ azure-cli jq git ] ++ labTools pkgs;
             shellHook = ''
-              echo "botabot lab shell: az login → (cd lab/tofu && tofu apply) → lab/up.sh"
+              echo "botabot lab shell: az login → lab/vm.sh start → lab/vm.sh tailnet (see lab/README.md)"
             '';
           };
         });

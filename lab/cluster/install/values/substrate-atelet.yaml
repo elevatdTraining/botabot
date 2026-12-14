@@ -1,0 +1,21 @@
+ateApi:
+  authorization:
+    bootstrapOwners:
+      - spiffe://cluster.local/ns/kagent/sa/kagent-controller
+      - system:serviceaccount:ate-system:ate-client
+atenetRouter:
+  ingressAllowedSPIFFEIDs:
+    - spiffe://cluster.local/ns/kagent/sa/kagent-controller
+credentialProvider:
+  namespacePolicies:
+    - allowedNamespaces: [kagent]
+      atespace: kagent
+objectStore:
+  backend: s3
+  credentialsSecret: kagent-rustfs-credentials   # made by install.sh
+  endpoint: http://rustfs.ate-system.svc:9000
+  pathStyle: true
+  region: us-east-1
+preview:
+  - PerTemplateSnapshotLocation
+  - GoldenEgressPolicy

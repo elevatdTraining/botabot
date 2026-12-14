@@ -22,7 +22,7 @@ agentgateway v1.8:
 | `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows the create/update/comment/read tools only (`save_issue`, `save_comment`, all `get_*`/`list_*`), and refuses deletes/admin. Needs the `linear-api-key` Secret (see the file). |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-locked`: Exa for the web, and the coder as a kagent subagent (`coder-worker`) in the same sandbox and session. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
-| `tailscale-ui.yaml` + `lab/tailscale-operator.sh` | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`) and the kagent web UI at `https://botabot-kagent-ui.<tailnet>.ts.net`, for admins only (below). Needs `lab/out/tailscale.env`. |
+| `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 
@@ -93,53 +93,33 @@ The kagent route also forwards `/api/kagent.api.v1.ScheduledRunService/`, so Bot
 can reach kagent's scheduled runs (gRPC-Web over HTTP/1.1) with the same sign-in. Each schedule
 belongs to the person who made it, and its runs are their sessions.
 
-## The Tailscale operator and the admin-only kagent UI
+## The Tailscale operator and what is on the tailnet
 
-`lab/tailscale-operator.sh` (run from your Mac, VM up) installs the Tailscale Kubernetes operator
-in the `tailscale` namespace with a pinned chart (`tailscale/tailscale-operator` 1.106.5 from
-`https://pkgs.tailscale.com/helmcharts`), then applies `tailscale-ui.yaml`, an Ingress that puts
-the kagent UI on the tailnet as `botabot-kagent-ui` over HTTPS. The operator's own device is
-`botabot-lab-operator`: the tailnet already has another cluster's `tailscale-operator-1`, which
-this must not collide with or touch. `lab/tailscale-operator.sh status` shows the pods and Ingress.
+The tailnet's policy, tags, the operator's OAuth client and the agentgateway Service are code in
+`infra/tailnet` (OpenTofu): change them there and `tofu apply`, never in the admin console. Only
+the owner reaches `tag:botabot-lab`; the policy's tests check that other members can't.
 
-**Credentials.** An OAuth client with write scopes Devices: Core, Auth Keys and Services, tagged
-`tag:k8s-operator`. `infra/tailnet` makes it and writes `lab/out/tailscale.env`
-(`TS_OAUTH_CLIENT_ID`, `TS_OAUTH_CLIENT_SECRET`, git-ignored). The script sends the file over ssh
-stdin into the `operator-oauth` Secret; the secret never appears in helm values or the release.
+| Name | What | How |
+|---|---|---|
+| `botabot-lab` | The VM itself (ssh, kagent through its gateway on `:8083`, the GitHub sign-in callback). Tagged `tag:botabot-lab`. | `lab/vm.sh tailnet` |
+| `https://agentgateway.<tailnet>.ts.net` | The admin UI of the `llm` gateway (it only listens inside its pod, so the VM port-forwards it). | Tailscale Service `svc:agentgateway`, hosted by the VM (`lab/vm.sh tailnet`) |
+| `botabot-lab-operator` | The Tailscale Kubernetes operator (chart 1.106.5, namespace `tailscale`). Its proxies are tagged `tag:botabot-lab`. | `lab/tailscale-operator.sh` |
+| `https://kagent.<tailnet>.ts.net` | The kagent web UI. **Not applied:** it needs an Entra sign-in in front first (`docs/superpowers/specs/2026-12-14-kagent-ui-signin-design.md`). | `lab/tailscale-operator.sh ui` |
 
-**Tailnet policy** (in `infra/tailnet/policy.hujson`, applied with tofu, never the console):
+**The operator.** `lab/tailscale-operator.sh` (from your Mac, VM up) installs it with a pinned chart
+(`tailscale/tailscale-operator` 1.106.5 from `https://pkgs.tailscale.com/helmcharts`). Its device is
+`botabot-lab-operator`, apart from the other cluster's `tailscale-operator`. Its OAuth client
+(Devices: Core, Auth Keys, Services; tagged `tag:k8s-operator`) comes from `infra/tailnet`, which
+writes `lab/out/tailscale.env`; the script sends it over ssh stdin into the `operator-oauth` Secret,
+so it never appears in helm values. `lab/tailscale-operator.sh status` shows the pods and Ingresses.
 
-```jsonc
-"tagOwners": {
-  "tag:k8s-operator": ["autogroup:admin"],
-  "tag:k8s":          ["tag:k8s-operator"],
-},
-"grants": [
-  // Only you reach what the lab's operator exposes. Your login is at the admin console's top right.
-  { "src": ["<you>@github"], "dst": ["tag:k8s"], "ip": ["443"] },
-],
-```
+**Why the kagent UI waits.** Its nginx forwards `/api`, `/a2a` and `/mcp` to the controller with no
+token, and kagent in trusted-proxy mode would believe it. So the controller's NetworkPolicy
+(`kagent-auth.yaml`) doesn't admit the UI pod. The design puts oauth2-proxy (Entra) in front and
+sends the UI's calls through the `kagent` gateway, which checks the token.
 
-That grant is what makes the UI admin-only, so check that no broader rule also reaches
-`tag:k8s` (a legacy `{"action":"accept","src":["*"],"dst":["*:*"]}` ACL does: narrow it first).
-Never add `tailscale.com/funnel` to anything here. `tag:k8s` is shared with any other cluster's
-proxies that use the default tag; to keep the lab apart, give it its own proxy tag (for example
-`tag:botabot-lab`, owned by `tag:k8s-operator`, set with `proxyConfig.defaultTags` and the
-Ingress annotation) and grant that instead.
-
-**What the UI can do.** The page loads, but it shows no agents or sessions: its nginx forwards
-`/api`, `/a2a` and `/mcp` to the controller without a sign-in, and the controller's
-NetworkPolicy (`kagent-auth.yaml`) does not admit the UI pod, on purpose. Admitting it would let
-anyone who reaches the page act in kagent with no Entra token (trusted-proxy mode). Put a
-sign-in in front first (for example oauth2-proxy with Entra, sending the token on), then add the
-UI to that NetworkPolicy.
-
-**Worth exposing the same way later** (each an Ingress like `tailscale-ui.yaml`, admins only):
-the agentgateway admin UI (`agentgateway-system`, port 15000, today a `tailscale serve` on the
-VM), which would retire the VM's port-forward services; kagent through its gateway (today
-`botabot-lab:8083`); and, read-only, rustfs's console in `ate-system`. Keep the kagent controller
-itself (8083 on the controller Service), postgres, git-broker and the model and tools gateways
-off the tailnet: they trust their callers or hold credentials.
+**Keep off the tailnet:** the kagent controller itself, postgres, git-broker, and the model and
+tools gateways. They trust their callers or hold credentials. Never use Funnel here.
 
 ## GitHub access (two organizations)
 

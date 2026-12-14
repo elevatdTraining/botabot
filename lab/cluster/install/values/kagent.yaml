@@ -1,0 +1,31 @@
+# kagent 1.0.1, as `kagent install` set it for the lab. The Anthropic key is passed by
+# install.sh (--set-file), never written here. Trusted-proxy auth and the runtime gateway are
+# set afterwards (lab/cluster/README.md, "People").
+config:
+  server:
+    grpcReflection: true
+  substrate:
+    apiEndpoint: dns:///api.ate-system.svc:443
+    routerUrl: https://atenet-router.ate-system.svc:443
+controller:
+  substrateClientCertificate:
+    enabled: true
+database:
+  postgres:
+    clientCertificate:
+      enabled: true
+harnesses:
+  enabled: true
+providers:
+  default: anthropic
+  azureOpenAI:
+    config:
+      apiVersion: "2024-10-21"
+    model: gpt-5-mini
+  openAI:
+    config:
+      apiFormat: responses
+    model: gpt-5-mini
+substrateWorkerPool:
+  create: true
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0

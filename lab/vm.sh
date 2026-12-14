@@ -73,7 +73,8 @@ create)
   ssh_vm 'bash -s' <<'REMOTE'
 set -euo pipefail
 sudo apt-get update -qq
-sudo apt-get install -y -qq docker.io jq curl git postgresql-client >/dev/null
+# docker-buildx: `docker build` with a per-Dockerfile .dockerignore (connectors/polygon keeps secrets out of the context).
+sudo apt-get install -y -qq docker.io docker-buildx jq curl git postgresql-client >/dev/null
 sudo usermod -aG docker "$USER"
 # Many pods (Substrate, kagent, gVisor workers) watch files; kind's defaults run out.
 echo 'fs.inotify.max_user_watches=1048576

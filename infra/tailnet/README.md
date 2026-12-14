@@ -102,3 +102,11 @@ This writes `lab/out/tailscale.env` (mode 0600), which the lab's operator instal
 - Turn on key expiry for servers you've disabled it for, or tag them so the expiry rules are
   explicit.
 - Move DNS settings into this stack (`tailscale_dns_nameservers`, `tailscale_dns_preferences`).
+
+## State
+
+`terraform.tfstate` lives only in this folder on your laptop (git-ignored), and it holds the
+operator's OAuth secret. Keep it out of git and backups you share. If it's lost, nothing on the
+tailnet breaks: `./fetch-policy.sh`, `tofu import tailscale_acl.policy acl`, and import the
+device tags and the Service the same way; the operator's OAuth client would be recreated
+(rerun `lab/tailscale-operator.sh` afterwards) and the old one deleted in the admin console.
