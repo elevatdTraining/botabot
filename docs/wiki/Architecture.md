@@ -1,0 +1,121 @@
+# Architecture
+
+**As of 2026-12-14.** The whole system, from the Botabot app on your Mac to the agents' sandboxes, the gateways they must go through, the connectors behind those gateways, and the outside services. A PDF of this page is in `docs/wiki/Architecture.pdf`. Dashed boxes are designed but not built yet.
+
+```mermaid
+flowchart TB
+  classDef ui fill:#f3eefc,stroke:#7b5cc4,color:#2a1a4e
+  classDef gw fill:#fff4e0,stroke:#d48806,color:#3d2600
+  classDef ctl fill:#eaf4fb,stroke:#3b82b5,color:#0f2b40
+  classDef sbx fill:#fdecec,stroke:#c94a4a,color:#4a1010
+  classDef conn fill:#e8f7ee,stroke:#2f9e5b,color:#0f3d22
+  classDef ext fill:#f2f2f2,stroke:#888,color:#222
+  classDef planned fill:#ffffff,stroke:#999,stroke-dasharray:5 4,color:#666
+
+  subgraph MAC["Your Mac"]
+    UI["Botabot app (Rust, GPUI)<br/>fleet view · composer · approvals<br/>schedules · GitHub link"]:::ui
+    Local["local backends<br/>Claude Code CLI · Agent SDK"]:::ui
+    Srv["Botabot server<br/>sign-in discovery"]:::ui
+  end
+
+  ENTRA["Entra ID<br/>sign-in, app roles,<br/>OBO (mail)"]:::ext
+  TS["Tailscale<br/>botabot-lab:8083<br/>agentgateway.&lt;tailnet&gt;<br/>/github/callback"]:::ext
+
+  subgraph VM["botabot-lab: Azure VM, kind cluster"]
+    KGW["kagent gateway<br/>Entra token + Botabot role"]:::gw
+
+    subgraph KAGENT["kagent + Agent Substrate"]
+      CTL["kagent controller<br/>agents, sessions,<br/>schedules, A2A"]:::ctl
+      subgraph SBX["gVisor sandboxes, one per session<br/>no internet, no credentials; arrows 4 and 5 apply to each"]
+        ASSIST["assistant<br/>+ coder-worker subagent"]:::sbx
+        CODER["coder"]:::sbx
+        K8S["k8s-helper"]:::sbx
+        PROBE["probe<br/>(isolation proof)"]:::sbx
+        MAILAG["mail agent"]:::planned
+      end
+      EGRESS["Substrate egress<br/>grants per agent, adds the<br/>session's actor token"]:::ctl
+    end
+
+    subgraph AGW["agentgateway: every way out"]
+      RT["kagent-runtime<br/>runtime gRPC only"]:::gw
+      LLM["llm<br/>actor token required,<br/>llm-guard check, WIF token"]:::gw
+      TOOLS["tools<br/>per-tool allow-lists<br/>exa · polygon · linear"]:::gw
+      GIT["git<br/>to git-broker"]:::gw
+      MAILGW["mail<br/>ext_authz + OBO"]:::planned
+    end
+
+    subgraph CONN["connectors and helpers"]
+      GUARD["llm-guard<br/>no server-side tools"]:::conn
+      WIF["anthropic-wif<br/>token refresher"]:::conn
+      POLY["polygon-mcp (Rust)"]:::conn
+      BROKER["git-broker (Go)<br/>person's GitHub token"]:::conn
+      MSB["ms-broker + mail-mcp<br/>(Rust)"]:::planned
+    end
+  end
+
+  subgraph OUT["Outside services"]
+    ANT["Anthropic API"]:::ext
+    EXA["Exa"]:::ext
+    PG["Polygon.io"]:::ext
+    LIN["Linear"]:::ext
+    GH["GitHub"]:::ext
+    GRAPH["Microsoft Graph"]:::planned
+  end
+
+  UI -- 1 --> Srv
+  UI -- 2 --> ENTRA
+  UI -- 3 --> TS --> KGW --> CTL
+  UI --- Local
+  CTL -- 4 --> ASSIST
+  ASSIST -- 5 --> EGRESS
+  EGRESS --> RT --> CTL
+  EGRESS --> LLM
+  EGRESS --> TOOLS
+  EGRESS --> GIT
+  EGRESS -.-> MAILGW
+  LLM -- 6 --> GUARD
+  WIF -. token .-> LLM
+  LLM --> ANT
+  TOOLS -- 7 --> EXA
+  TOOLS --> POLY --> PG
+  TOOLS --> LIN
+  GIT -- 8 --> BROKER --> GH
+  MAILGW -.-> MSB -.-> GRAPH
+  KGW -- 9 --> BROKER
+```
+
+**What happens, by number:**
+
+1. The app asks the Botabot server how to sign in (`/.well-known/botabot`).
+2. You sign in with Entra (auth code + PKCE). The token carries a `Botabot.User` or `Botabot.Admin` role.
+3. The app talks A2A and REST to kagent over the tailnet, through the `kagent` gateway, which requires that Entra token. The local backends (Claude Code CLI, Agent SDK) run on the Mac and skip the cluster entirely.
+4. kagent wakes the session's sandbox under Agent Substrate: gVisor, the session's durable workspace, no network except its egress grants.
+5. Everything a sandbox sends goes through Substrate's egress, which allows only the agent's granted origins (all inside agentgateway) and adds the session's signed actor token. The sandbox only ever holds placeholders.
+6. Model calls: the `llm` gateway requires the actor token, has `llm-guard` refuse Anthropic's server-side tools, and adds a short-lived Anthropic token that `anthropic-wif` gets by workload identity federation. There is no API key anywhere.
+7. Tools: the `tools` gateway lets through only the allowed tool names for Exa, Polygon (our Rust connector, which holds the Polygon key) and Linear (the gateway holds the key).
+8. Git: the `git` gateway sends clones and pushes to `git-broker`, which works out whose session it is from kagent and uses that person's own GitHub token. Pushes never touch the default branch.
+9. Linking GitHub (and, later, mail) goes from the app through the `kagent` gateway to the broker.
+
+## Who can reach what
+
+| From | Can reach | Can't reach |
+|---|---|---|
+| Your Mac (tailnet) | `kagent` gateway (Entra token required), the agentgateway admin UI (`tag:botabot-lab`, owner only) | everything else in the cluster |
+| A sandbox | its granted origins on agentgateway: `kagent-runtime`, `llm`, `tools` (allowed tools only), `git` | the internet, cloud metadata, the Kubernetes API, the kagent controller, connectors directly |
+| agentgateway | the connectors, and HTTPS out (each gateway only to its own services) | — |
+| A connector or broker | its one upstream over HTTPS | everything else outside (egress NetworkPolicy) |
+| Any other pod | in-cluster services | the internet (default-deny egress in every namespace) |
+
+`lab/isolation.sh` proves the sandbox row from inside a live sandbox; `lab/egress-check.sh` proves the egress policy; `docs/wiki/Isolation.md` lists every layer.
+
+## Where to read more
+
+| Topic | Page |
+|---|---|
+| A prompt from Enter to reply | `docs/wiki/Prompt-Flow.md` |
+| Isolation layers and the proof | `docs/wiki/Isolation.md` |
+| Agent identity (actor tokens, OBO) | `docs/wiki/Agent-Identity.md` |
+| Model gateway | `docs/wiki/Inference-Gateway.md` |
+| Mail over Graph (planned) | `docs/wiki/Mail-Architecture.md` |
+| The app's own structure | `README.md` → Architecture |
+| Lab manifests | `lab/cluster/README.md` |
