@@ -18,6 +18,9 @@
         overlays = [ rust-overlay.overlays.default ];
       }));
 
+      # The lab's cluster and infra tools (lab/, infra/tailnet), in both dev shells.
+      labTools = pkgs: with pkgs; [ kind kubectl kubernetes-helm opentofu curl gettext ];
+
       rustToolchain = pkgs: pkgs.rust-bin.stable.latest.default.override {
         extensions = [ "rust-src" "rust-analyzer" "clippy" ];
         targets = [ "x86_64-pc-windows-gnu" ];
@@ -165,9 +168,16 @@
         let inherit (pkgs) lib stdenv; in
         {
           default = pkgs.mkShell {
-            packages = with pkgs; [ (rustToolchain pkgs) pkg-config cmake nodejs_22 cargo-watch azure-cli gh jq ]
+            # git from nix: macOS's /usr/bin/git is an xcrun shim, and nix's xcrun (first on
+            # PATH in this shell) can't find it ("tool 'git' not found").
+            packages = with pkgs; [ (rustToolchain pkgs) pkg-config cmake nodejs_22 cargo-watch azure-cli gh jq git ]
+              ++ labTools pkgs
               ++ lib.optionals stdenv.hostPlatform.isLinux (linuxRuntimeLibs pkgs)
-              ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_15 rustPlatform.bindgenHook ];
+              ++ lib.optionals stdenv.hostPlatform.isDarwin [ rustPlatform.bindgenHook ];
+            # The SDK goes in buildInputs, not packages: as a native input it set only the
+            # *_FOR_BUILD variables (15.x) while the host kept stdenv's default (14.x), and
+            # clang refuses the mix ("Multiple conflicting values defined for DEVELOPER_DIR").
+            buildInputs = lib.optionals stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
             LD_LIBRARY_PATH = lib.optionalString stdenv.hostPlatform.isLinux
               (lib.makeLibraryPath (linuxRuntimeLibs pkgs));
             shellHook = ''
@@ -177,7 +187,7 @@
 
           # kind + kagent + agentgateway + Entra lab (see lab/README.md). Needs Docker running.
           lab = pkgs.mkShell {
-            packages = with pkgs; [ kind kubectl kubernetes-helm opentofu azure-cli jq curl gettext ];
+            packages = with pkgs; [ azure-cli jq git ] ++ labTools pkgs;
             shellHook = ''
               echo "botabot lab shell: az login → (cd lab/tofu && tofu apply) → lab/up.sh"
             '';
