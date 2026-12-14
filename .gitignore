@@ -7,3 +7,6 @@
 /dist
 /.direnv
 .superpowers/
+/infra/tailnet/.terraform
+/infra/tailnet/*.tfstate*
+/infra/tailnet/.env

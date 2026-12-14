@@ -96,7 +96,7 @@ allow-ip) allow_ip ;;
 tailnet)
   # Port-forwards as services on the VM (localhost only), published on the tailnet by
   # `tailscale serve`: kagent through its agentgateway (8083, Entra sign-in required) and
-  # agentgateway's admin UI (15000). Nothing is opened to the internet. The kagent web UI
+  # agentgateway's admin UI (the svc:agentgateway Service). Nothing is opened to the internet. The kagent web UI
   # isn't published: it can't reach the controller until it has its own sign-in
   # (lab/cluster/kagent-auth.yaml).
   ssh_vm 'bash -s' <<'REMOTE'
@@ -123,7 +123,10 @@ sudo systemctl disable --now pf-kagent-ui 2>/dev/null || true
 sudo systemctl enable --now pf-kagent-controller pf-agentgateway-admin
 sudo tailscale serve --bg --http=8083 http://127.0.0.1:18083 >/dev/null
 sudo tailscale serve --http=8080 off 2>/dev/null || true
-sudo tailscale serve --bg --http=15000 http://127.0.0.1:15001 >/dev/null
+sudo tailscale serve --http=15000 off 2>/dev/null || true
+# agentgateway's admin UI as its own Tailscale Service, https://agentgateway.<tailnet>.ts.net
+# (svc:agentgateway, defined in infra/tailnet; the VM must carry tag:botabot-lab to host it).
+sudo tailscale serve --service=svc:agentgateway --https=443 http://127.0.0.1:15001 >/dev/null
 # GitHub's sign-in redirect for git-broker, over HTTPS with the tailnet's certificate: only this
 # one path is served on 443 (register https://<vm>.<tailnet>.ts.net/github/callback in the App).
 sudo tailscale serve --bg --https=443 --set-path=/github/callback http://127.0.0.1:18083/github/callback >/dev/null

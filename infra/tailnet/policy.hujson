@@ -1,0 +1,169 @@
+// Example/default ACLs for unrestricted connections.
+{
+	// Declare static groups of users. Use autogroups for all users or users with a specific role.
+	// "groups": {
+	//   "group:example": ["alice@example.com", "bob@example.com"],
+	// },
+
+	// Define the tags which can be applied to devices and by which users.
+	// "tagOwners": {
+	//   "tag:example": ["autogroup:admin"],
+	// },
+
+	// Define grants that govern access for users, groups, autogroups, tags,
+	// Tailscale IP addresses, and subnet ranges.
+	"grants": [
+		// The owner reaches everything, including exit nodes.
+		{
+			"src": ["samilton@github"],
+			"dst": ["*", "autogroup:internet"],
+			"ip":  ["*"],
+		},
+		// Other members: their own devices, the shared cluster's services (tag:k8s),
+		// git, and exit nodes. Not other people's devices, and not tag:botabot-lab.
+		{
+			"src": ["autogroup:member"],
+			"dst": ["autogroup:self", "tag:k8s", "tag:git", "autogroup:internet"],
+			"ip":  ["*"],
+		},
+		// Infrastructure tags talk among themselves as before. tag:botabot-lab is
+		// deliberately absent: nothing but the owner reaches the lab's admin UIs.
+		{
+			"src": ["tag:k8s", "tag:k8s-node", "tag:k8s-operator", "tag:git"],
+			"dst": ["tag:k8s", "tag:k8s-node", "tag:k8s-operator", "tag:git", "autogroup:internet"],
+			"ip":  ["*"],
+		},
+
+		// Allow users in "group:example" to access "tag:example", but only from
+		// devices that are running macOS and have enabled Tailscale client auto-updating.
+		// {"src": ["group:example"], "dst": ["tag:example"], "ip": ["*"], "srcPosture":["posture:autoUpdateMac"]},
+	],
+
+	// Define postures that will be applied to all rules without any specific
+	// srcPosture definition.
+	// "defaultSrcPosture": [
+	//      "posture:anyMac",
+	// ],
+
+	// Define device posture rules requiring devices to meet
+	// certain criteria to access parts of your system.
+	// "postures": {
+	//      // Require devices running macOS, a stable Tailscale
+	//      // version and auto update enabled for Tailscale.
+	//  "posture:autoUpdateMac": [
+	//      "node:os == 'macos'",
+	//      "node:tsReleaseTrack == 'stable'",
+	//      "node:tsAutoUpdate",
+	//  ],
+	//      // Require devices running macOS and a stable
+	//      // Tailscale version.
+	//  "posture:anyMac": [
+	//      "node:os == 'macos'",
+	//      "node:tsReleaseTrack == 'stable'",
+	//  ],
+	// },
+
+	// Define users and devices that can use Tailscale SSH.
+	"ssh": [
+		// Allow all users to SSH into their own devices in check mode.
+		// Comment this section out if you want to define specific restrictions.
+		{
+			"src": ["autogroup:member"],
+			"dst": ["autogroup:self", "tag:git"],
+
+			"users": [
+				"autogroup:nonroot",
+				"root",
+				"samilton@gmail.com",
+				"sam",
+			],
+
+			"action": "accept",
+		},
+	],
+
+	"nodeAttrs": [
+		{
+			// Funnel policy, which lets tailnet members control Funnel
+			// for their own devices.
+			// Learn more at https://tailscale.com/kb/1223/tailscale-funnel/
+			"target": ["autogroup:member"],
+
+			"attr": ["funnel"],
+		},
+		{
+			"target": ["*"],
+
+			"app": {
+				"tailscale.com/app-connectors": [
+					{
+						"name":        "github",
+						"connectors":  ["tag:git"],
+						"presetAppID": "github",
+					},
+				],
+			},
+		},
+	],
+
+	"acls": [
+		{
+			"action": "accept",
+			"src":    ["autogroup:member"],
+			"dst":    ["tag:git:443"],
+		},
+		{
+			"action": "accept",
+			"src":    ["autogroup:member"],
+			"dst":    ["tag:git:3000"],
+		},
+		{
+			"action": "accept",
+			"src":    ["autogroup:member"],
+			"dst":    ["tag:git:22"],
+		},
+	],
+
+	"tagOwners": {
+		"tag:git":          ["autogroup:admin"],
+		"tag:tofu":         ["autogroup:admin"],
+		"tag:k8s-node":     ["samilton@gmail.com", "tag:tofu"],
+		"tag:k8s-operator": ["samilton@gmail.com", "tag:tofu"],
+		"tag:k8s":          ["tag:k8s-operator"],
+		// botabot lab proxies (kagent / agentgateway UIs): owner-only, see grants.
+		"tag:botabot-lab":  ["tag:k8s-operator", "tag:tofu"],
+	},
+
+	"autoApprovers": {
+		// The botabot lab VM may host the lab's Services without a manual approval.
+		"services": {
+			"svc:agentgateway": ["tag:botabot-lab"],
+		},
+		"routes": {
+			"10.42.0.0/16": ["tag:k8s-operator"], // k3s default pod CIDR
+			"10.43.0.0/16": ["tag:k8s-operator"], // k3s default service CIDR
+		},
+	},
+
+	// Checked by Tailscale on every save: a policy that fails these is rejected.
+	"tests": [
+		{
+			"src":    "samilton@github",
+			"accept": ["tag:botabot-lab:443", "tag:k8s:443", "tag:k8s-node:22"],
+		},
+		{
+			"src":    "bedrow17@github",
+			"accept": ["tag:k8s:443", "tag:git:443"],
+			"deny":   ["tag:botabot-lab:443", "tag:k8s-node:22"],
+		},
+	],
+
+	// Test access rules every time they're saved.
+	// "tests": [
+	//   {
+	//       "src": "alice@example.com",
+	//       "accept": ["tag:example"],
+	//       "deny": ["100.101.102.103:443"],
+	//   },
+	// ],
+}

@@ -1,0 +1,38 @@
+# NOT APPLIED until the UI has an Entra sign-in in front (see the kagent UI sign-in design).
+# The kagent web UI on the tailnet, for admins only: https://kagent.<tailnet>.ts.net
+#
+# The Tailscale operator (lab/tailscale-operator.sh installs it, pinned) sees this Ingress, starts
+# a proxy pod in the `tailscale` namespace, and joins it to the tailnet as the device
+# `kagent`, tagged tag:botabot-lab, with a Let's Encrypt certificate for its MagicDNS name.
+# Nothing here is on the public internet: no Funnel (that would need the
+# tailscale.com/funnel annotation, which this file must never carry).
+#
+# Why admin-only: the UI's nginx passes requests to the kagent controller with no sign-in of its
+# own, and the controller runs in trusted-proxy mode (kagent-auth.yaml), so the UI is not a safe
+# door for people. Two things keep it that way:
+#   1. Tailnet policy: only your own login may reach tag:k8s (the grant in lab/cluster/README.md,
+#      kept in infra/tailnet/policy.hujson). Without that grant, whoever the tailnet's other
+#      rules admit can open this page.
+#   2. The controller's NetworkPolicy (kagent-auth.yaml) does not admit the UI pod, so the UI's
+#      /api, /a2a and /mcp calls get no answer. The page loads; it shows no agents or sessions.
+#      Admitting the UI there is a separate decision: it would make this page a way to act in
+#      kagent without an Entra token, so it needs its own sign-in in front first.
+#
+#   kubectl apply -f lab/cluster/tailscale-ui.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kagent-ui-tailnet
+  namespace: kagent
+  annotations:
+    tailscale.com/tags: tag:botabot-lab
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: kagent-ui
+      port:
+        number: 8080
+  tls:
+    - hosts:
+        - kagent
