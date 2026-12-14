@@ -51,6 +51,8 @@ pub struct Confirmations {
     answering: HashSet<String>,
     /// A failed answer: (id, why).
     error: Option<(String, String)>,
+    /// Bumped on every sign-in and sign-out: a poll fetched for an earlier account is dropped.
+    generation: u64,
 }
 
 impl Fleet {
@@ -212,17 +214,18 @@ impl Fleet {
             return;
         }
         self.confirm.polling = true;
+        let generation = self.confirm.generation;
         let url = self.m365_url(cx);
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { confirm::pending(&url) }).await;
             let _ = this.update(cx, |this, cx| {
+                if this.confirm.generation != generation {
+                    // Fetched for an account that's since signed out (or for the one before).
+                    return;
+                }
                 this.confirm.polling = false;
                 match result {
                     Ok(list) => {
-                        // Signed out while asking: show nothing.
-                        if this.account.is_none() {
-                            return;
-                        }
                         let answered = &this.confirm.answered;
                         let list: Vec<Pending> = list.into_iter().filter(|p| !answered.contains(&p.id)).collect();
                         if list != this.confirm.pending {
@@ -239,7 +242,8 @@ impl Fleet {
 
     /// Forgets confirmations (on sign-out, or when a different person signs in).
     pub(super) fn clear_confirmations(&mut self) {
-        self.confirm = Confirmations::default();
+        let generation = self.confirm.generation + 1;
+        self.confirm = Confirmations { generation, ..Default::default() };
     }
 
     fn answer_confirmation(&mut self, p: Pending, allow: bool, cx: &mut Context<Self>) {
@@ -274,45 +278,44 @@ impl Fleet {
         cx.notify();
     }
 
-    /// One card per step waiting for you that one of this conversation's sessions asked for.
-    pub(super) fn render_confirmations(&self, sessions: &[String], cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        self.confirm
-            .pending
-            .iter()
-            .filter(|p| sessions.contains(&p.session))
-            .map(|p| {
-                let busy = self.confirm.answering.contains(&p.id);
-                let error = self.confirm.error.as_ref().filter(|(id, _)| *id == p.id).map(|(_, e)| e.clone());
-                let (allow, deny) = (p.clone(), p.clone());
-                div()
-                    .mx_5()
-                    .mb_3()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::accent())
-                    .bg(theme::with_alpha(theme::accent(), 0.08))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_sm()
-                    .child(div().child(p.prompt()))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(button(SharedString::from(format!("confirm-allow-{}", p.id)), "Allow", Kind::Primary).on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| this.answer_confirmation(allow.clone(), true, cx),
-                            )))
-                            .child(button(SharedString::from(format!("confirm-deny-{}", p.id)), "Deny", Kind::Danger).on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| this.answer_confirmation(deny.clone(), false, cx),
-                            )))
-                            .when(busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("Sending…")))
-                            .when_some(error, |d, e| d.child(div().text_xs().text_color(theme::red()).child(e))),
-                    )
-                    .into_any_element()
-            })
-            .collect()
+    /// The step waiting for you that this conversation's sessions asked for first, with how many
+    /// more wait behind it (answering it reveals the next).
+    pub(super) fn render_confirmations(&self, sessions: &[String], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (p, more) = confirm::first_for(&self.confirm.pending, sessions);
+        let p = p?;
+        let busy = self.confirm.answering.contains(&p.id);
+        let error = self.confirm.error.as_ref().filter(|(id, _)| *id == p.id).map(|(_, e)| e.clone());
+        let (allow, deny) = (p.clone(), p.clone());
+        Some(
+            div()
+                .mx_5()
+                .mb_3()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::accent())
+                .bg(theme::with_alpha(theme::accent(), 0.08))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
+                .child(div().child(p.prompt()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(button(SharedString::from(format!("confirm-allow-{}", p.id)), "Allow", Kind::Primary).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.answer_confirmation(allow.clone(), true, cx),
+                        )))
+                        .child(button(SharedString::from(format!("confirm-deny-{}", p.id)), "Deny", Kind::Danger).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.answer_confirmation(deny.clone(), false, cx),
+                        )))
+                        .when(busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("Sending…")))
+                        .when(more > 0, |d| d.child(div().text_xs().text_color(theme::text_muted()).child(format!("+{more} more waiting"))))
+                        .when_some(error, |d, e| d.child(div().text_xs().text_color(theme::red()).child(e))),
+                )
+                .into_any_element(),
+        )
     }
 }

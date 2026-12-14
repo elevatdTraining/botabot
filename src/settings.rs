@@ -262,7 +262,7 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().flex_1().text_color(theme::green()).child(format!("Microsoft 365 connected as {}", s.upn.clone().unwrap_or_default())))
+                .child(div().flex_1().text_color(theme::green()).child(format!("Microsoft 365 connected as {}", s.upn.as_deref().unwrap_or("your account"))))
                 .child(chip("m365-reconnect", "Reconnect", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.connect_m365(cx))))
                 .child(chip("m365-disconnect", "Disconnect", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect_m365(cx))))
                 .into_any_element(),

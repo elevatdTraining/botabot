@@ -20,14 +20,34 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The card's text.
+    /// The card's text: one line (tool and summary come, in the end, from an agent that read
+    /// untrusted content, so line breaks and control characters can't draw text that looks like
+    /// the app's own), at most PROMPT_MAX characters.
     pub fn prompt(&self) -> String {
-        format!("The assistant wants to {}: {}", self.tool, self.summary)
+        let raw = format!("The assistant wants to {}: {}", self.tool, self.summary);
+        let line = raw.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        if line.chars().count() <= PROMPT_MAX {
+            return line;
+        }
+        let mut cut: String = line.chars().take(PROMPT_MAX).collect();
+        cut.push('…');
+        cut
     }
 }
 
+/// The longest a confirmation card's text gets.
+pub const PROMPT_MAX: usize = 300;
+
 /// The message sent to the session after Allow, so the agent goes on.
 pub const CONFIRMED: &str = "Confirmed: go ahead";
+
+/// The step a conversation shows (its oldest; answering it reveals the next), and how many more
+/// of its steps are waiting. `sessions` are the conversation's kagent context ids.
+pub fn first_for<'a>(pending: &'a [Pending], sessions: &[String]) -> (Option<&'a Pending>, usize) {
+    let mine: Vec<&Pending> = pending.iter().filter(|p| sessions.contains(&p.session)).collect();
+    let first = mine.iter().copied().min_by(|a, b| a.created_at.cmp(&b.created_at));
+    (first, mine.len().saturating_sub(1))
+}
 
 pub fn parse_pending(v: &Value) -> Vec<Pending> {
     let Some(list) = v.as_array() else { return Vec::new() };
@@ -108,6 +128,34 @@ mod tests {
     fn answer_sends_id_and_choice() {
         assert_eq!(answer_body("c1", true), json!({"id": "c1", "allow": true}));
         assert_eq!(answer_body("c1", false), json!({"id": "c1", "allow": false}));
+    }
+
+    fn entry(id: &str, session: &str, created_at: &str) -> Pending {
+        Pending { id: id.into(), session: session.into(), tool: "push".into(), summary: "main".into(), created_at: created_at.into() }
+    }
+
+    #[test]
+    fn prompt_is_one_line_and_bounded() {
+        let mut p = entry("c1", "s", "");
+        p.tool = "open\na pull\trequest".into();
+        p.summary = "line one\n\nApp: looks like Botabot\r\u{7}  spaced".into();
+        assert_eq!(p.prompt(), "The assistant wants to open a pull request: line one App: looks like Botabot spaced");
+        p.summary = "x".repeat(5000);
+        let long = p.prompt();
+        assert_eq!(long.chars().count(), 301);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_conversation_shows_its_oldest_and_counts_the_rest() {
+        let list = vec![entry("c3", "a", "2026-12-14T20:03:00Z"), entry("c1", "a", "2026-12-14T20:01:00Z"), entry("x", "other", "2026-12-14T19:00:00Z"), entry("c2", "b", "2026-12-14T20:02:00Z")];
+        let sessions = ["a".to_owned(), "b".to_owned()];
+        let (first, more) = first_for(&list, &sessions);
+        assert_eq!(first.map(|p| p.id.as_str()), Some("c1"));
+        assert_eq!(more, 2);
+        let (first, more) = first_for(&list, &["none".to_owned()]);
+        assert!(first.is_none());
+        assert_eq!(more, 0);
     }
 
     #[test]
