@@ -8,3 +8,17 @@ license = "Apache-2.0"
 
 [dependencies]
 connector-core = { path = "../core" }
+# Exact pin: rmcp's API moves between minors. No default features, so no chrono (RUSTSEC-2026-0543).
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = "0.3"
+http = "1"
+anyhow = "1"
+
+[dev-dependencies]
+time = { version = "0.3", features = ["macros"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query"] }
