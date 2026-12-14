@@ -4318,7 +4318,23 @@ dependencies = [
 name = "ms-broker"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
  "connector-core",
+ "hex",
+ "http-body-util",
+ "jsonwebtoken",
+ "log",
+ "percent-encoding",
+ "rand 0.8.5",
+ "reqwest",
+ "rsa 0.9.10",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

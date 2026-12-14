@@ -1,0 +1,364 @@
+//! Mail links: one per person, kept as Kubernetes Secrets in the broker's own namespace.
+//!
+//! The Secret is named `mail-link-<first 20 hex of sha256(oid)>` (the name doesn't reveal whose it
+//! is), labelled `botabot.dev/link: mail`, and holds the person's oid, UPN, refresh token and link
+//! time. The broker reaches the API server with its pod's service-account token (reread on each
+//! call; kubelet rotates it) and CA. Its Role allows only Secrets in its own namespace.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use connector_core::Secret;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// One person's link to their mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    /// Entra object id: who this link belongs to.
+    pub oid: String,
+    pub upn: String,
+    pub refresh_token: Secret,
+    /// RFC 3339.
+    pub linked_at: String,
+}
+
+/// Where links are kept. [`KubeStore`] in the cluster; [`MemoryStore`] in tests.
+pub trait LinkStore: Send + Sync + 'static {
+    /// The person's link, `None` if they have none.
+    fn get(&self, oid: &str) -> impl Future<Output = anyhow::Result<Option<Link>>> + Send;
+    /// Creates or replaces the link for `link.oid`.
+    fn put(&self, link: &Link) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Removes the person's link; removing none is not an error.
+    fn delete(&self, oid: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+/// The Secret's name for a person: a hash, so the name reveals nothing about whose it is.
+pub fn secret_name(oid: &str) -> String {
+    format!("mail-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20])
+}
+
+const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// Links as Secrets, through the API server's REST interface.
+pub struct KubeStore {
+    api: String,
+    namespace: String,
+    token_file: String,
+    http: reqwest::Client,
+}
+
+impl KubeStore {
+    /// `api`: the API server's base URL; `ca_pem`: the CA to trust for it (`None`: the system's).
+    pub fn new(api: &str, namespace: &str, token_file: &str, ca_pem: Option<&[u8]>) -> anyhow::Result<KubeStore> {
+        let mut b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15));
+        if let Some(pem) = ca_pem {
+            b = b.tls_certs_only(reqwest::Certificate::from_pem_bundle(pem).context("reading the cluster CA")?);
+        }
+        Ok(KubeStore {
+            api: api.trim_end_matches('/').to_string(),
+            namespace: namespace.to_string(),
+            token_file: token_file.to_string(),
+            http: b.build()?,
+        })
+    }
+
+    /// The pod's own credentials: `KUBERNETES_SERVICE_HOST`/`_PORT`, the service account's token
+    /// and CA, and `namespace` (empty: the pod's own namespace).
+    pub fn in_cluster(namespace: &str) -> anyhow::Result<KubeStore> {
+        let host = std::env::var("KUBERNETES_SERVICE_HOST").context("KUBERNETES_SERVICE_HOST is not set")?;
+        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
+        let host = if host.contains(':') { format!("[{host}]") } else { host };
+        let ns = if namespace.is_empty() {
+            std::fs::read_to_string(format!("{SA_DIR}/namespace"))
+                .context("reading the pod's namespace")?
+                .trim()
+                .to_string()
+        } else {
+            namespace.to_string()
+        };
+        let ca = std::fs::read(format!("{SA_DIR}/ca.crt")).context("reading the cluster CA")?;
+        KubeStore::new(&format!("https://{host}:{port}"), &ns, &format!("{SA_DIR}/token"), Some(&ca))
+    }
+
+    fn path(&self, name: Option<&str>) -> String {
+        match name {
+            Some(n) => format!("{}/api/v1/namespaces/{}/secrets/{n}", self.api, self.namespace),
+            None => format!("{}/api/v1/namespaces/{}/secrets", self.api, self.namespace),
+        }
+    }
+
+    async fn send(&self, method: reqwest::Method, url: &str, body: Option<&Value>) -> anyhow::Result<(u16, Vec<u8>)> {
+        let token = std::fs::read_to_string(&self.token_file).context("reading the service-account token")?;
+        let bearer =
+            Secret::new(token).header_value(Some("Bearer")).ok_or_else(|| anyhow!("unusable service-account token"))?;
+        let mut req = self.http.request(method, url).header(reqwest::header::AUTHORIZATION, bearer);
+        if let Some(b) = body {
+            req = req.header("content-type", "application/json").body(b.to_string());
+        }
+        // reqwest's error text names the URL, which carries no secret; never the body.
+        let resp = req.send().await.map_err(|e| anyhow!("Kubernetes API: {}", e.without_url()))?;
+        let status = resp.status().as_u16();
+        let data = crate::identity::read_capped(resp, 1 << 20).await.map_err(|e| anyhow!("Kubernetes API: {e}"))?;
+        Ok((status, data))
+    }
+}
+
+fn secret_body(link: &Link, namespace: &str) -> Value {
+    let b64 = |s: &str| STANDARD.encode(s);
+    json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": secret_name(&link.oid),
+            "namespace": namespace,
+            "labels": { "botabot.dev/link": "mail", "app.kubernetes.io/managed-by": "ms-broker" },
+        },
+        "type": "Opaque",
+        "data": {
+            "oid": b64(&link.oid),
+            "upn": b64(&link.upn),
+            "refresh_token": b64(link.refresh_token.expose_secret()),
+            "linked_at": b64(&link.linked_at),
+        },
+    })
+}
+
+/// A link from a Secret's `data`, which must belong to `oid`.
+fn link_from(secret: &Value, oid: &str) -> anyhow::Result<Link> {
+    let field = |k: &str| -> anyhow::Result<String> {
+        let v = secret["data"][k].as_str().ok_or_else(|| anyhow!("mail link has no {k}"))?;
+        let bytes = STANDARD.decode(v).map_err(|_| anyhow!("mail link's {k} is not base64"))?;
+        String::from_utf8(bytes).map_err(|_| anyhow!("mail link's {k} is not text"))
+    };
+    let link = Link {
+        oid: field("oid")?,
+        upn: field("upn").unwrap_or_default(),
+        refresh_token: Secret::new(field("refresh_token")?),
+        linked_at: field("linked_at").unwrap_or_default(),
+    };
+    if link.oid != oid {
+        bail!("the stored mail link belongs to someone else");
+    }
+    if link.refresh_token.is_empty() {
+        bail!("the stored mail link has no refresh token");
+    }
+    Ok(link)
+}
+
+impl LinkStore for KubeStore {
+    async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
+        let (status, data) = self.send(reqwest::Method::GET, &self.path(Some(&secret_name(oid))), None).await?;
+        match status {
+            404 => Ok(None),
+            200 => {
+                let secret: Value = serde_json::from_slice(&data).context("reading mail link")?;
+                link_from(&secret, oid).map(Some)
+            }
+            s => bail!("reading mail link: HTTP {s}"),
+        }
+    }
+
+    async fn put(&self, link: &Link) -> anyhow::Result<()> {
+        let body = secret_body(link, &self.namespace);
+        let (mut status, _) =
+            self.send(reqwest::Method::PUT, &self.path(Some(&secret_name(&link.oid))), Some(&body)).await?;
+        if status == 404 {
+            (status, _) = self.send(reqwest::Method::POST, &self.path(None), Some(&body)).await?;
+        }
+        if status >= 300 {
+            bail!("saving mail link: HTTP {status}");
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, oid: &str) -> anyhow::Result<()> {
+        let (status, _) = self.send(reqwest::Method::DELETE, &self.path(Some(&secret_name(oid))), None).await?;
+        if status >= 300 && status != 404 {
+            bail!("deleting mail link: HTTP {status}");
+        }
+        Ok(())
+    }
+}
+
+/// Links in memory: for tests, and for running the broker on a laptop.
+#[derive(Default)]
+pub struct MemoryStore(Mutex<HashMap<String, Link>>);
+
+impl LinkStore for MemoryStore {
+    async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
+        Ok(self.0.lock().unwrap().get(oid).cloned())
+    }
+    async fn put(&self, link: &Link) -> anyhow::Result<()> {
+        self.0.lock().unwrap().insert(link.oid.clone(), link.clone());
+        Ok(())
+    }
+    async fn delete(&self, oid: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().remove(oid);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn store_secret_name_is_stable_and_hides_oid() {
+        let oid = "7d3c2a51-1111-2222-3333-444455556666";
+        let name = secret_name(oid);
+        assert_eq!(name, secret_name(oid), "not stable");
+        let want = format!("mail-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20]);
+        assert_eq!(name, want);
+        assert_eq!(name.len(), "mail-link-".len() + 20);
+        assert!(!name.contains("7d3c2a51") && !name.contains(oid));
+        assert_ne!(name, secret_name("another-oid"));
+        // A valid Kubernetes object name: lowercase alphanumerics and '-'.
+        assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+    }
+
+    fn link(oid: &str, rt: &str) -> Link {
+        Link {
+            oid: oid.into(),
+            upn: format!("{oid}@example.com"),
+            refresh_token: Secret::new(rt.into()),
+            linked_at: "2026-12-14T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn link_debug_hides_the_refresh_token() {
+        assert!(!format!("{:?}", link("o", "rt-secret-1")).contains("rt-secret-1"));
+    }
+
+    #[tokio::test]
+    async fn memory_store_roundtrip() {
+        let s = MemoryStore::default();
+        assert!(s.get("a").await.unwrap().is_none());
+        s.put(&link("a", "rt-a")).await.unwrap();
+        assert_eq!(s.get("a").await.unwrap().unwrap().refresh_token.expose_secret(), "rt-a");
+        assert!(s.get("b").await.unwrap().is_none());
+        s.delete("a").await.unwrap();
+        assert!(s.get("a").await.unwrap().is_none());
+        s.delete("a").await.unwrap(); // deleting nothing is fine
+    }
+
+    /// A fake API server holding Secrets in one namespace; records each request's method, path
+    /// and Authorization header.
+    async fn fake_api() -> (String, Arc<Mutex<HashMap<String, Value>>>, Arc<Mutex<Vec<String>>>) {
+        let secrets = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let saw = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new().fallback({
+            let (secrets, saw) = (secrets.clone(), saw.clone());
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let (secrets, saw) = (secrets.clone(), saw.clone());
+                async move {
+                    let auth = headers.get("authorization").map(|v| v.to_str().unwrap().to_string());
+                    saw.lock().unwrap().push(format!("{method} {} {}", uri.path(), auth.unwrap_or_default()));
+                    let path = uri.path();
+                    let prefix = "/api/v1/namespaces/mail/secrets";
+                    let Some(rest) = path.strip_prefix(prefix) else {
+                        return (StatusCode::NOT_FOUND, axum::Json(json!({})));
+                    };
+                    let name = rest.trim_start_matches('/').to_string();
+                    let mut map = secrets.lock().unwrap();
+                    match method {
+                        Method::GET => match map.get(&name) {
+                            Some(v) => (StatusCode::OK, axum::Json(v.clone())),
+                            None => (StatusCode::NOT_FOUND, axum::Json(json!({"reason": "NotFound"}))),
+                        },
+                        Method::PUT => {
+                            if !map.contains_key(&name) {
+                                return (StatusCode::NOT_FOUND, axum::Json(json!({"reason": "NotFound"})));
+                            }
+                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(v["metadata"]["name"], json!(name));
+                            map.insert(name, v.clone());
+                            (StatusCode::OK, axum::Json(v))
+                        }
+                        Method::POST => {
+                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            let name = v["metadata"]["name"].as_str().unwrap().to_string();
+                            map.insert(name, v.clone());
+                            (StatusCode::CREATED, axum::Json(v))
+                        }
+                        Method::DELETE => match map.remove(&name) {
+                            Some(_) => (StatusCode::OK, axum::Json(json!({}))),
+                            None => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                        },
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, axum::Json(json!({}))),
+                    }
+                }
+            }
+        });
+        (testutil::spawn(app).await, secrets, saw)
+    }
+
+    #[tokio::test]
+    async fn kube_store_roundtrip() {
+        testutil::log_lines();
+        let (api, secrets, saw) = fake_api().await;
+        let dir = std::env::temp_dir().join(format!("ms-broker-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("sa-token");
+        std::fs::write(&token_file, "kube-sa\n").unwrap();
+        let s = KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
+
+        assert!(s.get("oid-a").await.unwrap().is_none());
+        s.put(&link("oid-a", "rt-a")).await.unwrap(); // PUT 404, then POST
+        s.put(&link("oid-a", "rt-a2")).await.unwrap(); // PUT replaces
+        let got = s.get("oid-a").await.unwrap().unwrap();
+        assert_eq!((got.oid.as_str(), got.upn.as_str()), ("oid-a", "oid-a@example.com"));
+        assert_eq!(got.refresh_token.expose_secret(), "rt-a2");
+        assert_eq!(got.linked_at, "2026-12-14T00:00:00Z");
+        assert!(s.get("oid-b").await.unwrap().is_none());
+
+        // What's stored: the label, the name, base64 data, and no oid in the metadata.
+        let stored = secrets.lock().unwrap().get(&secret_name("oid-a")).cloned().unwrap();
+        assert_eq!(stored["metadata"]["labels"]["botabot.dev/link"], "mail");
+        assert_eq!(stored["type"], "Opaque");
+        assert!(!stored["metadata"].to_string().contains("oid-a"));
+        assert!(!stored.to_string().contains("rt-a2"), "refresh token not base64-encoded in data");
+
+        // A Secret under A's name that holds someone else's link is refused, never returned.
+        let mut forged = stored.clone();
+        forged["data"]["oid"] = json!(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "oid-b"));
+        secrets.lock().unwrap().insert(secret_name("oid-a"), forged);
+        assert!(s.get("oid-a").await.is_err());
+
+        s.delete("oid-a").await.unwrap();
+        assert!(s.get("oid-a").await.unwrap().is_none());
+        s.delete("oid-a").await.unwrap(); // 404 is fine
+
+        let logged = testutil::log_lines();
+        assert!(!logged.iter().any(|l| l.contains("rt-a2") || l.contains("kube-sa")), "a secret was logged");
+        let saw = saw.lock().unwrap().clone();
+        assert!(saw.iter().all(|l| l.ends_with("Bearer kube-sa")), "{saw:?}");
+        assert!(saw.iter().any(|l| l.starts_with("POST /api/v1/namespaces/mail/secrets ")), "{saw:?}");
+    }
+
+    #[tokio::test]
+    async fn kube_store_errors_name_no_secret() {
+        let dir = std::env::temp_dir().join(format!("ms-broker-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("sa-token-2");
+        std::fs::write(&token_file, "kube-sa").unwrap();
+        let s = KubeStore::new("http://127.0.0.1:9", "mail", token_file.to_str().unwrap(), None).unwrap();
+        let e = s.put(&link("oid-a", "rt-zzz")).await.unwrap_err().to_string();
+        assert!(!e.contains("rt-zzz") && !e.contains("kube-sa"), "{e}");
+    }
+}

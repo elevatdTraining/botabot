@@ -1,5 +1,5 @@
-//! ms-broker (placeholder; see docs/superpowers/plans/2026-12-14-mail-over-graph.md, tasks 4-5).
+//! ms-broker (Task 5 adds the listeners; see docs/superpowers/plans/2026-12-14-mail-over-graph.md).
 
-use connector_core as _;
+use ms_broker as _;
 
 fn main() {}
