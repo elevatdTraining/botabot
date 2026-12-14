@@ -1,0 +1,10 @@
+[package]
+name = "ms-broker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Links each person's Microsoft mailbox once and answers the mail gateway's ext_authz with that person's token"
+license = "Apache-2.0"
+
+[dependencies]
+connector-core = { path = "../core" }

@@ -1047,6 +1047,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "connector-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "env_logger",
+ "log",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4124,6 +4140,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "mail-mcp"
+version = "0.1.0"
+dependencies = [
+ "connector-core",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4279,6 +4302,13 @@ checksum = "c588e11a3082784af229e23e8e4ecf5bcc6fbe4f69101e0421ce8d79da7f0b40"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "ms-broker"
+version = "0.1.0"
+dependencies = [
+ "connector-core",
 ]
 
 [[package]]
@@ -5355,8 +5385,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
- "env_logger",
- "log",
+ "connector-core",
  "reqwest",
  "rmcp",
  "serde",

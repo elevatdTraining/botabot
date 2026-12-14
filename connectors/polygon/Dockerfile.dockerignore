@@ -4,5 +4,7 @@
 !Cargo.toml
 !Cargo.lock
 !server/Cargo.toml
+!connectors/core
 !connectors/polygon
-connectors/polygon/target
+!connectors/*/Cargo.toml
+connectors/*/target

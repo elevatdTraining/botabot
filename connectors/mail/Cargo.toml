@@ -1,0 +1,10 @@
+[package]
+name = "mail-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "MCP server reading the signed-in person's own Outlook mail, read-only, through Microsoft Graph"
+license = "Apache-2.0"
+
+[dependencies]
+connector-core = { path = "../core" }

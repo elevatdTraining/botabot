@@ -4,33 +4,20 @@
 //! allow-lists four (`polygon_market_status` is withheld there, to prove the gateway refuses a
 //! tool the server offers).
 
-mod face;
+mod mcp;
 
-use tokio::signal::unix::{SignalKind, signal};
+use connector_core::{Secret, Upstream};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let key = std::env::var("POLYGON_API_KEY").unwrap_or_default();
-    let base = std::env::var("POLYGON_BASE_URL").unwrap_or_else(|_| "https://api.polygon.io".into());
-
-    let token = CancellationToken::new();
-    let app = face::router(face::Polygon::new(base, &key), token.clone());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    log::info!("polygon-mcp listening on 0.0.0.0:8080/mcp");
-
-    let mut term = signal(SignalKind::terminate())?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            log::info!("shutting down");
-            // End rmcp's open SSE streams, or graceful shutdown waits on them until SIGKILL.
-            token.cancel();
-        })
-        .await?;
-    Ok(())
+    connector_core::serve::init_logging();
+    // A missing or blank key stops the server here, so a broken Secret shows as a crash-looping
+    // pod rather than as 401s from Polygon.
+    let key = Secret::from_env("POLYGON_API_KEY")?;
+    let upstream = Upstream::from_env("polygon-mcp", "POLYGON_BASE_URL", "https://api.polygon.io")?
+        .with_version(env!("CARGO_PKG_VERSION"));
+    let shutdown = CancellationToken::new();
+    let app = connector_core::mcp::router(mcp::Polygon::new(upstream, key), shutdown.clone());
+    connector_core::serve("polygon-mcp", "0.0.0.0:8080", app, shutdown).await
 }

@@ -1,11 +1,14 @@
 //! Pure request/response logic for the Polygon tools (the `polygon.py` equivalent). No network.
 //!
-//! `build_request` maps a tool call to a Polygon REST request (the API key is never here; the
-//! server adds it as an Authorization header). `shape_response` trims Polygon's payload to a
-//! compact shape, and turns any non-200 into a readable error instead of failing or returning
-//! empty data. Shapes keep `polygon.py`'s key order, and every field is the source JSON value, so
-//! number types pass through unchanged (`38083153.0` stays a float).
+//! `build_request` maps a tool call to a Polygon REST request (the API key is never here;
+//! `connector_core::Upstream` adds it as an Authorization header). `shape_response` trims
+//! Polygon's payload to a compact shape, and turns any non-200 into a readable error instead of
+//! failing or returning empty data. Shapes keep `polygon.py`'s key order, and every field is the
+//! source JSON value, so number types pass through unchanged (`38083153.0` stays a float).
 
+use connector_core::ConnectorError;
+use connector_core::lenient::{self, get, or, rows};
+use connector_core::validate::{iso_date, path_segment};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -54,18 +57,12 @@ impl ToolCall {
     }
 }
 
-/// A Polygon REST request, without the key.
+/// A Polygon REST request, without the key: a path under the base URL, and the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolygonRequest {
     pub method: &'static str,
-    pub url: String,
+    pub path: String,
     pub query: Vec<(&'static str, String)>,
-}
-
-/// The Authorization header for Polygon. Trims the key, since one read from a Secret file keeps a
-/// trailing newline that makes the header value illegal.
-pub fn auth_header(key: &str) -> (&'static str, String) {
-    ("Authorization", format!("Bearer {}", key.trim()))
 }
 
 /// Refuses arguments that could change which Polygon endpoint is called. Tickers and dates are
@@ -73,22 +70,15 @@ pub fn auth_header(key: &str) -> (&'static str, String) {
 /// status the gateway withholds. (The Python server had the same hole.) Tickers: letters,
 /// digits, `.`, `-` and `:` (`BRK.A`, `X:BTCUSD`, option symbols), never `..`, at most 32
 /// characters. Dates: `YYYY-MM-DD`.
-pub fn validate(call: &ToolCall) -> Result<(), String> {
-    fn ticker(t: &str) -> Result<(), String> {
-        let chars_ok = t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-        if t.is_empty() || t.len() > 32 || !chars_ok || t.contains("..") {
-            return Err(format!("invalid ticker {t:?}: use a symbol like AAPL, BRK.A or X:BTCUSD"));
-        }
-        Ok(())
+pub fn validate(call: &ToolCall) -> Result<(), ConnectorError> {
+    fn ticker(t: &str) -> Result<(), ConnectorError> {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+        path_segment(t, allowed, 32).map(drop).map_err(|_| {
+            ConnectorError::Invalid(format!("invalid ticker {t:?}: use a symbol like AAPL, BRK.A or X:BTCUSD"))
+        })
     }
-    fn date(d: &str) -> Result<(), String> {
-        let b = d.as_bytes();
-        let shape_ok = b.len() == 10
-            && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-        if !shape_ok {
-            return Err(format!("invalid date {d:?}: use YYYY-MM-DD"));
-        }
-        Ok(())
+    fn date(d: &str) -> Result<(), ConnectorError> {
+        iso_date(d).map(drop)
     }
     match call {
         ToolCall::DailyBars { ticker: t, from, to } => ticker(t).and(date(from)).and(date(to)),
@@ -98,29 +88,22 @@ pub fn validate(call: &ToolCall) -> Result<(), String> {
     }
 }
 
-pub fn build_request(call: &ToolCall, base_url: &str) -> PolygonRequest {
-    let get = |url: String, query: Vec<(&'static str, String)>| PolygonRequest { method: "GET", url, query };
+pub fn build_request(call: &ToolCall) -> PolygonRequest {
+    let get = |path: String, query: Vec<(&'static str, String)>| PolygonRequest { method: "GET", path, query };
     match call {
         ToolCall::DailyBars { ticker, from, to } => get(
-            format!("{base_url}/v2/aggs/ticker/{ticker}/range/1/day/{from}/{to}"),
+            format!("/v2/aggs/ticker/{ticker}/range/1/day/{from}/{to}"),
             vec![("adjusted", "true".into()), ("sort", "asc".into())],
         ),
         ToolCall::PreviousClose { ticker } => {
-            get(format!("{base_url}/v2/aggs/ticker/{ticker}/prev"), vec![("adjusted", "true".into())])
+            get(format!("/v2/aggs/ticker/{ticker}/prev"), vec![("adjusted", "true".into())])
         }
-        ToolCall::TickerDetails { ticker } => get(format!("{base_url}/v3/reference/tickers/{ticker}"), vec![]),
-        ToolCall::TickerNews { ticker, limit } => get(
-            format!("{base_url}/v2/reference/news"),
-            vec![("ticker", ticker.clone()), ("limit", limit.to_string())],
-        ),
-        ToolCall::MarketStatus => get(format!("{base_url}/v1/marketstatus/now"), vec![]),
+        ToolCall::TickerDetails { ticker } => get(format!("/v3/reference/tickers/{ticker}"), vec![]),
+        ToolCall::TickerNews { ticker, limit } => {
+            get("/v2/reference/news".into(), vec![("ticker", ticker.clone()), ("limit", limit.to_string())])
+        }
+        ToolCall::MarketStatus => get("/v1/marketstatus/now".into(), vec![]),
     }
-}
-
-/// A response body as JSON, or `{"error": <first 200 chars of the text>}` when it isn't JSON
-/// (Python's `r.text[:200]`; cut on a char boundary, never mid-character).
-pub fn parse_body(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| json!({ "error": text.chars().take(200).collect::<String>() }))
 }
 
 #[derive(Serialize, Debug)]
@@ -141,13 +124,11 @@ pub struct NewsItem {
     pub publisher: Value,
 }
 
-/// A shaped tool result. Field order is `polygon.py`'s key order.
+/// A shaped tool result. Field order is `polygon.py`'s key order. Errors are
+/// `connector_core::ConnectorError`, whose `{"error": ...}` body is the same text Python sent.
 #[derive(Serialize, Debug)]
 #[serde(untagged)]
 pub enum Shaped {
-    Error {
-        error: String,
-    },
     Bars {
         bars: Vec<Bar>,
     },
@@ -179,33 +160,6 @@ pub enum Shaped {
     },
 }
 
-/// Python truthiness: null, "", 0, false, [] and {} are falsy.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// `d.get(k)`: the value, or null when absent or when `d` isn't an object.
-fn get(d: &Value, k: &str) -> Value {
-    d.get(k).cloned().unwrap_or(Value::Null)
-}
-
-/// Python's `a or b`.
-fn or(a: Value, b: Value) -> Value {
-    if truthy(&a) { a } else { b }
-}
-
-/// `results` as a list; anything that isn't an array counts as empty.
-fn rows(body: &Value) -> &[Value] {
-    body.get("results").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-}
-
 /// Epoch milliseconds to a UTC `YYYY-MM-DD`, or null for a non-number or out-of-range value.
 fn date(ms: &Value) -> Value {
     let secs = match (ms.as_i64(), ms.as_f64()) {
@@ -222,16 +176,16 @@ fn date(ms: &Value) -> Value {
     }
 }
 
-pub fn shape_response(tool: Tool, status: u16, body: &Value) -> Shaped {
+/// Names Polygon in error text: `polygon returned 429: ...`, `could not reach polygon: ...`.
+pub const SERVICE: &str = "polygon";
+
+pub fn shape_response(tool: Tool, status: u16, body: &Value) -> Result<Shaped, ConnectorError> {
     if status != 200 {
+        // Not `lenient::error_message`: Polygon's text is kept whole, as Python did.
         let msg = or(or(or(get(body, "error"), get(body, "message")), get(body, "status")), json!("unknown error"));
-        let msg = match msg {
-            Value::String(s) => s,
-            other => other.to_string(),
-        };
-        return Shaped::Error { error: format!("polygon returned {status}: {msg}") };
+        return Err(ConnectorError::Upstream { status, msg: lenient::text(msg) });
     }
-    match tool {
+    Ok(match tool {
         // Aggregates come back HTTP 200 with an empty/short results list (unknown ticker, or a
         // range with no trading days) and an occasional row missing a field: shape, never index.
         Tool::DailyBars => Shaped::Bars {
@@ -250,11 +204,8 @@ pub fn shape_response(tool: Tool, status: u16, body: &Value) -> Shaped {
         Tool::PreviousClose => {
             let Some(r) = rows(body).first() else {
                 // An unknown/typo'd ticker is a 200 with no results, not an HTTP error.
-                let t = match or(get(body, "ticker"), json!("that ticker")) {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                return Shaped::Error { error: format!("no data for {t}") };
+                let t = lenient::text(or(get(body, "ticker"), json!("that ticker")));
+                return Err(ConnectorError::NoData(format!("no data for {t}")));
             };
             Shaped::PreviousClose {
                 ticker: or(get(body, "ticker"), get(r, "T")),
@@ -290,8 +241,10 @@ pub fn shape_response(tool: Tool, status: u16, body: &Value) -> Shaped {
                 })
                 .collect(),
         },
-        Tool::MarketStatus => Shaped::MarketStatus { market: get(body, "market"), server_time: get(body, "serverTime") },
-    }
+        Tool::MarketStatus => {
+            Shaped::MarketStatus { market: get(body, "market"), server_time: get(body, "serverTime") }
+        }
+    })
 }
 
 /// `polygon_daily_bars` arguments (the names agents send, as in `server.py`).
@@ -313,7 +266,7 @@ pub struct TickerArgs {
 #[derive(Deserialize, JsonSchema, Debug)]
 pub struct TickerNewsArgs {
     pub ticker: String,
-    #[serde(default = "default_limit", deserialize_with = "lenient_int")]
+    #[serde(default = "default_limit", deserialize_with = "lenient_limit")]
     #[schemars(with = "i64")]
     pub limit: i64,
 }
@@ -322,15 +275,8 @@ fn default_limit() -> i64 {
     5
 }
 
-fn lenient_int<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-    use serde::de::Error;
-    let v = Value::deserialize(d)?;
-    let n = match &v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64)),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    };
-    n.ok_or_else(|| D::Error::custom(format!("limit must be an integer, got {v}")))
+fn lenient_limit<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient::lenient_int_named(d, "limit")
 }
 
 #[cfg(test)]
@@ -352,7 +298,17 @@ mod tests {
     fn validate_refuses_path_escapes() {
         // A ticker or date is spliced into the URL path: "../" would reach other Polygon
         // endpoints, including the market status the gateway withholds.
-        for t in ["../../v1/marketstatus/now#", "AAPL/prev", "..", "A..B", "", "AA PL", "%2e%2e", "AAPL?x=1", &"A".repeat(33)] {
+        for t in [
+            "../../v1/marketstatus/now#",
+            "AAPL/prev",
+            "..",
+            "A..B",
+            "",
+            "AA PL",
+            "%2e%2e",
+            "AAPL?x=1",
+            &"A".repeat(33),
+        ] {
             assert!(validate(&ToolCall::TickerDetails { ticker: t.into() }).is_err(), "{t:?}");
             assert!(validate(&ToolCall::TickerNews { ticker: t.into(), limit: 5 }).is_err(), "{t:?}");
         }
@@ -364,31 +320,30 @@ mod tests {
         }
     }
 
-    const BASE: &str = "https://api.polygon.io";
-
     fn shaped(tool: Tool, status: u16, body: serde_json::Value) -> serde_json::Value {
-        serde_json::to_value(shape_response(tool, status, &body)).unwrap()
-    }
-
-    #[test]
-    fn auth_header_strips_key() {
-        assert_eq!(auth_header("abc123\n"), ("Authorization", "Bearer abc123".into()));
-        assert_eq!(auth_header("  k "), ("Authorization", "Bearer k".into()));
+        match shape_response(tool, status, &body) {
+            Ok(s) => serde_json::to_value(s).unwrap(),
+            Err(e) => serde_json::to_value(e.body(SERVICE)).unwrap(),
+        }
     }
 
     #[test]
     fn daily_bars_url() {
         let call = ToolCall::DailyBars { ticker: "AAPL".into(), from: "2026-06-01".into(), to: "2026-06-30".into() };
-        let req = build_request(&call, BASE);
+        let req = build_request(&call);
         assert_eq!(req.method, "GET");
-        assert_eq!(req.url, format!("{BASE}/v2/aggs/ticker/AAPL/range/1/day/2026-06-01/2026-06-30"));
+        assert_eq!(req.path, "/v2/aggs/ticker/AAPL/range/1/day/2026-06-01/2026-06-30");
         assert_eq!(req.query, vec![("adjusted", "true".to_string()), ("sort", "asc".to_string())]);
         assert!(req.query.iter().all(|(k, _)| !k.eq_ignore_ascii_case("apikey")));
     }
 
     #[test]
     fn daily_bars_shape() {
-        let got = shaped(Tool::DailyBars, 200, json!({"status":"OK","results":[{"t":0,"o":1,"h":2,"l":0.5,"c":1.5,"v":100}]}));
+        let got = shaped(
+            Tool::DailyBars,
+            200,
+            json!({"status":"OK","results":[{"t":0,"o":1,"h":2,"l":0.5,"c":1.5,"v":100}]}),
+        );
         assert_eq!(got, json!({"bars":[{"date":"1970-01-01","open":1,"high":2,"low":0.5,"close":1.5,"volume":100}]}));
     }
 
@@ -399,7 +354,10 @@ mod tests {
             200,
             json!({"ticker":"AAPL","status":"OK","results":[{"T":"AAPL","t":0,"o":10,"h":13,"l":9,"c":12,"v":1000}]}),
         );
-        assert_eq!(got, json!({"ticker":"AAPL","date":"1970-01-01","open":10,"high":13,"low":9,"close":12,"volume":1000}));
+        assert_eq!(
+            got,
+            json!({"ticker":"AAPL","date":"1970-01-01","open":10,"high":13,"low":9,"close":12,"volume":1000})
+        );
     }
 
     #[test]
@@ -423,8 +381,8 @@ mod tests {
 
     #[test]
     fn ticker_news_url_and_shape() {
-        let req = build_request(&ToolCall::TickerNews { ticker: "AAPL".into(), limit: 3 }, BASE);
-        assert_eq!(req.url, format!("{BASE}/v2/reference/news"));
+        let req = build_request(&ToolCall::TickerNews { ticker: "AAPL".into(), limit: 3 });
+        assert_eq!(req.path, "/v2/reference/news");
         assert_eq!(req.query, vec![("ticker", "AAPL".to_string()), ("limit", "3".to_string())]);
         let got = shaped(
             Tool::TickerNews,
@@ -440,7 +398,8 @@ mod tests {
 
     #[test]
     fn previous_close_empty_results_is_readable_error() {
-        let got = shaped(Tool::PreviousClose, 200, json!({"ticker":"APPL","status":"OK","resultsCount":0,"results":[]}));
+        let got =
+            shaped(Tool::PreviousClose, 200, json!({"ticker":"APPL","status":"OK","resultsCount":0,"results":[]}));
         assert_eq!(got, json!({"error":"no data for APPL"}));
         assert!(got.get("date").is_none());
     }
@@ -514,28 +473,21 @@ mod tests {
 
     #[test]
     fn shapes_keep_python_key_order_and_number_types() {
-        let s = serde_json::to_string(&shape_response(
-            Tool::PreviousClose,
-            200,
-            &json!({"ticker":"AAPL","results":[{"t":0,"o":1,"h":1,"l":1,"c":1,"v":38083153.0}]}),
-        ))
+        let s = serde_json::to_string(
+            &shape_response(
+                Tool::PreviousClose,
+                200,
+                &json!({"ticker":"AAPL","results":[{"t":0,"o":1,"h":1,"l":1,"c":1,"v":38083153.0}]}),
+            )
+            .unwrap(),
+        )
         .unwrap();
         assert!(
-            s.starts_with(r#"{"ticker":"AAPL","date":"1970-01-01","open":1,"high":1,"low":1,"close":1,"volume":38083153.0"#),
+            s.starts_with(
+                r#"{"ticker":"AAPL","date":"1970-01-01","open":1,"high":1,"low":1,"close":1,"volume":38083153.0"#
+            ),
             "{s}"
         );
-    }
-
-    #[test]
-    fn parse_body_falls_back_to_error_text() {
-        assert_eq!(parse_body("<html>bad gateway</html>"), json!({"error":"<html>bad gateway</html>"}));
-        assert_eq!(parse_body("{\"a\":1}"), json!({"a":1}));
-    }
-
-    #[test]
-    fn parse_body_truncates_on_char_boundary() {
-        let got = parse_body(&"é".repeat(300));
-        assert_eq!(got["error"].as_str().unwrap().chars().count(), 200);
     }
 
     #[test]

@@ -8,17 +8,23 @@ lab, agents reach it only through the `tools` agentgateway, which allows four of
 See `lab/cluster/polygon.yaml`.
 
 - `src/lib.rs`: the pure core. Builds Polygon requests and shapes responses; no network.
-- `src/face.rs`, `src/main.rs`: the rmcp StreamableHTTP face, the Polygon HTTP call and shutdown.
+- `src/mcp.rs`, `src/main.rs`: the rmcp tools and startup. The shared parts (the key as a
+  `Secret`, the upstream HTTP client policy, the error shape, lenient JSON, the StreamableHTTP
+  service and graceful shutdown) are in `connectors/core` (`connector-core`).
 - `parity/`: a harness that drives a server image against a stub Polygon and prints normalized
   JSON. `parity/python.json` is the golden captured from the original Python server; the Rust image
   must diff clean against it.
 
-Environment: `POLYGON_API_KEY` (trimmed; empty means every call returns Polygon's 401 as an error),
-`POLYGON_BASE_URL` (default `https://api.polygon.io`), `RUST_LOG` (default `info`).
+Environment: `POLYGON_API_KEY` (trimmed; missing or blank stops the server at startup),
+`POLYGON_BASE_URL` (default `https://api.polygon.io`; an override may be `http`, as the parity stub
+is), `RUST_LOG` (default `info`; one line per Polygon call, never the key or the query).
+
+Calls to Polygon follow `connector-core`'s policy: no redirects, connect timeout 5 s, total 15 s,
+responses capped at 16 MiB.
 
 ## Test
 
-    cargo test -p polygon-mcp
+    cargo test -p connector-core -p polygon-mcp
 
 Parity against the Python goldens (on a host with Docker, from the repo root):
 
@@ -28,6 +34,7 @@ Parity against the Python goldens (on a host with Docker, from the repo root):
 ## Build and load (on the lab VM)
 
 The build context is the repo root, because the crate is a workspace member;
-`Dockerfile.dockerignore` limits it to the files the build needs.
+`Dockerfile.dockerignore` limits it to the files the build needs (`connectors/core`,
+`connectors/polygon` and the other members' `Cargo.toml`).
 
     docker build -f connectors/polygon/Dockerfile -t botabot/polygon-mcp:0.3 . && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.3

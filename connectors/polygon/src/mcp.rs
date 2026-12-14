@@ -1,64 +1,44 @@
-//! The MCP face (the `server.py` equivalent): an rmcp StreamableHTTP service at `/mcp` whose
-//! tools call Polygon with the key as a Bearer header and shape the reply with the core.
+//! The MCP face (the `server.py` equivalent): the Polygon tools, which call Polygon through
+//! `connector_core::Upstream` with the key as a Bearer header and shape the reply with the core.
+//! The StreamableHTTP service at `/mcp` is `connector_core::mcp::router`.
 
-use std::sync::Arc;
-use std::time::Duration;
-
+use connector_core::lenient::parse_body;
+use connector_core::mcp::{error_result, text_result};
+use connector_core::{ConnectorError, Secret, Upstream, UpstreamAuth};
 use polygon_mcp::{
-    DailyBarsArgs, Shaped, TickerArgs, TickerNewsArgs, ToolCall, auth_header, build_request, parse_body, validate,
-    shape_response,
+    DailyBarsArgs, SERVICE, Shaped, TickerArgs, TickerNewsArgs, ToolCall, build_request, shape_response, validate,
 };
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
-use tokio_util::sync::CancellationToken;
 
-/// The MCP server: holds the Polygon client, base URL and key (the key never leaves this pod).
+/// The MCP server: holds the Polygon upstream and key (the key never leaves this pod).
 #[derive(Clone)]
 pub struct Polygon {
-    client: reqwest::Client,
-    base_url: String,
-    key: String,
+    upstream: Upstream,
+    auth: UpstreamAuth,
 }
 
 impl Polygon {
-    pub fn new(base_url: String, key: &str) -> Polygon {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().expect("reqwest client");
-        Polygon { client, base_url, key: key.to_string() }
+    pub fn new(upstream: Upstream, key: Secret) -> Polygon {
+        Polygon { upstream, auth: UpstreamAuth::Bearer(key) }
     }
 
-    /// One tool call: build the request, add the Bearer key, call Polygon, shape the reply. Every
-    /// outcome, errors included, is an ordinary tool result carrying JSON text (as in Python).
+    /// One tool call: check it, build the request, call Polygon, shape the reply. Every outcome,
+    /// errors included, is an ordinary tool result carrying JSON text (as in Python).
     async fn call(&self, call: ToolCall) -> CallToolResult {
-        if let Err(error) = validate(&call) {
-            return result(&Shaped::Error { error });
+        match self.fetch(call).await {
+            Ok(shaped) => text_result(&shaped),
+            Err(e) => error_result(&e, SERVICE),
         }
-        let req = build_request(&call, &self.base_url);
-        let (name, value) = auth_header(&self.key);
-        let method = reqwest::Method::from_bytes(req.method.as_bytes()).expect("static method");
-        let sent = self.client.request(method, &req.url).query(&req.query).header(name, value).send().await;
-        let unreachable = |e: reqwest::Error| Shaped::Error { error: format!("could not reach polygon: {e}") };
-        let shaped = match sent {
-            Err(e) => unreachable(e),
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                match resp.text().await {
-                    Err(e) => unreachable(e),
-                    Ok(text) => shape_response(call.tool(), status, &parse_body(&text)),
-                }
-            }
-        };
-        result(&shaped)
     }
-}
 
-/// Serialized straight from `Shaped` (not via `Value`, whose map would sort the keys), so the
-/// text keeps polygon.py's key order, indented by 2 as the Python server does.
-fn result(shaped: &Shaped) -> CallToolResult {
-    let text = serde_json::to_string_pretty(shaped).expect("shaped responses serialize");
-    CallToolResult::success(vec![ContentBlock::text(text)])
+    async fn fetch(&self, call: ToolCall) -> Result<Shaped, ConnectorError> {
+        validate(&call)?;
+        let req = build_request(&call);
+        let resp = self.upstream.get(&req.path, &req.query, &[], &self.auth).await?;
+        shape_response(call.tool(), resp.status, &parse_body(&resp.text))
+    }
 }
 
 #[tool_router]
@@ -99,32 +79,12 @@ impl ServerHandler for Polygon {
     }
 }
 
-/// Sessions close after 30 minutes idle, as with the Python server (mcp's
-/// `StreamableHTTPSessionManager` default), not rmcp's 5 minutes, which would drop an agent's
-/// session during an ordinary pause between Polygon calls.
-fn session_manager() -> LocalSessionManager {
-    let mut manager = LocalSessionManager::default();
-    manager.session_config.keep_alive = Some(Duration::from_secs(1800));
-    manager
-}
-
-/// The axum app serving MCP at `/mcp`. Any Host is accepted (the gateway calls with the cluster
-/// service name; the gateway and Substrate egress are the real controls, as in `server.py`).
-/// Cancelling `shutdown` ends every open SSE stream, so graceful shutdown doesn't wait on them.
-pub fn router(polygon: Polygon, shutdown: CancellationToken) -> axum::Router {
-    let config = StreamableHttpServerConfig::default()
-        .disable_allowed_hosts()
-        .with_legacy_session_mode(true)
-        .with_cancellation_token(shutdown);
-    let service = StreamableHttpService::new(move || Ok(polygon.clone()), Arc::new(session_manager()), config);
-    axum::Router::new().route_service("/mcp", service)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::extract::{Request, State};
     use axum::http::{HeaderMap, StatusCode};
+    use connector_core::mcp::router;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -160,7 +120,8 @@ mod tests {
     }
 
     async fn serve(base: String, shutdown: CancellationToken) -> String {
-        let app = router(Polygon::new(base, "parity-key\n"), shutdown);
+        let upstream = Upstream::with_override("polygon-mcp", &base).unwrap();
+        let app = router(Polygon::new(upstream, Secret::new("parity-key\n".into())), shutdown);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -199,7 +160,8 @@ mod tests {
         let (status, headers, _) = mcp(client, url, None, INIT).await;
         assert_eq!(status, StatusCode::OK);
         let sid = headers.get("mcp-session-id").expect("mcp-session-id").to_str().unwrap().to_string();
-        let (status, _, _) = mcp(client, url, Some(&sid), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        let (status, _, _) =
+            mcp(client, url, Some(&sid), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         sid
     }
@@ -217,7 +179,8 @@ mod tests {
     fn idle_sessions_last_as_long_as_pythons() {
         // mcp 2.3.0's StreamableHTTPSessionManager closes a stateful session after 1800 s idle;
         // rmcp's default is 300 s, which would drop an agent's session during a normal pause.
-        assert_eq!(session_manager().session_config.keep_alive, Some(Duration::from_secs(1800)));
+        let manager = connector_core::mcp::session_manager();
+        assert_eq!(manager.session_config.keep_alive, Some(Duration::from_secs(1800)));
     }
 
     #[tokio::test]
@@ -253,10 +216,17 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["polygon_daily_bars", "polygon_market_status", "polygon_previous_close", "polygon_ticker_details", "polygon_ticker_news"]
+            [
+                "polygon_daily_bars",
+                "polygon_market_status",
+                "polygon_previous_close",
+                "polygon_ticker_details",
+                "polygon_ticker_news"
+            ]
         );
         let tool = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
-        let mut req: Vec<String> = serde_json::from_value(tool("polygon_daily_bars")["inputSchema"]["required"].clone()).unwrap();
+        let mut req: Vec<String> =
+            serde_json::from_value(tool("polygon_daily_bars")["inputSchema"]["required"].clone()).unwrap();
         req.sort();
         assert_eq!(req, ["from_date", "ticker", "to_date"]);
         let limit = &tool("polygon_ticker_news")["inputSchema"]["properties"]["limit"];

@@ -1,0 +1,20 @@
+[package]
+name = "connector-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "What every Botabot upstream connector shares: secrets, the upstream HTTP client policy, errors, lenient JSON, MCP glue and serving"
+license = "Apache-2.0"
+
+[dependencies]
+# Exact pin: rmcp's API moves between minors. No default features, so no chrono (RUSTSEC-2026-0543).
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
