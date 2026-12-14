@@ -1,0 +1,104 @@
+# Conversation names, Info pane, gateway metering, shortcuts
+
+Status: draft for review. Date: 2026-12-14.
+
+## Why
+
+Botabot is about to be shown to the person's manager, and later used by people who are not developers. Today the main view looks like a developer tool: `kagent/...` labels, "stopped" on every row, a `$0.0000` line that is always zero, test agents in pickers, and conversation names like "new" and "tester". The person wants:
+
+1. conversations named for what they are about, automatically;
+2. the technical detail moved out of the main view into an **Info pane**, like Get Info in macOS Finder or Properties in Windows Explorer: on demand, plain language, for anyone who cares;
+3. model usage and cost that are true, measured at the gateway;
+4. fast keyboard access to conversations, on macOS and Windows.
+
+## Goals
+
+- Every conversation gets a short descriptive name (3–6 words) after its first message, refined once after its second, by a small model (Haiku).
+- The main view shows only what a non-developer needs: the name, a status only when it matters (running, needs you, error), and nothing about agents, backends or money.
+- An Info pane per conversation, opened with ⌘I / Ctrl+I or an ⓘ button in the conversation header, showing:
+  - **General:** name (editable), created, last activity, number of turns.
+  - **Usage:** models used, input and output tokens, estimated cost, all **measured at the `llm` gateway**, including delegated agents' work, with a note that cost is an estimate from list prices.
+  - **Activity:** agents and tools used, with counts, in the same human labels as the steps ("Reading your email ×3", "Searching the web ×2"), plus how many calls were held for the person's OK and what they decided.
+  - **Protection:** a short plain-language summary of how this conversation was isolated (runs in a sandbox, no passwords held by agents, mail read-only, outbound calls held after mail), with a link to the "How Botabot keeps this safe" page.
+  - **Accounts:** which connections were used (Microsoft 365, GitHub, Linear).
+- Keyboard: ⌘1–⌘8 / Ctrl+1–Ctrl+8 jump to the Nth conversation in sidebar order; ⌘9 / Ctrl+9 to the last; ⌘I / Ctrl+I toggles Info. Holding ⌘ / Ctrl shows the numbers beside the first nine rows. All appear in the shortcuts sheet (⌘/).
+
+## Non-goals
+
+- Billing, budgets, limits or alerts. The numbers are informational.
+- Usage for the local Claude Code / Agent SDK backends (they are being retired, BOT-17).
+- Renaming the existing test conversations by hand; the namer may be run on them once (see Names).
+
+## Anti-goals
+
+- A name or Info pane that leaks content to somewhere the conversation could not already reach. The namer sees the same text the assistant already saw and runs through the same gateway.
+- Usage numbers an agent can inflate, hide or forge. They come from the gateway, never from agent output.
+- Hiding information people relied on: everything removed from the main view is still in the Info pane.
+
+## Decisions
+
+### Usage from the gateway (the person chose this)
+
+Approaches considered:
+1. kagent's per-turn usage field: cheapest, but reported by the agent itself, possibly empty for the Claude runtime, and may not include delegated work.
+2. **Measure at the `llm` gateway (chosen):** every model call already passes through it with token counts; it is the source of truth and cannot be misreported by a compromised agent.
+3. Both, switching later: rejected as two code paths for one number.
+
+Design:
+- The `llm` gateway's access log (or OTLP export) already carries per-request token usage. Each request also carries the sandbox's session identity (the same actor token the brokers map to a person and session).
+- A small Rust service, **`meter`** (namespace `meter`, no egress), receives those records, maps session → conversation (kagent context id), and keeps per-conversation totals per model: requests, input tokens, output tokens, cache tokens where reported.
+- Delegated work counts toward the parent conversation: `delegate-mcp` already logs one audit line per `ask_agent` with caller session and child context; `meter` uses that mapping (or delegate-mcp reports it to `meter` directly) so a child conversation's usage rolls up into its parent and is also shown as its own line ("mail agent: …").
+- Cost = tokens × a price table in `meter`'s config (per model, per million input/output/cache tokens), labelled "estimate".
+- The app reads `GET /usage/<context id>` through the Entra-checked `kagent` gateway; `meter` returns data only for conversations owned by the signed-in person (same ownership check kagent uses). Same rule as everything else: one person can never see another's usage.
+- Storage: a small table or file on a PVC; losing it loses history of numbers, not conversations. Retention follows BOT-18 (archived with the conversation).
+- The naming calls (below) are metered too and shown as "Naming".
+
+### Names (my call; correct if wrong)
+
+- After the first completed turn, the app asks the namer for a 3–6 word title from the first message (and the first reply if short); after the second turn it asks once more with both messages, then stops.
+- Namer = Haiku, called through the `llm` gateway on a dedicated, narrow route usable only by the app (Entra token, Botabot.User role), with a fixed system prompt, a small max-token limit, and no tools. No Anthropic key on the Mac.
+- The title is written to the kagent session's name so it survives restarts and shows everywhere. A name the person set by hand is never overwritten (the app records that it was manual).
+- Content handling: the namer sees text the conversation already contains; a conversation that has read mail is still named (the title stays inside Botabot), but the namer's output is treated as untrusted display text (length-capped, control and bidi characters stripped).
+- If the namer fails, the conversation keeps its current name; no error shown.
+- One-off: offer "Name these for me" for existing conversations with placeholder names.
+
+### De-cluttering (my call)
+
+- Sidebar row: name, and a status dot only when running, needs you, or error. No backend badge (`kagent`, `CLI`), no agent list, no "stopped".
+- Header: no `$` total and no "N running · N need you" developer line; keep a count of conversations needing the person.
+- Probe and test agents (`*-probe`, `k8s-helper` unless explicitly enabled) hidden from every picker, including Schedules.
+- Schedules: the preset buttons stay; the cron field moves under "Advanced".
+- Agent names shown in human form where they still appear ("Mail", "Coder", "Assistant").
+
+### Shortcuts (my call)
+
+- Use the existing `secondary!` macro in `src/fleet.rs` so macOS gets ⌘ and Windows/Linux get Ctrl.
+- Order = the sidebar's visible order (including any grouping), so the number matches what the person sees.
+- ⌘9 = last, matching browsers and Slack on both platforms.
+- Number hints appear while the modifier is held (on Windows, Ctrl held for ~300 ms, to avoid flashing on every Ctrl shortcut).
+
+## Constraints
+
+- Everything the app calls goes through the Entra-checked `kagent` gateway or the new narrow namer route; no new direct network paths from the app.
+- `meter` has no internet egress and no access to IMDS; it never stores prompt or reply text, only counts.
+- Isolation proof (`lab/isolation.sh`) gains checks: one person cannot read another's usage; `meter` stores no content; the namer route rejects a sandbox's session token.
+
+## Left to the builder
+
+- Whether `meter` consumes access logs or OTLP from agentgateway v1.8.1 (pick whichever carries token usage and the session claim reliably).
+- Exact layout of the Info pane (side panel vs sheet), within the sections above.
+- The price table's initial values (current list prices for the models the lab uses).
+
+## Builder check: resolved (all marked as my call; the person may correct)
+
+1. **Gateway logging is unproven in v1.8.1** (nothing in `lab/` configures access logs or OTLP; the session identity is the Substrate actor JWT in `x-api-key`, `sub = actor/kagent/session-<id>`, lowercased). *My call:* the plan starts with a short spike: can agentgateway v1.8.1 emit per-request token usage plus the validated `jwt.sub` into an access log or OTLP export? If yes, `meter` consumes that. If no, `meter` becomes an ext_proc/ext_authz-style hop on the `llm` route (like `llm-guard`) that reads usage from responses, and is **fail-open for metering only** (a metering outage must never block model calls; missed records are logged as gaps).
+2. **Session id vs context id** (lowercased actor name). *My call:* the spike confirms whether kagent's session id equals the A2A `contextId` the app stores (compare case-insensitively). If they differ, `meter` resolves the mapping from kagent's database read-only through a dedicated, least-privilege credential, never through a person's token.
+3. **Delegation rollup** has no durable source (delegate-mcp's parent→child map is in memory). *My call:* delegate-mcp reports each new child context to `meter` on an internal port that only delegate-mcp may reach (NetworkPolicy + a shared service token), at the moment it creates the child. `meter` persists the mapping, so restarts of either side don't lose rollup. Sandboxes cannot reach that port, so they cannot move usage between conversations.
+4. **Namer path.** *My call:* no new public listener. The app calls `/namer` on the existing Entra-checked `kagent` gateway (Botabot.User). That routes to a small `namer` service (in the `meter` namespace) which:
+   - checks the caller owns the conversation id it names (same ownership rule as `/usage`);
+   - calls Haiku through the existing Anthropic backend with a fixed prompt, small max-tokens, no tools;
+   - reports its own token usage to `meter` against that conversation ("Naming").
+   Sandboxes cannot reach `namer` (NetworkPolicy), and the `llm` route is unchanged.
+5. **Manual names.** Rename uses kagent's own session rename (`rename_session` over kagent `/mcp`, `go/core/internal/mcp/sessions.go:205`; the spike confirms 1.0.1 exposes it). The "set by hand" flag is stored server-side in `meter`'s per-conversation metadata, so it holds across devices. Info-pane rename uses the same call and sets the flag.
+6. **Activity, held calls, accounts.** *My call:* derived from data that survives restarts and other devices: activity and accounts from the conversation's stored history (`load_history`, `src/backend/kagent.rs:357`), held calls and decisions from the broker's taint records for that session. The Info pane works for old and resumed conversations, not only live ones.
+7. **Retention.** `meter` keeps counts only. Deleting usage when a conversation is deleted or archived is deferred to BOT-18 and noted there.
