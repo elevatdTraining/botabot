@@ -136,6 +136,22 @@ How it works: the tools gateway's ext_authz on the Exa and Linear routes uses `f
 
 Without D1, links are still removed and the prompt says not to act on delegate answers, but nothing *enforces* it. A crafted email could steer the assistant into putting mail details into a web search. D1 is what makes "mail can't leave without the person seeing it" a gateway fact rather than a prompt hope.
 
+### D2: asking first (added 2026-12-14, chosen by the person: approach 1)
+
+First live use showed the cost of D1 alone: the assistant fired three web searches at once, all three were held, and the person answered three cards, each of which tried to restart the turn. The person asked for the assistant to say what it needs before it tries.
+
+**Approaches considered.** (1) *Ask first with a card*: a `request_approval` tool the assistant calls before outbound steps, one card listing every planned call, Allow approves exactly those calls. (2) *Hold the call open* until the person answers: no new tool, but one card per call and no stated reason. (3) *Allow the tool for a while*: smoothest, but an injected query could leave unseen during the window, which defeats D1. **Chosen: 1**, with D1's hold kept as the safety net.
+
+**How it works.**
+* `request_approval(calls: [{tool, arguments}], reason)` is a second tool on `delegate-mcp`, behind the same `delegate` gateway, so only the assistant can call it and the broker already knows the session and person.
+* delegate-mcp posts the batch to the broker's internal taint API (`POST /approval` on :8083 with the session and caller). The broker fingerprints each call exactly as the tools gate does, stores them as one pending **batch**, and returns its id. In an untainted session it answers `not_needed` at once.
+* The tool call **waits** (long-poll `GET /approval/<id>?wait=120`) for the person's answer, up to 120 s, so the turn continues by itself with no "Confirmed: go ahead" message. On timeout it returns "the person hasn't answered yet: don't make these calls"; the card stays, and a later Allow uses the D1 fallback message.
+* Allow records a one-shot approval for **each listed fingerprint** (the existing D1 mechanism). The assistant must then make exactly those calls; any other or reworded call is held by the gate and shows a new card. Deny approves nothing.
+* The app shows a batch as one card: "The assistant wants to <tool> <n> times: <reason>", the calls listed one per line (each sanitised and capped like D1's text), one Allow and one Deny. Batch cards never send the fallback message while the tool call is still waiting.
+* The assistant's instructions: in a conversation where mail (or any delegated answer) has come back, call `request_approval` once with every outbound call it plans (web search or fetch, Linear writes, git pushes, pull requests), then make exactly those calls with the same arguments.
+
+**Isolation checks.** An approval passes only its listed fingerprints (a different query is held); another person can't answer the batch; only the assistant can call `request_approval`; an untainted session gets `not_needed` without creating a card.
+
 ### Isolation proof additions
 
 | Check | Expected |
@@ -158,6 +174,10 @@ Without D1, links are still removed and the prompt says not to act on delegate a
 | mail not connected | the mail agent's own "connect your mail" answer, passed through |
 | delegate timed out (5 min) | "mail is still working; open its conversation" (with the context id) |
 | target not allowed | "I can't ask <agent>" |
+
+### Residual risks
+
+- **Host-network pods reach IMDS.** `egress.py` denies the VM's metadata service to every pod but `ms-broker`, including kube-system's CoreDNS, but host-network pods (etcd, the API server, controller manager, scheduler, kindnet, kube-proxy) bypass NetworkPolicy and can still mint the broker's managed-identity token. Accepted: they already have node-level access, which is more than IMDS gives. A new host-network workload would inherit the same reach, so none should be added (lab, 2026-12-14).
 
 ## Left to the builder
 

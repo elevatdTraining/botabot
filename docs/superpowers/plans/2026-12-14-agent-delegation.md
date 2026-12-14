@@ -202,3 +202,23 @@
 
 - [ ] **Step 1:** Update the docs; regenerate the two PDFs.
 - [ ] **Step 2:** Commit; update BOT-16.
+
+
+### Task 12: Ask first (D2)
+
+**Files:**
+- Modify: `connectors/ms-broker/src/taint.rs` (batches: `POST /approval`, `GET /approval/<id>?wait=<s>`, pending entries carry `batch`), `connectors/ms-broker/src/link.rs` (`/link/taint/pending` returns `batch`; `/link/taint/confirm` accepts `{batch, allow}` and answers every call in it)
+- Modify: `connectors/delegate/src/` (second tool `request_approval`)
+- Modify: `src/backend/confirm.rs`, `src/m365_view.rs` (group by batch into one card; no fallback message while a batch's tool call waits)
+- Modify: `lab/cluster/delegate.yaml` (allow-list adds `request_approval`), the assistant prompt, `lab/isolation.sh`
+
+**Interfaces:**
+- Produces: `request_approval(calls: [{tool: String, arguments: Object}], reason: String)` → `{"status": "allowed"|"denied"|"waiting"|"not_needed", "calls": [...]}`.
+- Broker: `POST /approval {session, caller, calls, reason}` → `{id}` or `{status:"not_needed"}`; `GET /approval/<id>?wait=120` → status; fingerprints computed by the same function the tools gate uses.
+
+- [ ] **Step 1: Write the failing tests** — broker: `batch_allow_approves_exactly_listed_calls` (a listed query passes once, a different query is held), `batch_answer_by_other_person_is_404`, `untainted_session_needs_no_approval`, `wait_returns_on_answer_and_times_out`; delegate: `request_approval_only_for_assistant`; app: `batch_shows_one_card_with_each_call`, `waiting_batch_sends_no_fallback`.
+- [ ] **Step 2: Run them to see them fail.**
+- [ ] **Step 3: Implement** per the spec's D2 section; copy: card title "The assistant wants to <tool> <n> times: <reason>".
+- [ ] **Step 4: Run the tests; clippy and the app build warning-free.**
+- [ ] **Step 5: Deploy** (broker, delegate-mcp, gateway allow-list, prompt) and add isolation checks `approval_exact_only`, `approval_other_person_refused`.
+- [ ] **Step 6: Commit.**
