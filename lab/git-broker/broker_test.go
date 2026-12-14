@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,5 +169,169 @@ func TestCallbackGuards(t *testing.T) {
 	}
 	if c := get("state=good&code=x"); c != 400 {
 		t.Fatalf("state reused: %d", c)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// taintBroker is a Broker whose person is linked, whose session resolves from the cache, and
+// whose GitHub calls are recorded instead of sent. check answers the ms-broker taint check.
+func taintBroker(t *testing.T, check http.HandlerFunc) (*Broker, *[]string, *[]map[string]string) {
+	t.Helper()
+	link, _ := json.Marshal(&Link{Person: "p1", Org: "o", Login: "me", AccessToken: "gh-secret", Expires: time.Now().Add(time.Hour)})
+	k8s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string][]byte{"link": link}})
+	}))
+	t.Cleanup(k8s.Close)
+	tokenFile := t.TempDir() + "/token"
+	_ = os.WriteFile(tokenFile, []byte("sa"), 0o600)
+	var upstream []string
+	var asked []map[string]string
+	b := &Broker{
+		orgs:    map[string]*Org{"o": {Name: "o"}},
+		owners:  newOwnerCache(),
+		needs:   newNeedTable(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		actorHd: "X-Botabot-Actor",
+		store:   &Store{ns: "ns", api: k8s.URL, http: k8s.Client(), tokenFile: tokenFile},
+		http: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			upstream = append(upstream, r.Method+" "+r.URL.Host+r.URL.Path)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Header: http.Header{}}, nil
+		})},
+	}
+	sum := sha256.Sum256([]byte("a.b.c"))
+	b.owners.m[hex.EncodeToString(sum[:])] = &Owner{Session: "s1", Creator: "p1", Agent: "kagent/coder", expires: time.Now().Add(time.Hour)}
+	defaults.Store("o/r", cachedDefault{"main", time.Now()})
+	if check != nil {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if r.URL.Path != "/taint/check" || r.Method != "POST" {
+				t.Errorf("unexpected check call %s %s", r.Method, r.URL.Path)
+			}
+			asked = append(asked, in)
+			check(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		b.taintURL, b.taintHTTP = srv.URL, srv.Client()
+	}
+	return b, &upstream, &asked
+}
+
+func serve(b *Broker, method, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Botabot-Actor", "Bearer a.b.c")
+	w := httptest.NewRecorder()
+	if strings.HasPrefix(path, "/api/") {
+		b.handleAPI(w, r)
+	} else {
+		b.handleGit(w, r)
+	}
+	return w
+}
+
+func reply(allow bool, msg string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, map[string]any{"allow": allow, "message": msg})
+	}
+}
+
+func TestPushAsksTaintCheck(t *testing.T) {
+	b, upstream, asked := taintBroker(t, reply(false, "Ask the person first."))
+	push := pushBody(zeroID + " " + strings.Repeat("b", 40) + " refs/heads/feature/x")
+	w := serve(b, "POST", "/o/r.git/git-receive-pack", push)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "Ask the person first.") {
+		t.Fatalf("got %d %q", w.Code, w.Body.String())
+	}
+	if len(*asked) != 1 || (*asked)[0]["op"] != "git push o/r" || (*asked)[0]["actor_token"] != "a.b.c" ||
+		!strings.Contains((*asked)[0]["summary"], "refs/heads/feature/x") {
+		t.Fatalf("asked %v", *asked)
+	}
+	if len(*upstream) != 0 {
+		t.Fatalf("refused push reached GitHub: %v", *upstream)
+	}
+	// Allowed: goes through.
+	b, upstream, _ = taintBroker(t, reply(true, ""))
+	if w := serve(b, "POST", "/o/r.git/git-receive-pack", push); w.Code != 200 || len(*upstream) != 1 {
+		t.Fatalf("allowed push: %d %v", w.Code, *upstream)
+	}
+}
+
+func TestPullRequestAsksTaintCheck(t *testing.T) {
+	b, upstream, asked := taintBroker(t, reply(false, "Hold on."))
+	w := serve(b, "POST", "/api/repos/o/r/pulls", `{"title":"Add groups\nsecond line","head":"feature/x","base":"main","body":"b"}`)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "Hold on.") {
+		t.Fatalf("got %d %q", w.Code, w.Body.String())
+	}
+	if len(*asked) != 1 || (*asked)[0]["op"] != "pull request o/r" || (*asked)[0]["summary"] != "Add groups second line" {
+		t.Fatalf("asked %v", *asked)
+	}
+	if len(*upstream) != 0 {
+		t.Fatalf("refused PR reached GitHub: %v", *upstream)
+	}
+	// Allowed: the upstream request still carries the whole body.
+	var sent string
+	b, _, _ = taintBroker(t, reply(true, ""))
+	b.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		sent = string(raw)
+		return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
+	})}
+	if w := serve(b, "POST", "/api/repos/o/r/pulls", `{"title":"t","head":"f","base":"main","body":"keep me"}`); w.Code != 201 || !strings.Contains(sent, "keep me") {
+		t.Fatalf("allowed PR: %d %q", w.Code, sent)
+	}
+}
+
+func TestReadsDontAsk(t *testing.T) {
+	b, upstream, asked := taintBroker(t, reply(false, "no"))
+	for _, c := range [][2]string{
+		{"GET", "/o/r.git/info/refs?service=git-upload-pack"},
+		{"POST", "/o/r.git/git-upload-pack"},
+		{"GET", "/o/r.git/info/refs?service=git-receive-pack"},
+		{"GET", "/api/repos/o/r"},
+		{"GET", "/api/repos/o/r/pulls"},
+	} {
+		if w := serve(b, c[0], c[1], ""); w.Code != 200 {
+			t.Fatalf("%v: %d %q", c, w.Code, w.Body.String())
+		}
+	}
+	if len(*asked) != 0 || len(*upstream) != 5 {
+		t.Fatalf("asked %v, upstream %v", *asked, *upstream)
+	}
+}
+
+func TestCheckDownRefuses(t *testing.T) {
+	push := pushBody(zeroID + " " + strings.Repeat("b", 40) + " refs/heads/feature/x")
+	pr := `{"title":"t","head":"f","base":"main"}`
+	for name, h := range map[string]http.HandlerFunc{
+		"500":     func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) },
+		"garbage": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("nope")) },
+	} {
+		b, upstream, _ := taintBroker(t, h)
+		for _, c := range [][3]string{{"POST", "/o/r.git/git-receive-pack", push}, {"POST", "/api/repos/o/r/pulls", pr}} {
+			w := serve(b, c[0], c[1], c[2])
+			if w.Code != 503 || !strings.Contains(w.Body.String(), "couldn't check whether this needs your confirmation") {
+				t.Fatalf("%s %s: %d %q", name, c[1], w.Code, w.Body.String())
+			}
+		}
+		if len(*upstream) != 0 {
+			t.Fatalf("%s: reached GitHub: %v", name, *upstream)
+		}
+	}
+	// Unreachable.
+	b, upstream, _ := taintBroker(t, reply(true, ""))
+	b.taintURL = "http://127.0.0.1:1"
+	if w := serve(b, "POST", "/o/r.git/git-receive-pack", push); w.Code != 503 || len(*upstream) != 0 {
+		t.Fatalf("unreachable: %d", w.Code)
+	}
+}
+
+func TestCheckDisabledWhenUnset(t *testing.T) {
+	b, upstream, _ := taintBroker(t, nil)
+	push := pushBody(zeroID + " " + strings.Repeat("b", 40) + " refs/heads/feature/x")
+	if w := serve(b, "POST", "/o/r.git/git-receive-pack", push); w.Code != 200 || len(*upstream) != 1 {
+		t.Fatalf("got %d", w.Code)
 	}
 }

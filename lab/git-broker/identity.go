@@ -38,10 +38,15 @@ type ownerCache struct {
 
 func newOwnerCache() *ownerCache { return &ownerCache{m: map[string]*Owner{}} }
 
+// actorToken is the session token Substrate put on the request, without any Bearer prefix.
+func (b *Broker) actorToken(r *http.Request) string {
+	raw := strings.TrimSpace(r.Header.Get(b.actorHd))
+	return strings.TrimSpace(strings.TrimPrefix(raw, "Bearer "))
+}
+
 // owner resolves the session token Substrate put on the request (kagent verifies it).
 func (b *Broker) owner(r *http.Request) (*Owner, error) {
-	raw := strings.TrimSpace(r.Header.Get(b.actorHd))
-	token := strings.TrimSpace(strings.TrimPrefix(raw, "Bearer "))
+	token := b.actorToken(r)
 	if token == "" || !strings.Contains(token, ".") {
 		return nil, errNoActor
 	}

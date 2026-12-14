@@ -93,6 +93,17 @@ func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if op == "push" {
+		summary := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			name, _, _ := strings.Cut(ref, " ")
+			summary = append(summary, name)
+		}
+		if !b.confirmed(w, r, o, "git push "+org.Name+"/"+repo, strings.Join(summary, ", ")) {
+			return
+		}
+	}
+
 	target := "https://github.com/" + org.Name + "/" + repo + ".git/" + rest
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
@@ -188,6 +199,62 @@ func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Re
 		}
 	}
 	return io.MultiReader(bytes.NewReader(head.Bytes()), br), refs, nil
+}
+
+// confirmed asks ms-broker whether this session may do op now, or must first get the person's
+// confirmation (the conversation has taken in mail content). When it may not, or the check can't
+// be made, it answers the sandbox itself and returns false. With no TAINT_CHECK_URL the check is off.
+func (b *Broker) confirmed(w http.ResponseWriter, r *http.Request, o *Owner, op, summary string) bool {
+	if b.taintURL == "" {
+		return true
+	}
+	summary = oneLine(summary, 200)
+	fail := func(reason string) bool {
+		b.audit(r, o, "op", op, "decision", "error", "reason", "taint check: "+reason)
+		deny(w, http.StatusServiceUnavailable, "couldn't check whether this needs your confirmation")
+		return false
+	}
+	body, _ := json.Marshal(map[string]string{"actor_token": b.actorToken(r), "op": op, "summary": summary})
+	req, _ := http.NewRequestWithContext(r.Context(), "POST", b.taintURL+"/taint/check", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	client := b.taintHTTP
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fail("unreachable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fail(fmt.Sprintf("HTTP %d", resp.StatusCode))
+	}
+	var ans struct {
+		Allow   *bool  `json:"allow"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ans); err != nil || ans.Allow == nil {
+		return fail("unreadable answer")
+	}
+	if *ans.Allow {
+		return true
+	}
+	msg := oneLine(ans.Message, 1000)
+	if msg == "" {
+		msg = "this needs the person's confirmation first"
+	}
+	b.audit(r, o, "op", op, "decision", "deny", "reason", "needs confirmation")
+	deny(w, http.StatusForbidden, msg)
+	return false
+}
+
+// oneLine collapses s to a single line of at most max characters.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max])
+	}
+	return s
 }
 
 func short(id string) string {
@@ -290,6 +357,10 @@ func (b *Broker) handleAPI(w http.ResponseWriter, r *http.Request) {
 		text, _ := pr["body"].(string)
 		pr["body"] = strings.TrimSpace(text) + "\n\nAgent-Session: " + o.Session
 		detail = []any{"head", head, "base", pr["base"], "title", pr["title"]}
+		title, _ := pr["title"].(string)
+		if !b.confirmed(w, r, o, "pull request "+org.Name+"/"+repo, title) {
+			return
+		}
 		buf, _ := json.Marshal(pr)
 		body = bytes.NewReader(buf)
 	}

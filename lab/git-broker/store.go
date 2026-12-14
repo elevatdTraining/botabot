@@ -41,6 +41,7 @@ func (l *Link) Email() string {
 // nothing else). One Secret per person and organization, named by a hash of both.
 type Store struct {
 	ns, api, token string
+	tokenFile      string // the service account token; empty means the in-cluster path
 	http           *http.Client
 	mu             sync.Mutex // serializes refreshes and writes
 }
@@ -76,7 +77,11 @@ func secretName(person, org string) string {
 var errNotLinked = errors.New("not linked")
 
 func (s *Store) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
-	token, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token") // rotated by kubelet
+	file := s.tokenFile
+	if file == "" {
+		file = "/var/run/secrets/kubernetes.io/serviceaccount/token" // rotated by kubelet
+	}
+	token, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
 	}

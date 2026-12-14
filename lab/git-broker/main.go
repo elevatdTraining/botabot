@@ -44,6 +44,9 @@ type Broker struct {
 	issuer  string // Entra issuer: sessions count only if their creator signed in with it
 	// Where GitHub sends the browser after sign-in (registered as the App's callback URL).
 	callback string
+	// ms-broker's confirmation check for pushes and pull requests; empty disables it.
+	taintURL  string
+	taintHTTP *http.Client
 }
 
 type Org struct {
@@ -66,6 +69,8 @@ func main() {
 		saToken:   env("KAGENT_TOKEN_FILE", "/var/run/secrets/kagent/token"),
 		issuer:    os.Getenv("ENTRA_ISSUER"),
 		callback:  os.Getenv("CALLBACK_URL"),
+		taintURL:  strings.TrimRight(os.Getenv("TAINT_CHECK_URL"), "/"),
+		taintHTTP: &http.Client{Timeout: 10 * time.Second},
 	}
 	store, err := NewStore(env("STORE_NAMESPACE", ""))
 	if err != nil {
