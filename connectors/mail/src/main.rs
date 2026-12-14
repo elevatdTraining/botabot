@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    connector_core::serve::init_logging();
+    mail_mcp::init_logging();
     let upstream = Upstream::from_env("mail-mcp", "GRAPH_BASE_URL", "https://graph.microsoft.com")?
         .with_version(env!("CARGO_PKG_VERSION"));
     let shutdown = CancellationToken::new();

@@ -4146,6 +4146,7 @@ dependencies = [
  "anyhow",
  "axum",
  "connector-core",
+ "env_logger",
  "http",
  "log",
  "reqwest",

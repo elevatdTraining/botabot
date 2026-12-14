@@ -270,6 +270,38 @@ pub fn graph_error(e: ConnectorError) -> String {
     }
 }
 
+/// A logger that never passes on rmcp's `trace` records, whatever `RUST_LOG` says. rmcp logs
+/// every JSON-RPC payload at `trace` (`response message payload ... result=...`), which here is
+/// mail content; message bodies must never be logged. Everything else goes to the inner logger.
+pub struct NoMailInLogs<L>(pub L);
+
+fn is_rmcp_trace(m: &log::Metadata) -> bool {
+    m.level() == log::Level::Trace && (m.target() == "rmcp" || m.target().starts_with("rmcp::"))
+}
+
+impl<L: log::Log> log::Log for NoMailInLogs<L> {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        !is_rmcp_trace(m) && self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record) {
+        if !is_rmcp_trace(r.metadata()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// `env_logger` from `RUST_LOG` (`info` by default), behind [`NoMailInLogs`].
+pub fn init_logging() {
+    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let max = logger.filter();
+    if log::set_boxed_logger(Box::new(NoMailInLogs(logger))).is_ok() {
+        log::set_max_level(max);
+    }
+}
+
 /// The mail connector: Graph through the connector-core upstream policy. It holds no credential;
 /// each call brings the caller's own Graph token.
 #[derive(Clone, Debug)]

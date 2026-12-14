@@ -90,7 +90,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
-    const INBOX: &str = r#"{"value":[{"id":"m1","subject":"Hi","from":{"emailAddress":{"name":"Ann","address":"ann@example.com"}},"receivedDateTime":"2026-12-14T09:00:00Z","bodyPreview":"hello","isRead":true}]}"#;
+    const INBOX: &str = r#"{"value":[{"id":"m1","subject":"Hi","from":{"emailAddress":{"name":"Ann","address":"ann@example.com"}},"receivedDateTime":"2026-12-14T09:00:00Z","bodyPreview":"preview-body-marker","isRead":true}]}"#;
+
+    const MESSAGE: &str = r#"{"id":"m1","subject":"Hi","body":{"contentType":"text","content":"body-content-marker"}}"#;
 
     /// What the stub Graph saw: (Authorization header, path, query string) per request.
     type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
@@ -104,6 +106,7 @@ mod tests {
             seen.lock().unwrap().push((auth, path.clone(), query));
             match path.as_str() {
                 "/v1.0/me/mailFolders/inbox/messages" => (StatusCode::OK, INBOX.into()),
+                "/v1.0/me/messages/m1" => (StatusCode::OK, MESSAGE.into()),
                 _ => (StatusCode::NOT_FOUND, r#"{"error":{"code":"ErrorItemNotFound","message":"not found"}}"#.into()),
             }
         }
@@ -171,7 +174,8 @@ mod tests {
     }
 
     /// Captures every log record, at every level, from every crate (rmcp's tracing included, via
-    /// its `log` bridge), for the whole test process.
+    /// its `log` bridge), for the whole test process, behind the same `NoMailInLogs` filter
+    /// `main` installs.
     fn log_lines() -> Vec<String> {
         struct Capture(Mutex<Vec<String>>);
         impl log::Log for Capture {
@@ -186,7 +190,7 @@ mod tests {
         static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
         let c = CAPTURE.get_or_init(|| {
             let c: &'static Capture = Box::leak(Box::new(Capture(Mutex::new(Vec::new()))));
-            let _ = log::set_logger(c);
+            let _ = log::set_boxed_logger(Box::new(mail_mcp::NoMailInLogs(c)));
             log::set_max_level(log::LevelFilter::Trace);
             c
         });
@@ -237,10 +241,15 @@ mod tests {
         // The token is the request's own: the next call, with another token, sends that one.
         call_tool(&url, &sid, Some("g-2-forward-secret"), "get_message", json!({"id": "nope"})).await;
         assert_eq!(seen.lock().unwrap()[1].0, "Bearer g-2-forward-secret");
+        let m = call_tool(&url, &sid, Some("g-3-forward-secret"), "get_message", json!({"id": "m1"})).await;
+        assert_eq!(m["body"], "body-content-marker", "{m}");
         let lines = log_lines();
         assert!(lines.iter().any(|l| l.contains("path=/v1.0/me/mailFolders/inbox/messages")), "the capture works");
+        assert!(lines.iter().any(|l| l.starts_with("DEBUG rmcp")), "rmcp's records reach the capture");
         let leaked: Vec<String> = lines.into_iter().filter(|l| l.contains("forward-secret")).collect();
         assert!(leaked.is_empty(), "a token reached the log: {leaked:?}");
+        let body: Vec<String> = log_lines().into_iter().filter(|l| l.contains("-marker")).collect();
+        assert!(body.is_empty(), "mail content reached the log: {body:?}");
     }
 
     #[tokio::test]
