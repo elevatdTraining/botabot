@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,10 +84,10 @@ func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body := io.Reader(r.Body)
-	var refs []string
+	var refs, pushed []string
 	if op == "push" {
 		var err error
-		body, refs, err = b.checkPush(r, link, org.Name, repo)
+		body, refs, pushed, err = b.checkPush(r, link, org.Name, repo)
 		if err != nil {
 			b.audit(r, o, "op", op, "org", org.Name, "repo", repo, "refs", refs, "decision", "deny", "reason", err.Error())
 			deny(w, http.StatusForbidden, err.Error())
@@ -94,12 +96,7 @@ func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if op == "push" {
-		summary := make([]string, 0, len(refs))
-		for _, ref := range refs {
-			name, _, _ := strings.Cut(ref, " ")
-			summary = append(summary, name)
-		}
-		if !b.confirmed(w, r, o, "git push "+org.Name+"/"+repo, strings.Join(summary, ", ")) {
+		if !b.confirmed(w, r, o, "git push "+org.Name+"/"+repo, pushSummary(pushed)) {
 			return
 		}
 	}
@@ -138,41 +135,41 @@ func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
 
 // checkPush reads a receive-pack request's commands and refuses anything but creating or
 // updating ordinary branches other than the default one. It returns the body to send on.
-func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Reader, []string, error) {
+func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Reader, []string, []string, error) {
 	var in io.Reader = r.Body
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
 		zr, err := gzip.NewReader(r.Body)
 		if err != nil {
-			return nil, nil, errors.New("unreadable push")
+			return nil, nil, nil, errors.New("unreadable push")
 		}
 		in = zr
 	}
 	br := bufio.NewReaderSize(in, 64<<10)
 	var head bytes.Buffer
-	var refs []string
+	var refs, pushed []string
 	def, err := b.defaultBranch(r.Context(), link, org, repo)
 	if err != nil {
-		return nil, nil, fmt.Errorf("couldn't check the repository: %v", err)
+		return nil, nil, nil, fmt.Errorf("couldn't check the repository: %v", err)
 	}
 	for {
 		var lenHex [4]byte
 		if _, err := io.ReadFull(br, lenHex[:]); err != nil {
-			return nil, refs, errors.New("unreadable push")
+			return nil, refs, pushed, errors.New("unreadable push")
 		}
 		head.Write(lenHex[:])
 		n, err := strconv.ParseUint(string(lenHex[:]), 16, 16)
 		if err != nil {
-			return nil, refs, errors.New("unreadable push")
+			return nil, refs, pushed, errors.New("unreadable push")
 		}
 		if n == 0 { // flush: the commands are over; the pack follows
 			break
 		}
 		if n < 4 || head.Len() > 1<<20 {
-			return nil, refs, errors.New("unreadable push")
+			return nil, refs, pushed, errors.New("unreadable push")
 		}
 		line := make([]byte, n-4)
 		if _, err := io.ReadFull(br, line); err != nil {
-			return nil, refs, errors.New("unreadable push")
+			return nil, refs, pushed, errors.New("unreadable push")
 		}
 		head.Write(line)
 		cmd, _, _ := strings.Cut(strings.TrimRight(string(line), "\n"), "\x00")
@@ -180,25 +177,26 @@ func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Re
 			continue
 		}
 		if strings.HasPrefix(cmd, "push-cert") {
-			return nil, refs, errors.New("signed pushes aren't supported")
+			return nil, refs, pushed, errors.New("signed pushes aren't supported")
 		}
 		f := strings.Fields(cmd)
 		if len(f) != 3 {
-			return nil, refs, errors.New("unreadable push")
+			return nil, refs, pushed, errors.New("unreadable push")
 		}
 		oldID, newID, ref := f[0], f[1], f[2]
+		pushed = append(pushed, ref+" "+newID)
 		refs = append(refs, ref+" "+short(oldID)+".."+short(newID))
 		branch, isBranch := strings.CutPrefix(ref, "refs/heads/")
 		switch {
 		case !isBranch:
-			return nil, refs, fmt.Errorf("only branches can be pushed (not %s)", ref)
+			return nil, refs, pushed, fmt.Errorf("only branches can be pushed (not %s)", ref)
 		case newID == zeroID:
-			return nil, refs, fmt.Errorf("deleting branches isn't allowed (%s)", branch)
+			return nil, refs, pushed, fmt.Errorf("deleting branches isn't allowed (%s)", branch)
 		case branch == def:
-			return nil, refs, fmt.Errorf("pushing to the default branch (%s) isn't allowed: push a branch and open a pull request", def)
+			return nil, refs, pushed, fmt.Errorf("pushing to the default branch (%s) isn't allowed: push a branch and open a pull request", def)
 		}
 	}
-	return io.MultiReader(bytes.NewReader(head.Bytes()), br), refs, nil
+	return io.MultiReader(bytes.NewReader(head.Bytes()), br), refs, pushed, nil
 }
 
 // confirmed asks ms-broker whether this session may do op now, or must first get the person's
@@ -255,6 +253,36 @@ func oneLine(s string, max int) string {
 		s = string(r[:max])
 	}
 	return s
+}
+
+const summaryMax = 200
+
+// pushSummary names every ref with its full new commit id, so an approval of one push can't
+// cover a different push to the same branch. Past summaryMax it keeps the refs that fit and a
+// hash of the whole list.
+func pushSummary(entries []string) string {
+	all := strings.Join(entries, ", ")
+	if len(all) <= summaryMax {
+		return all
+	}
+	sum := sha256.Sum256([]byte(all))
+	var out []string
+	n := 0
+	for i := range entries {
+		suffix := fmt.Sprintf(" +%d more (%s)", len(entries)-i-1, hex.EncodeToString(sum[:])[:12])
+		if len(strings.Join(entries[:i+1], ", "))+len(suffix) > summaryMax {
+			break
+		}
+		n = i + 1
+	}
+	out = entries[:n]
+	return strings.Join(out, ", ") + fmt.Sprintf(" +%d more (%s)", len(entries)-n, hex.EncodeToString(sum[:])[:12])
+}
+
+// prSummary is the title with its branches, so two pull requests with one title differ.
+func prSummary(title, head, base string) string {
+	tail := " (" + oneLine(head, 60) + " -> " + oneLine(base, 60) + ")"
+	return oneLine(title, summaryMax-len(tail)) + tail
 }
 
 func short(id string) string {
@@ -358,7 +386,8 @@ func (b *Broker) handleAPI(w http.ResponseWriter, r *http.Request) {
 		pr["body"] = strings.TrimSpace(text) + "\n\nAgent-Session: " + o.Session
 		detail = []any{"head", head, "base", pr["base"], "title", pr["title"]}
 		title, _ := pr["title"].(string)
-		if !b.confirmed(w, r, o, "pull request "+org.Name+"/"+repo, title) {
+		base, _ := pr["base"].(string)
+		if !b.confirmed(w, r, o, "pull request "+org.Name+"/"+repo, prSummary(title, head, base)) {
 			return
 		}
 		buf, _ := json.Marshal(pr)

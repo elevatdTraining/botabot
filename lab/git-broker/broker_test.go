@@ -50,7 +50,7 @@ func TestCheckPush(t *testing.T) {
 	}
 	for _, c := range cases {
 		r := httptest.NewRequest("POST", "/elevatdTraining/drpepper.git/git-receive-pack", strings.NewReader(c.body))
-		out, _, err := b.checkPush(r, &Link{}, "elevatdTraining", "drpepper")
+		out, _, _, err := b.checkPush(r, &Link{}, "elevatdTraining", "drpepper")
 		if c.err == "" {
 			if err != nil {
 				t.Fatalf("%s: %v", c.name, err)
@@ -246,7 +246,7 @@ func TestPushAsksTaintCheck(t *testing.T) {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
 	}
 	if len(*asked) != 1 || (*asked)[0]["op"] != "git push o/r" || (*asked)[0]["actor_token"] != "a.b.c" ||
-		!strings.Contains((*asked)[0]["summary"], "refs/heads/feature/x") {
+		(*asked)[0]["summary"] != "refs/heads/feature/x "+strings.Repeat("b", 40) {
 		t.Fatalf("asked %v", *asked)
 	}
 	if len(*upstream) != 0 {
@@ -265,7 +265,7 @@ func TestPullRequestAsksTaintCheck(t *testing.T) {
 	if w.Code != 403 || !strings.Contains(w.Body.String(), "Hold on.") {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
 	}
-	if len(*asked) != 1 || (*asked)[0]["op"] != "pull request o/r" || (*asked)[0]["summary"] != "Add groups second line" {
+	if len(*asked) != 1 || (*asked)[0]["op"] != "pull request o/r" || (*asked)[0]["summary"] != "Add groups second line (feature/x -> main)" {
 		t.Fatalf("asked %v", *asked)
 	}
 	if len(*upstream) != 0 {
@@ -333,5 +333,21 @@ func TestCheckDisabledWhenUnset(t *testing.T) {
 	push := pushBody(zeroID + " " + strings.Repeat("b", 40) + " refs/heads/feature/x")
 	if w := serve(b, "POST", "/o/r.git/git-receive-pack", push); w.Code != 200 || len(*upstream) != 1 {
 		t.Fatalf("got %d", w.Code)
+	}
+}
+
+func TestPushSummaryCapped(t *testing.T) {
+	var entries []string
+	for i := 0; i < 10; i++ {
+		entries = append(entries, fmt.Sprintf("refs/heads/branch-%d %s", i, strings.Repeat("c", 40)))
+	}
+	s := pushSummary(entries)
+	other := append([]string{}, entries...)
+	other[9] = strings.Replace(other[9], "c", "d", 1)
+	if len(s) > 200 || !strings.Contains(s, "more (") || s == pushSummary(other) {
+		t.Fatalf("summary %d %q", len(s), s)
+	}
+	if long := prSummary(strings.Repeat("x", 500), "f", "main"); len(long) > 200 || !strings.HasSuffix(long, "(f -> main)") {
+		t.Fatalf("pr summary %q", long)
 	}
 }
