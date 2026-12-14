@@ -54,6 +54,14 @@ spec:
         - path: {type: PathPrefix, value: /github/}
       backendRefs:
         - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
+    # Linking mail (ms-broker, mail.yaml): the same Entra sign-in and role check; the broker
+    # verifies the token again. Only these three paths: nothing else of the broker is published.
+    - matches:
+        - {method: POST, path: {type: Exact, value: /mail/link}}
+        - {method: GET, path: {type: Exact, value: /mail/status}}
+        - {method: POST, path: {type: Exact, value: /mail/unlink}}
+      backendRefs:
+        - {kind: Service, name: ms-broker, namespace: mail, port: 8080}
 ---
 # Lets the route in agentgateway-system send traffic to the controller's Service in kagent.
 apiVersion: gateway.networking.k8s.io/v1beta1
@@ -87,3 +95,20 @@ spec:
         - {method: GET, path: {type: Exact, value: /github/callback}}
       backendRefs:
         - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
+---
+# Entra's sign-in redirect for linking mail, outside the Entra policy for the same reason as
+# github-callback. ms-broker accepts it only with a single-use, 10-minute state bound to the
+# person who started the link (plus PKCE), and stores the link only if the same person signed in.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mail-callback
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: kagent
+  rules:
+    - matches:
+        - {method: GET, path: {type: Exact, value: /mail/callback}}
+      backendRefs:
+        - {kind: Service, name: ms-broker, namespace: mail, port: 8080}

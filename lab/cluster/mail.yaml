@@ -10,20 +10,225 @@
 #     4. OBO (jwt-bearer) as botabot-lab-mail → Graph token, Mail.Read only    (mail-obo)
 #   ──▶ mail-mcp (Authorization: Bearer <Graph token>, nothing else) ──▶ graph.microsoft.com /me/...
 #
-# This part is the gateway. Its behaviour is proven against mocks, in a throwaway namespace, by
-# lab/mail-gateway-check.sh (which reads these objects from this file); keep the lines it rewrites
+# Linking (once per person): Botabot ──Entra token──▶ agentgateway "kagent" (/mail/link, /status,
+# /unlink; kagent-gateway.yaml) ──▶ ms-broker :8080, and Entra's redirect comes back on
+# https://<vm>.<tailnet>.ts.net/mail/callback (lab/vm.sh tailnet). Links are Secrets in `mail`.
+#
+# Two halves: the workloads (namespace mail: mail-mcp, ms-broker and who may reach them), then the
+# gateway. The gateway's behaviour is proven against mocks, in a throwaway namespace, by
+# lab/mail-gateway-check.sh (which reads those objects from this file); keep the lines it rewrites
 # (the mail-mcp host, the token `url`, the ms-broker backendRef) as they are.
 #
+# Images, built on the VM from the repo root and loaded into kind (see connectors/*/README.md):
+#   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.1 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.1
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.1
+#
 # ${TENANT} and ${MAIL_CLIENT_ID} come from lab/out/mail.env (MAIL_TENANT_ID, MAIL_CLIENT_ID).
-# On the VM:
+# On the VM (with this file and lab/out/mail.env copied there):
 #   set -a; . lab/out/mail.env; set +a; TENANT=$MAIL_TENANT_ID
 #   export TENANT MAIL_CLIENT_ID
 #   envsubst '${TENANT} ${MAIL_CLIENT_ID}' < lab/cluster/mail.yaml | kubectl diff -f -
 #   envsubst '${TENANT} ${MAIL_CLIENT_ID}' < lab/cluster/mail.yaml | kubectl apply -f -
-# The OBO client secret (key clientSecret), from the VM, never committed and never printed:
-#   . lab/out/mail.env && printf %s "$MAIL_CLIENT_SECRET" |
-#     kubectl -n agentgateway-system create secret generic mail-obo --from-file=clientSecret=/dev/stdin
 #
+# Two Secrets, made from the Mac over ssh, never committed and never printed. After applying the
+# namespace (the broker waits for its Secret):
+#   1. ms-broker (namespace mail): lab/out/mail.env (MAIL_TENANT_ID, MAIL_CLIENT_ID,
+#      MAIL_CLIENT_SECRET, MAIL_SCOPE, MAIL_TOKEN_ENDPOINT, CALLBACK_URL) plus the Botabot sign-in
+#      (ENTRA_* from lab/out/lab.json, as git-broker), KAGENT_URL and STORE_NAMESPACE:
+#        { cat lab/out/mail.env
+#          jq -r '"ENTRA_ISSUER=\(.issuer)\nENTRA_JWKS_URI=\(.jwks_uri)\nENTRA_AUDIENCE=\(.server.client_id)"' lab/out/lab.json
+#          echo KAGENT_URL=http://kagent-controller.kagent.svc.cluster.local:8083
+#          echo STORE_NAMESPACE=mail
+#        } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
+#              --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
+#   2. mail-obo (namespace agentgateway-system, key clientSecret), the OBO client secret:
+#        sed -n 's/^MAIL_CLIENT_SECRET=//p' lab/out/mail.env | tr -d '\n' |
+#          ssh botabot@botabot-lab 'kubectl -n agentgateway-system create secret generic mail-obo \
+#              --from-file=clientSecret=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
+#   Then: kubectl -n mail rollout restart deploy/ms-broker
+#
+# --- The workloads ---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mail
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# The Graph connector. It holds no credential: each call carries the person's Graph token, put
+# there by the mail gateway, and the pod keeps nothing between calls.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mail-mcp
+  namespace: mail
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mail-mcp}
+  template:
+    metadata:
+      labels: {app: mail-mcp}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mail-mcp
+          image: botabot/mail-mcp:0.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mail-mcp
+  namespace: mail
+spec:
+  selector: {app: mail-mcp}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Only the mail gateway reaches the connector, so its strip, ext_authz, allow-list and OBO are the
+# only way in (list_folders is on the server; a direct call would bypass the allow-list).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mail-mcp-mail-gateway-only
+  namespace: mail
+spec:
+  podSelector: {matchLabels: {app: mail-mcp}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: mail}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ms-broker
+  namespace: mail
+automountServiceAccountToken: true   # the broker keeps people's links as Secrets here
+---
+# People's mail links are Secrets in this namespace, and this is all the broker may touch.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ms-broker-links
+  namespace: mail
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ms-broker-links
+  namespace: mail
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ms-broker-links}
+subjects:
+  - {kind: ServiceAccount, name: ms-broker, namespace: mail}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ms-broker
+  namespace: mail
+spec:
+  replicas: 1 # links in progress and the per-person token cache are held in memory
+  selector:
+    matchLabels: {app: ms-broker}
+  template:
+    metadata:
+      labels: {app: ms-broker}
+    spec:
+      serviceAccountName: ms-broker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: broker
+          image: botabot/ms-broker:0.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}    # linking, through the kagent gateway
+            - {name: authz, containerPort: 8081}   # ext_authz, for the mail gateway
+          envFrom:
+            - secretRef: {name: ms-broker}         # see the header; never committed
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: kagent-token, mountPath: /var/run/secrets/kagent, readOnly: true}
+      volumes:
+        # The broker's own kagent credential: it reads session owners (kagent-invocation audience).
+        - name: kagent-token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: kagent-invocation, expirationSeconds: 3600}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ms-broker
+  namespace: mail
+spec:
+  selector: {app: ms-broker}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: authz, port: 8081, targetPort: authz}
+---
+# ext_authz (8081) only from the mail gateway; linking (8080) only from the kagent gateway, where
+# people arrive with a verified Entra token (and Entra's redirect, on /mail/callback).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ms-broker-gateways-only
+  namespace: mail
+spec:
+  podSelector: {matchLabels: {app: ms-broker}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: mail}
+      ports:
+        - {port: 8081, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
 # --- The mail gateway ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -162,7 +367,8 @@ spec:
         allowedRequestHeaders: [authorization]
         allowedResponseHeaders: [x-user-assertion]
 ---
-# The extAuth policy in agentgateway-system may call the broker's Service in mail.
+# The extAuth policy, and the kagent gateway's /mail/* routes (kagent-gateway.yaml), in
+# agentgateway-system may call the broker's Service in mail.
 apiVersion: gateway.networking.k8s.io/v1beta1
 kind: ReferenceGrant
 metadata:
@@ -171,5 +377,6 @@ metadata:
 spec:
   from:
     - {group: agentgateway.dev, kind: AgentgatewayPolicy, namespace: agentgateway-system}
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: agentgateway-system}
   to:
     - {group: "", kind: Service, name: ms-broker}

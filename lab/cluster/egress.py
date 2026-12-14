@@ -3,7 +3,7 @@
 import json, pathlib
 
 NAMESPACES = ["agentgateway-system", "ate-system", "default", "git-broker", "kagent", "llm-guard",
-              "local-path-storage", "podcertificate-controller-system", "polygon", "tailscale"]
+              "local-path-storage", "mail", "podcertificate-controller-system", "polygon", "tailscale"]
 IN_CLUSTER = ["10.244.0.0/16", "10.96.0.0/16", "172.18.0.2/32"]   # pods, services, node (API server)
 PUBLIC = {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
           "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}  # + Azure metadata and wireserver
@@ -13,6 +13,8 @@ INTERNET = [
     ("agentgateway-system", {}, HTTPS, []),
     ("polygon", {"matchLabels": {"app": "polygon-mcp"}}, HTTPS, []),
     ("git-broker", {"matchLabels": {"app": "git-broker"}}, HTTPS, []),
+    ("mail", {"matchExpressions": [{"key": "app", "operator": "In", "values": ["mail-mcp", "ms-broker"]}]},
+     HTTPS, []),
     ("ate-system", {"matchLabels": {"app": "atelet"}}, HTTPS,
      [{"to": [{"ipBlock": {"cidr": "172.18.0.250/32"}}], "ports": [{"protocol": "TCP", "port": 5000}]}]),
     ("tailscale", {}, HTTPS + [{"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478},

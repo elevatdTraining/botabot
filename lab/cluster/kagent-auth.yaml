@@ -43,6 +43,7 @@ spec:
 # Only these may reach the controller:
 #  - the kagent agentgateway (people, with verified Entra tokens),
 #  - whoami-mcp (agent identity lookups; actor tokens are verified by kagent itself),
+#  - git-broker and ms-broker (who owns a session, asked with that session's actor token),
 #  - the runtime-only gateway (agent sandboxes, kagent-runtime.yaml),
 #  - Agent Substrate (ate-system), except the egress path sandboxes use,
 #  - the node, for the readiness probe.
@@ -72,6 +73,11 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: git-broker}
           podSelector:
             matchLabels: {app: git-broker}
+        # ms-broker does the same for the mail gateway's ext_authz (mail.yaml).
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: mail}
+          podSelector:
+            matchLabels: {app: ms-broker}
         # Agent sandboxes reach the controller only through the runtime-only gateway
         # (kagent-runtime.yaml), never directly: trusted-proxy mode would believe any token a
         # sandbox sent. So Substrate is admitted except for the egress path sandboxes use.

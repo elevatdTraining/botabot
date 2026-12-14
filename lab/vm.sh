@@ -131,6 +131,9 @@ sudo tailscale serve --service=svc:agentgateway --https=443 http://127.0.0.1:150
 # GitHub's sign-in redirect for git-broker, over HTTPS with the tailnet's certificate: only this
 # one path is served on 443 (register https://<vm>.<tailnet>.ts.net/github/callback in the App).
 sudo tailscale serve --bg --https=443 --set-path=/github/callback http://127.0.0.1:18083/github/callback >/dev/null
+# Entra's sign-in redirect for linking mail (ms-broker), the same way; botabot-lab-mail registers
+# https://<vm>.<tailnet>.ts.net/mail/callback (lab/tofu/mail.tf).
+sudo tailscale serve --bg --https=443 --set-path=/mail/callback http://127.0.0.1:18083/mail/callback >/dev/null
 sudo tailscale serve status
 REMOTE
   ;;
