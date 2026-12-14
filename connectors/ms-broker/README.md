@@ -1,19 +1,28 @@
 # ms-broker
 
-Lets the `mail` agent read the signed-in person's own mail without the sandbox, the gateway's
-config or the mail connector ever holding that person's long-lived credential. It does two jobs:
+The Microsoft 365 broker. Each person connects Microsoft 365 once, to Botabot's Entra Agent ID
+blueprint, and the broker turns that one link into a token for **one agent acting for that
+person**, for one purpose. The sandbox, the gateways' config and the connectors never hold the
+person's long-lived credential, or even their own token: only the agent's. It does three jobs:
 
 1. **Linking, once per person** (`:8080`, reached only through the Entra-checked `kagent`
-   gateway). The broker runs auth code + PKCE against the `botabot-lab-mail` app itself, so the
-   refresh token goes from Entra straight to the broker. It keeps one Kubernetes Secret per person
-   in its own namespace.
-2. **ext_authz for the `mail` gateway, on every tool call** (`:8081`, reached only by the `mail`
-   gateway). It takes the session's actor token, asks kagent which person created the session,
-   and returns that person's access token for the mail app in `x-user-assertion`. The gateway
-   then exchanges it for a Graph `Mail.Read` token (OBO).
+   gateway). The broker runs auth code + PKCE itself, with the link app (`botabot-lab-link`) as
+   the client and its managed identity's token as the link app's credential (no secret). The
+   blueprint can't be an authorization-code client (AADSTS82018), so the link app asks for the
+   blueprint's scope, `api://<blueprint>/access_as_user`. The refresh token goes from Entra
+   straight to the broker, which keeps one Kubernetes Secret per person in its own namespace.
+2. **ext_authz, one listener per purpose** (`:8081` for the `mail` gateway, `:8082` for the
+   `delegate` gateway). It takes the session's actor token, asks kagent which person created the
+   session and which agent runs it, refreshes the person's token for the blueprint, and does the
+   three-step Agent ID exchange (blueprint T1 with `fmi_path`, then OBO as the agent's identity) for
+   the purpose's scope. It returns `authorization: Bearer <agent token>`.
+3. **Taint and confirmations** (D1): `:8083` for `delegate-mcp` and `git-broker`, `:8084` for the
+   tools gateway's ext_authz, and the person's confirmations on `:8080` (`src/taint.rs`).
 
-Design: `docs/wiki/Mail-Architecture.md`. Plan: `docs/superpowers/plans/2026-12-14-mail-over-graph.md`
-(Tasks 4 and 5). The identity lookup is a port of `lab/git-broker/identity.go`.
+Design: `docs/superpowers/specs/2026-12-14-agent-delegation-design.md` (and, for the mail
+gateway, `docs/wiki/Mail-Architecture.md`). The identity lookup is a port of
+`lab/git-broker/identity.go`. The link flow follows `lab/agentid-link-check.sh`, which proved it
+against the tenant.
 
 ## Code
 
@@ -22,62 +31,95 @@ Design: `docs/wiki/Mail-Architecture.md`. Plan: `docs/superpowers/plans/2026-12-
   gRPC-Web, with the few protobuf messages encoded by hand. Answers are cached per actor token
   until it expires, at most 5 minutes; creators are cached per session.
 - `src/entra.rs`: RS256 Entra tokens checked against the tenant's JWKS (issuer, audience, `exp`,
-  `nbf`, `oid`, a required role). Unknown key ids refetch the JWKS at most once a minute.
-- `src/store.rs`: links as Secrets `mail-link-<first 20 hex of sha256(oid)>`, labelled
-  `botabot.dev/link: mail`, through the API server with the pod's service-account token and CA. A
-  Secret whose stored oid isn't the one asked for is refused.
-- `src/link.rs`: the link routes. `src/authz.rs`: ext_authz. `src/lib.rs`: settings, the token
-  endpoint client, the per-person token slots. `src/main.rs`: the two listeners.
+  `nbf`, `oid`, a required role when there is one). Unknown key ids refetch the JWKS at most once a
+  minute.
+- `src/agentid.rs`: the IMDS credential, T1 per agent identity, the agent token per (person,
+  agent, scope); single-flight for each.
+- `src/store.rs`: links as Secrets `m365-link-<first 20 hex of sha256(oid)>`, labelled
+  `botabot.dev/link: m365`, through the API server with the pod's service-account token and CA. A
+  Secret whose stored oid isn't the one asked for is refused. Links from before Agent ID
+  (`mail-link-*`) are never read: people link again.
+- `src/link.rs`: the link routes and the confirmation routes. `src/authz.rs`: ext_authz for both
+  purposes. `src/lib.rs`: settings, `Purpose`, the token endpoint client, the per-person token
+  slots. `src/main.rs`: the five listeners.
+
+## Purposes
+
+| Purpose | Listener | Callers (session's agent) | Agent token scope |
+|---|---|---|---|
+| `mail` | `:8081` | `MAIL_AGENTS`, default `kagent/mail,kagent/mail-probe` | `https://graph.microsoft.com/Mail.Read` |
+| `delegate` | `:8082` | `DELEGATE_FROM`, default `kagent/assistant,kagent/probe` | `SERVER_SCOPE` |
+
+The scope is fixed by the purpose in code; nothing in a request chooses it.
 
 ## Routes
 
 On `:8080` (through the `kagent` gateway; all but the callback need a Botabot sign-in, audience
-`ENTRA_AUDIENCE`, role `Botabot.User`, verified again here):
+`ENTRA_AUDIENCE`, role `Botabot.User`, verified again here). The `/mail/link`, `/mail/callback`,
+`/mail/status` and `/mail/unlink` paths are aliases of the `/link/m365` ones.
 
 | Route | Answer |
 |---|---|
-| `POST /mail/link` | `{"url": <Entra authorize URL>}`: the mail app, `response_type=code`, `redirect_uri=CALLBACK_URL`, `scope=<MAIL_SCOPE> offline_access openid`, a fresh `state`, an S256 `code_challenge`, `prompt=select_account`. The state is single use, lives 10 minutes and is bound to the caller's oid. |
-| `GET /mail/callback?code&state` | No Entra token (a browser redirect has none); guarded by the state. Redeems the code (client secret + PKCE verifier), verifies the access token (audience `MAIL_CLIENT_ID`, role `Botabot.Mail`) and stores the refresh token **only if its oid is the oid that started the link**. 200 "Mail linked. You can close this tab."; 403 "You signed in as a different account than the one linking." (nothing stored); 400 for an unknown, used or expired state. |
-| `GET /mail/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
-| `POST /mail/unlink` | 204; deletes the link and the cached token. |
+| `POST /link/m365` | `{"url": <Entra authorize URL>}`: `client_id=LINK_APP_ID`, `response_type=code`, `redirect_uri=CALLBACK_URL`, `scope=api://<BLUEPRINT_APP_ID>/access_as_user offline_access openid`, a fresh `state`, an S256 `code_challenge`, `prompt=select_account`. The state is single use, lives 10 minutes and is bound to the caller's oid. |
+| `GET /link/m365/callback?code&state` | No Entra token (a browser redirect has none); guarded by the state. Redeems the code as the link app (`client_assertion` = the managed identity's IMDS token, plus the PKCE verifier), verifies the token (audience the blueprint, `<appId>` or `api://<appId>`) and stores the refresh token **only if its oid is the oid that started the link**. 200 "Microsoft 365 connected. You can close this tab."; 403 "You signed in as a different account than the one linking." (nothing stored); 400 for an unknown, used or expired state. |
+| `GET /link/m365/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
+| `POST /link/m365/unlink` | 204; deletes the link and the cached token. |
+| `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations (`src/taint.rs`). |
 | `GET /healthz` | 204 |
 
-On `:8081`, any method and path (the gateway forwards only `Authorization`):
+On `:8081` and `:8082`, any method and path (the gateway forwards only `Authorization`):
 
 | Case | Answer |
 |---|---|
-| the session's creator has a working link | 200, `x-user-assertion: <mail-app access token>` |
+| the session's creator has a working link, its agent is a caller of this purpose | 200, `authorization: Bearer <agent token>`; on `:8082` also `x-botabot-caller: <ns/agent>` and `x-botabot-session: <session>` |
 | no actor token, or kagent doesn't accept it | 401 `{"error":"no session identity on this request"}` |
 | the session wasn't created by a person signed in with our Entra ID | 403 |
-| the session's agent isn't a mail agent (`MAIL_AGENTS`) | 403 `{"error":"agent <ns/name> may not read mail"}`; checked before any token is minted |
-| the person hasn't linked mail | 403 `{"error":"<oid> hasn't linked mail: run lab/mail-link.sh or use Link mail in Botabot"}` |
-| the refresh token stopped working (`invalid_grant`, `interaction_required`, `consent_required`) | 403 `{"error":"your mail link has expired: link your mail again in Botabot"}` |
-| the person lost the `Botabot.Mail` role | 403 |
-| kagent, Entra or the API server can't be reached | 502 |
+| the session's agent isn't one of the purpose's callers | 403 `{"error":"<ns/agent> may not use <mail\|delegate>"}`; checked before any token is minted |
+| the person hasn't linked | 403 `{"error":"the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot"}` (the app matches this) |
+| the refresh token stopped working (`invalid_grant`, `interaction_required`, `consent_required`) | 403 `{"error":"the person's Microsoft 365 connection has expired: ask them to choose Connect Microsoft 365 in Botabot again"}` |
+| the agent has no identity in `AGENT_IDS`, or its identity has no permission grant (AADSTS65001) | 403 `{"error":"this agent isn't set up for Microsoft 365 yet; tell the lab's admin"}` |
+| kagent, Entra, IMDS or the API server can't be reached (IMDS 410 and 429 count as unreachable) | 502 |
 
-Access tokens are cached per person until 5 minutes before they expire. A refresh runs under that
-person's lock, so concurrent calls make one refresh, and a rotated refresh token is saved before
-the lock is released. The refreshed token must name the same oid, or it is refused. Link, unlink
-and refresh for one person are serialized the same way, so an unlink can't be undone by a refresh
-in flight.
+The person's token for the blueprint is cached per person until 5 minutes before it expires. A
+refresh runs under that person's lock, so concurrent calls make one refresh, and the rotated
+refresh token is saved before the lock is released. The refreshed token must name the same oid,
+or it is refused; the oid and the token then travel together into the exchange. A refresh in
+flight finishes even when the gateway gives up on the call. Link, unlink and refresh for one
+person are serialized the same way, so an unlink can't be undone by a refresh in flight. T1 is
+cached per agent identity (and dropped only when Entra answers `invalid_client`); agent tokens are
+cached per (person, agent, scope).
 
-Every decision writes one line: `audit person=<oid> session=<id> agent=<ns/name> decision=<...>`.
-No line ever holds a token, a refresh token, a code, a verifier or the client secret (a test
-captures every crate's logs at trace level and checks).
+Every decision writes one line: `audit purpose=<mail|delegate> person=<oid> session=<id>
+agent=<ns/name> decision=<...>`. No line ever holds a token, T1, the IMDS token, a refresh token,
+a code or a verifier (a test captures every crate's logs at trace level and checks).
 
 ## Environment
+
+Agent ID's settings come from `lab/out/agents.env` (`tofu apply` in `lab/tofu`). They work only
+together: the broker refuses to start with any of them missing or blank.
 
 | Variable | |
 |---|---|
 | `KAGENT_URL` | default `http://kagent-controller.kagent.svc.cluster.local:8083` |
 | `KAGENT_TOKEN_FILE` | the broker's kagent credential (audience `kagent-invocation`), default `/var/run/secrets/kagent/token`; reread on each use |
-| `ENTRA_ISSUER`, `ENTRA_JWKS_URI`, `ENTRA_AUDIENCE` | the Botabot sign-in (as git-broker) |
-| `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`, `CALLBACK_URL` | from `lab/out/mail.env`; the secret is trimmed, and a missing or blank one stops the broker at startup |
+| `ENTRA_ISSUER`, `ENTRA_JWKS_URI`, `ENTRA_AUDIENCE` | the Botabot sign-in (as git-broker); the person's blueprint token has the same issuer |
+| `TENANT_ID` | the tenant, for the authorize and token endpoints (required) |
+| `BLUEPRINT_APP_ID` | the Agent ID blueprint's appId: the link's scope is `api://<it>/access_as_user`, and T1's client (required) |
+| `AGENT_IDS` | `namespace/name=<agent identity appId>`, comma-separated: each kagent agent's identity (required, at least one) |
+| `UAMI_CLIENT_ID` | the VM's user-assigned managed identity: its IMDS token is the credential of the blueprint and of the link app (required) |
+| `LINK_APP_ID` | the link app (`botabot-lab-link`), the authorization-code client (required) |
+| `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required) |
+| `CALLBACK_URL` | `https://<vm>/link/m365/callback`, the link app's redirect URI (required, https) |
+| `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
+| `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
+| `IMDS_URL` | default `http://169.254.169.254` (only `ms-broker`'s egress may reach it) |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
-| `MAIL_AGENTS` | the agents (`namespace/name`, comma-separated) whose sessions may get a mail token; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with whoami-mcp and the git gateway, so this keeps a person's mail token from any agent with a way to send data out |
-| `LINK_ADDR`, `AUTHZ_ADDR` | default `0.0.0.0:8080`, `0.0.0.0:8081` |
+| `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084` |
 | `RUST_LOG` | default `info` |
+
+Gone with Agent ID: `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE` (the
+`botabot-lab-mail` app and its secret are no longer used by the broker).
 
 The pod needs a Role with `secrets: get, create, update, delete` in its namespace, and the
 projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has.
@@ -86,8 +128,8 @@ projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has.
 
     cargo test -p ms-broker
 
-The tests run against a fake kagent (gRPC-Web), a fake Entra (token endpoint and JWKS, with its
-own RSA key) and a fake API server, all local axum stubs.
+The tests run against a fake kagent (gRPC-Web), a fake Entra (token endpoint for the link app,
+T1 and OBO; JWKS with its own RSA key; IMDS) and a fake API server, all local axum stubs.
 
 ## Build and load (on the lab VM)
 

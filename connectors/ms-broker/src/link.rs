@@ -1,13 +1,17 @@
-//! Linking a person's mailbox, once: `/mail/link`, `/mail/callback`, `/mail/status`,
-//! `/mail/unlink` on `:8080`, reached only through the `kagent` gateway.
+//! Connecting a person's Microsoft 365, once: `/link/m365` (start), `/link/m365/callback`,
+//! `/link/m365/status`, `/link/m365/unlink` on `:8080`, reached only through the `kagent`
+//! gateway. The `/mail/link`, `/mail/callback`, `/mail/status` and `/mail/unlink` paths from
+//! before stay as aliases.
 //!
-//! `/mail/link` (Botabot sign-in required) returns an Entra authorize URL for the mail app with a
-//! fresh `state` and a PKCE challenge, remembered for 10 minutes and bound to the caller's oid.
-//! Entra sends the browser to `/mail/callback`, which carries no Entra token (a browser redirect
-//! can't), so it trusts only that single-use state. It redeems the code with the client secret
-//! and the PKCE verifier, verifies the access token it gets (audience: the mail app; role
-//! `Botabot.Mail`), and stores the refresh token only if the account that signed in is the account
-//! that started the link.
+//! Starting (Botabot sign-in with `Botabot.User` required) returns an Entra authorize URL for the
+//! link app (`LINK_APP_ID`) with scope `api://<blueprint>/access_as_user offline_access openid`, a
+//! fresh `state` and a PKCE challenge, remembered for 10 minutes and bound to the caller's oid. The
+//! blueprint itself can't be an authorization-code client (AADSTS82018), so the link app is.
+//! Entra sends the browser to the callback, which carries no Entra token (a browser redirect
+//! can't), so it trusts only that single-use state. It redeems the code as the link app (its
+//! credential: the managed identity's token) with the PKCE verifier, verifies the token it gets
+//! (audience: the blueprint), and stores the refresh token only if the account that signed in is
+//! the account that started the link.
 //!
 //! D1's confirmations are here too: `GET /link/taint/pending` lists the caller's calls held for
 //! confirmation, `POST /link/taint/confirm {id, allow}` settles one of them (see [`crate::taint`]).
@@ -27,11 +31,15 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::store::{Link, LinkStore};
-use crate::{Broker, Cached, MAIL_ROLE, Pending, USER_ROLE, bearer, error_json};
+use crate::{Broker, Cached, Pending, PersonToken, USER_ROLE, bearer, error_json};
 
 /// The person-facing routes (`:8080`).
 pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
     Router::new()
+        .route("/link/m365", post(start::<S>))
+        .route("/link/m365/callback", get(callback::<S>))
+        .route("/link/m365/status", get(status::<S>))
+        .route("/link/m365/unlink", post(unlink::<S>))
         .route("/mail/link", post(start::<S>))
         .route("/mail/callback", get(callback::<S>))
         .route("/mail/status", get(status::<S>))
@@ -69,17 +77,12 @@ async fn start<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap
     let verifier = URL_SAFE_NO_PAD.encode(random(32));
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let c = b.config();
-    let mut url = url::Url::parse(&format!(
-        "{}/{}/oauth2/v2.0/authorize",
-        c.token_base_url.trim_end_matches('/'),
-        c.mail_tenant_id
-    ))
-    .expect("authorize URL");
+    let mut url = url::Url::parse(&c.login_url("authorize")).expect("authorize URL");
     url.query_pairs_mut()
-        .append_pair("client_id", &c.mail_client_id)
+        .append_pair("client_id", &c.link_app_id)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", &c.callback_url)
-        .append_pair("scope", &format!("{} offline_access openid", c.mail_scope))
+        .append_pair("scope", &format!("{} offline_access openid", c.blueprint_scope()))
         .append_pair("state", &state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256")
@@ -137,6 +140,8 @@ fn page(status: StatusCode, title: &str, msg: &str) -> Response {
         .into_response()
 }
 
+const NOT_CONNECTED: &str = "Microsoft 365 not connected";
+
 async fn callback<S: LinkStore>(State(b): State<Arc<Broker<S>>>, Query(q): Query<CallbackQuery>) -> Response {
     // Single use: the state is removed whatever happens next.
     let p = if q.state.is_empty() { None } else { b.pending.lock().unwrap().remove(&q.state) };
@@ -144,7 +149,7 @@ async fn callback<S: LinkStore>(State(b): State<Arc<Broker<S>>>, Query(q): Query
         return page(
             StatusCode::BAD_REQUEST,
             "Link expired",
-            "This mail link is no longer valid. Start again from Botabot.",
+            "This link is no longer valid. Start again from Botabot (Connect Microsoft 365).",
         );
     };
     if !q.error.is_empty() || q.code.is_empty() {
@@ -152,14 +157,14 @@ async fn callback<S: LinkStore>(State(b): State<Arc<Broker<S>>>, Query(q): Query
         log::info!("audit person={} decision=link-declined reason={}", p.oid, why.escape_default());
         return page(
             StatusCode::BAD_REQUEST,
-            "Mail not linked",
+            NOT_CONNECTED,
             &format!("Nothing was linked ({why}). You can close this tab."),
         );
     }
     let c = b.config();
-    let scope = format!("{} offline_access openid", c.mail_scope);
+    let scope = format!("{} offline_access openid", c.blueprint_scope());
     let reply = match b
-        .token_request(&[
+        .link_token_request(&[
             ("grant_type", "authorization_code"),
             ("code", &q.code),
             ("redirect_uri", &c.callback_url),
@@ -178,24 +183,24 @@ async fn callback<S: LinkStore>(State(b): State<Arc<Broker<S>>>, Query(q): Query
             );
         }
     };
-    let claims = match b.entra.verify(reply.access_token.expose_secret(), &c.mail_client_id, MAIL_ROLE).await {
+    let claims = match b.verify_person_token(reply.access_token.expose_secret()).await {
         Ok(cl) => cl,
         Err(e) => {
             log::warn!("audit person={} decision=link-refused error={e}", p.oid);
             return page(
                 StatusCode::FORBIDDEN,
-                "Mail not linked",
-                &format!("Your account may not link mail to Botabot: {e}"),
+                NOT_CONNECTED,
+                "Entra's answer wasn't a token for Botabot's agents. Nothing was linked. Start again from Botabot.",
             );
         }
     };
-    // The account that signed in must be the one that asked: otherwise B's mailbox would be
+    // The account that signed in must be the one that asked: otherwise B's Microsoft 365 would be
     // linked to A's sessions. Nothing is stored.
     if claims.oid != p.oid {
         log::warn!("audit person={} decision=link-wrong-account signed_in_as={}", p.oid, claims.oid);
         return page(
             StatusCode::FORBIDDEN,
-            "Mail not linked",
+            NOT_CONNECTED,
             "You signed in as a different account than the one linking. Nothing was linked. Start again from Botabot and sign in as yourself.",
         );
     }
@@ -213,22 +218,22 @@ async fn callback<S: LinkStore>(State(b): State<Arc<Broker<S>>>, Query(q): Query
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    let link = Link { oid: p.oid.clone(), upn: upn.clone(), refresh_token, linked_at };
+    let link = Link { oid: claims.oid.clone(), upn: upn.clone(), refresh_token, linked_at };
     // Under the person's slot, so a refresh in flight can't overwrite the new link.
-    let slot = b.slot(&p.oid);
+    let slot = b.slot(&link.oid);
     let mut cached = slot.lock().await;
     if let Err(e) = b.store().put(&link).await {
         log::error!("audit person={} decision=link-failed error={e:#}", p.oid);
         return page(StatusCode::BAD_GATEWAY, "Linking failed", "The broker couldn't save the link. Try again.");
     }
+    // The person's token from the redemption: the oid it was verified to name, and the token.
     *cached = Some(Cached {
-        token: reply.access_token,
-        upn: upn.clone(),
+        person: PersonToken { oid: claims.oid, token: reply.access_token },
         until: Instant::now() + reply.expires_in.saturating_sub(Duration::from_secs(300)),
     });
     drop(cached);
     log::info!("audit person={} upn={upn} decision=linked", p.oid);
-    page(StatusCode::OK, "Mail linked", "Mail linked. You can close this tab.")
+    page(StatusCode::OK, "Microsoft 365 connected", "Microsoft 365 connected. You can close this tab.")
 }
 
 async fn status<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {
@@ -240,8 +245,8 @@ async fn status<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMa
         Ok(Some(l)) => axum::Json(json!({ "linked": true, "upn": l.upn, "linked_at": l.linked_at })).into_response(),
         Ok(None) => axum::Json(json!({ "linked": false })).into_response(),
         Err(e) => {
-            log::error!("reading mail link for {}: {e:#}", who.oid);
-            error_json(StatusCode::BAD_GATEWAY, "couldn't read your mail link")
+            log::error!("reading the Microsoft 365 link for {}: {e:#}", who.oid);
+            error_json(StatusCode::BAD_GATEWAY, "couldn't read your Microsoft 365 link")
         }
     }
 }
@@ -255,8 +260,8 @@ async fn unlink<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMa
     let slot = b.slot(&who.oid);
     let mut cached = slot.lock().await;
     if let Err(e) = b.store().delete(&who.oid).await {
-        log::error!("deleting mail link for {}: {e:#}", who.oid);
-        return error_json(StatusCode::BAD_GATEWAY, "couldn't remove your mail link");
+        log::error!("deleting the Microsoft 365 link for {}: {e:#}", who.oid);
+        return error_json(StatusCode::BAD_GATEWAY, "couldn't remove your Microsoft 365 link");
     }
     *cached = None;
     drop(cached);

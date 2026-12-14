@@ -1,143 +1,36 @@
-//! The link flow and ext_authz, end to end against a fake kagent, a fake Entra (token endpoint and
-//! JWKS) and an in-memory store.
+//! The Microsoft 365 link, the Agent ID exchange and both ext_authz purposes, end to end against a
+//! fake kagent, a fake Entra (token endpoint, JWKS, IMDS) and an in-memory store.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use connector_core::Secret;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
-use crate::agentid::{AgentIds, BlueprintCredential as _, StaticCredential};
+use crate::agentid::{AgentIds, BlueprintCredential as _, ImdsCredential, StaticCredential};
 use crate::identity::Identity;
 use crate::store::{Link, LinkStore, MemoryStore};
-use crate::testutil::{self, FakeSession, ISSUER, creator_id, jwt};
-use crate::{Broker, Config, EntraVerifier, TokenError, authz_router, link_router};
+use crate::testutil::{self, BLUEPRINT, CALLBACK, FakeEntra, FakeSession, ISSUER, LINK_APP, creator_id, jwt};
+use crate::{Broker, Config, EntraVerifier, PersonToken, Purpose, TokenError, authz_router, link_router};
 
 const TENANT: &str = "tenant-1";
-const MAIL_CLIENT: &str = "mail-client-id";
 const AUDIENCE: &str = "botabot-server";
-const CLIENT_SECRET: &str = "client-secret-zz9";
-const CALLBACK: &str = "https://lab.example/mail/callback";
 const SA: &str = "kagent-sa-token";
-
-/// The fake Entra tenant: its JWKS and its token endpoint. Auth codes and refresh tokens map to
-/// the person (oid) they were issued for; every token it mints is recorded.
-/// An auth code: who signs in, their roles on the mail app, and the link's PKCE challenge.
-type Code = (String, Vec<String>, String);
-
-#[derive(Default)]
-struct FakeEntra {
-    /// code -> (oid, roles, code_challenge)
-    codes: Mutex<HashMap<String, Code>>,
-    /// refresh token -> oid
-    refresh: Mutex<HashMap<String, String>>,
-    revoked: Mutex<HashSet<String>>,
-    refresh_calls: AtomicUsize,
-    /// The refresh token each refresh call used.
-    used: Mutex<Vec<String>>,
-    /// Everything secret that passed through: tokens minted, codes, refresh tokens, verifiers.
-    secrets: Mutex<Vec<String>>,
-    down: std::sync::atomic::AtomicBool,
-}
-
-impl FakeEntra {
-    fn mint(&self, oid: &str, roles: &[String]) -> (String, String) {
-        let access = jwt(json!({
-            "aud": MAIL_CLIENT, "oid": oid, "upn": format!("{oid}@example.com"), "roles": roles,
-            "nonce": testutil::now().to_string() + &self.secrets.lock().unwrap().len().to_string(),
-        }));
-        let n = self.secrets.lock().unwrap().len();
-        let rt = format!("rt-{oid}-{n}");
-        self.refresh.lock().unwrap().insert(rt.clone(), oid.to_string());
-        self.secrets.lock().unwrap().extend([access.clone(), rt.clone()]);
-        (access, rt)
-    }
-
-    /// Issues a refresh token for `oid` as an earlier link would have.
-    fn seed(&self, oid: &str) -> String {
-        self.mint(oid, &["Botabot.Mail".to_string()]).1
-    }
-}
-
-async fn fake_entra() -> (String, Arc<FakeEntra>) {
-    let fake = Arc::new(FakeEntra::default());
-    let token = {
-        let fake = fake.clone();
-        move |axum::Form(form): axum::Form<HashMap<String, String>>| {
-            let fake = fake.clone();
-            async move {
-                if fake.down.load(Ordering::SeqCst) {
-                    return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": "temporarily_unavailable"})));
-                }
-                let bad =
-                    |e: &str| (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e, "error_description": "AADSTS"})));
-                if form.get("client_id").map(String::as_str) != Some(MAIL_CLIENT)
-                    || form.get("client_secret").map(String::as_str) != Some(CLIENT_SECRET)
-                {
-                    return bad("invalid_client");
-                }
-                match form.get("grant_type").map(String::as_str) {
-                    Some("authorization_code") => {
-                        assert_eq!(form["redirect_uri"], CALLBACK);
-                        let scope = &form["scope"];
-                        assert!(scope.contains("offline_access") && scope.contains("api://mail/access_as_user"));
-                        let Some((oid, roles, challenge)) = fake.codes.lock().unwrap().remove(&form["code"]) else {
-                            return bad("invalid_grant");
-                        };
-                        let verifier = form.get("code_verifier").cloned().unwrap_or_default();
-                        fake.secrets.lock().unwrap().push(verifier.clone());
-                        if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge {
-                            return bad("invalid_grant");
-                        }
-                        let (access, rt) = fake.mint(&oid, &roles);
-                        (
-                            StatusCode::OK,
-                            axum::Json(
-                                json!({"access_token": access, "refresh_token": rt, "expires_in": 3600, "token_type": "Bearer"}),
-                            ),
-                        )
-                    }
-                    Some("refresh_token") => {
-                        fake.refresh_calls.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(form["scope"], "api://mail/access_as_user offline_access");
-                        let rt = form["refresh_token"].clone();
-                        fake.used.lock().unwrap().push(rt.clone());
-                        // Slow enough that concurrent callers overlap.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        if fake.revoked.lock().unwrap().contains(&rt) {
-                            return bad("invalid_grant");
-                        }
-                        let Some(oid) = fake.refresh.lock().unwrap().get(&rt).cloned() else {
-                            return bad("invalid_grant");
-                        };
-                        // Entra rotates the refresh token.
-                        let (access, new_rt) = fake.mint(&oid, &["Botabot.Mail".to_string()]);
-                        (
-                            StatusCode::OK,
-                            axum::Json(
-                                json!({"access_token": access, "refresh_token": new_rt, "expires_in": 3600, "token_type": "Bearer"}),
-                            ),
-                        )
-                    }
-                    _ => bad("unsupported_grant_type"),
-                }
-            }
-        }
-    };
-    let app = axum::Router::new()
-        .route("/keys", axum::routing::get(|| async { axum::Json(testutil::tenant().jwks.clone()) }))
-        .route(&format!("/{TENANT}/oauth2/v2.0/token"), axum::routing::post(token));
-    (testutil::spawn(app).await, fake)
-}
+const SERVER_SCOPE: &str = "api://botabot-server/access_as_user";
+const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+const MAIL_ID: &str = "mail-agent-id";
+const MAIL_PROBE_ID: &str = "mail-probe-agent-id";
+const ASSIST_ID: &str = "assistant-agent-id";
+const PROBE_ID: &str = "probe-agent-id";
+const UNLINKED: &str =
+    "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot";
 
 fn actor(name: &str) -> String {
     // Fixed, so the same name always gives the same token (the broker caps its cache at 5 min).
@@ -162,8 +55,36 @@ struct Lab {
     sa_file: String,
 }
 
-/// Sessions: `a` (created by oid-a), `b` (oid-b), `c` (oid-c, never linked), `sched` (a service
-/// account, as a run with no person behind it).
+fn agent_ids() -> AgentIds {
+    let mut ids = AgentIds::parse(&format!(
+        " kagent/mail={MAIL_ID}, kagent/mail-probe={MAIL_PROBE_ID}, kagent/assistant={ASSIST_ID},kagent/probe={PROBE_ID} ,"
+    ))
+    .unwrap();
+    ids.blueprint = BLUEPRINT.into();
+    ids
+}
+
+fn config(entra_url: &str, ttl: Duration) -> Config {
+    Config {
+        entra_audience: AUDIENCE.into(),
+        tenant_id: TENANT.into(),
+        link_app_id: LINK_APP.into(),
+        callback_url: CALLBACK.into(),
+        token_base_url: entra_url.into(),
+        link_ttl: ttl,
+        mail_agents: crate::mail_agents(None),
+        delegate_from: crate::delegate_from(None),
+        server_scope: SERVER_SCOPE.into(),
+        agent_ids: agent_ids(),
+        uami_client_id: testutil::UAMI.into(),
+        imds_url: entra_url.into(),
+    }
+}
+
+/// Sessions: `a` (mail, created by oid-a), `b` (mail, oid-b), `c` (mail, oid-c, never linked),
+/// `sched` (a service account, as a run with no person behind it), `assist` and `assist-b` (the
+/// assistant, for oid-a and oid-b), `probe` (mail-probe, oid-a), `dprobe` (kagent/probe, oid-a),
+/// `coder` (an agent with no identity, on no list unless a test adds it).
 async fn lab_with(ttl: Duration) -> Lab {
     let sessions = vec![
         session("a", creator_id(ISSUER, "oid-a")),
@@ -172,33 +93,21 @@ async fn lab_with(ttl: Duration) -> Lab {
         session("sched", "system:serviceaccount:kagent:scheduler".into()),
         FakeSession { agent: "assistant".into(), ..session("assist", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "mail-probe".into(), ..session("probe", creator_id(ISSUER, "oid-a")) },
+        FakeSession { agent: "probe".into(), ..session("dprobe", creator_id(ISSUER, "oid-a")) },
+        FakeSession { agent: "coder".into(), ..session("coder", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "assistant".into(), ..session("assist-b", creator_id(ISSUER, "oid-b")) },
         FakeSession { agent: "assistant".into(), ..session("sched-assist", "system:serviceaccount:kagent:x".into()) },
     ];
     let kagent = testutil::fake_kagent(sessions, SA).await;
-    let (entra_url, entra) = fake_entra().await;
+    let (entra_url, entra) = testutil::fake_entra(TENANT).await;
     let dir = std::env::temp_dir().join(format!("ms-broker-t5-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // One file per lab: tests run in parallel, and rewriting a shared file races its readers.
     static LABS: AtomicUsize = AtomicUsize::new(0);
     let sa_file = dir.join(format!("kagent-token-{}", LABS.fetch_add(1, Ordering::SeqCst)));
     std::fs::write(&sa_file, SA).unwrap();
-    let config = Config {
-        entra_audience: AUDIENCE.into(),
-        mail_tenant_id: TENANT.into(),
-        mail_client_id: MAIL_CLIENT.into(),
-        mail_client_secret: Secret::new(CLIENT_SECRET.into()),
-        mail_scope: "api://mail/access_as_user".into(),
-        callback_url: CALLBACK.into(),
-        token_base_url: entra_url.clone(),
-        link_ttl: ttl,
-        mail_agents: crate::mail_agents(None),
-        agent_ids: None,
-        uami_client_id: None,
-        imds_url: crate::DEFAULT_IMDS_URL.into(),
-    };
     let broker = Broker::new(
-        config,
+        config(&entra_url, ttl),
         Identity::new(&kagent, sa_file.to_str().unwrap(), ISSUER),
         EntraVerifier::new(ISSUER, &format!("{entra_url}/keys")),
         MemoryStore::default(),
@@ -226,6 +135,12 @@ impl Reply {
     fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap_or(Value::Null)
     }
+
+    /// The bearer token in the `authorization` header the broker returned.
+    fn bearer(&self) -> String {
+        let v = self.headers["authorization"].to_str().unwrap();
+        v.strip_prefix("Bearer ").unwrap_or_else(|| panic!("not a bearer token")).to_string()
+    }
 }
 
 async fn call(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>) -> Reply {
@@ -252,49 +167,74 @@ impl Lab {
         call(link_router(self.broker.clone()), method, path, bearer).await
     }
 
+    /// The mail gateway's ext_authz (`:8081`).
     async fn authz(&self, actor_token: Option<&str>) -> Reply {
-        call(authz_router(self.broker.clone()), "POST", "/mail/mcp", actor_token).await
+        call(authz_router(self.broker.clone(), Purpose::Mail), "POST", "/mail/mcp", actor_token).await
+    }
+
+    /// The delegate gateway's ext_authz (`:8082`).
+    async fn delegate(&self, actor_token: Option<&str>) -> Reply {
+        call(authz_router(self.broker.clone(), Purpose::Delegate), "POST", "/delegate/mcp", actor_token).await
+    }
+
+    /// Starts a link as `oid` at `path`; returns the authorize URL.
+    async fn start_at(&self, path: &str, oid: &str) -> url::Url {
+        let r = self.link("POST", path, Some(&botabot(oid))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.path(), format!("/{TENANT}/oauth2/v2.0/authorize"));
+        url
     }
 
     /// Starts a link as `oid`; returns the authorize URL's query parameters.
     async fn start(&self, oid: &str) -> HashMap<String, String> {
-        let r = self.link("POST", "/mail/link", Some(&botabot(oid))).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
-        assert_eq!(url.path(), format!("/{TENANT}/oauth2/v2.0/authorize"));
-        url.query_pairs().into_owned().collect()
+        self.start_at("/link/m365", oid).await.query_pairs().into_owned().collect()
     }
 
-    /// Entra's side of the browser sign-in: the person `signs_in_as` gets a code for this link.
-    fn sign_in(&self, q: &HashMap<String, String>, signs_in_as: &str, roles: &[&str]) -> String {
+    /// Entra's side of the browser sign-in: the person `signs_in_as` gets a code for this link,
+    /// which redeems for a token with audience `aud`.
+    fn sign_in_for(&self, q: &HashMap<String, String>, signs_in_as: &str, aud: &str) -> String {
         let code = format!("code-{}-{}", signs_in_as, &q["state"][..8]);
-        let roles = roles.iter().map(|r| r.to_string()).collect();
-        self.entra.codes.lock().unwrap().insert(code.clone(), (signs_in_as.into(), roles, q["code_challenge"].clone()));
+        let entry = (signs_in_as.to_string(), q["code_challenge"].clone(), aud.to_string());
+        self.entra.codes.lock().unwrap().insert(code.clone(), entry);
         self.entra.secrets.lock().unwrap().push(code.clone());
         code
     }
 
+    fn sign_in(&self, q: &HashMap<String, String>, signs_in_as: &str) -> String {
+        self.sign_in_for(q, signs_in_as, BLUEPRINT)
+    }
+
     async fn callback(&self, code: &str, state: &str) -> Reply {
-        self.link("GET", &format!("/mail/callback?code={code}&state={state}"), None).await
+        self.link("GET", &format!("/link/m365/callback?code={code}&state={state}"), None).await
     }
 
     /// A link stored as if `oid` had linked earlier.
     async fn linked(&self, oid: &str) -> String {
         let rt = self.entra.seed(oid);
+        self.store_link(oid, &rt).await;
+        rt
+    }
+
+    async fn store_link(&self, oid: &str, rt: &str) {
         let link = Link {
             oid: oid.into(),
             upn: format!("{oid}@example.com"),
-            refresh_token: Secret::new(rt.clone()),
+            refresh_token: Secret::new(rt.into()),
             linked_at: "2026-12-14T00:00:00Z".into(),
         };
         self.broker.store().put(&link).await.unwrap();
-        rt
     }
-}
 
-fn claims_of(token: &str) -> Value {
-    let payload = token.split('.').nth(1).unwrap();
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+    /// Who the agent token in a 200 was issued to: (agent identity, oid, scope).
+    fn issued_to(&self, r: &Reply) -> (String, String, String) {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        self.entra.obo(&r.bearer()).unwrap_or_else(|| panic!("not an agent token the tenant issued"))
+    }
+
+    fn count(&self, grant: &str) -> usize {
+        self.entra.grants().iter().filter(|g| g.as_str() == grant).count()
+    }
 }
 
 // --- the link flow ---
@@ -302,25 +242,31 @@ fn claims_of(token: &str) -> Value {
 #[tokio::test]
 async fn link_needs_a_botabot_sign_in() {
     let lab = lab().await;
-    assert_eq!(lab.link("POST", "/mail/link", None).await.status, StatusCode::UNAUTHORIZED);
-    let no_role = jwt(json!({ "aud": AUDIENCE, "oid": "oid-a", "roles": [] }));
-    assert_eq!(lab.link("POST", "/mail/link", Some(&no_role)).await.status, StatusCode::UNAUTHORIZED);
-    let wrong_aud = jwt(json!({ "aud": MAIL_CLIENT, "oid": "oid-a", "roles": ["Botabot.User"] }));
-    assert_eq!(lab.link("POST", "/mail/link", Some(&wrong_aud)).await.status, StatusCode::UNAUTHORIZED);
-    for path in ["/mail/status", "/mail/unlink"] {
-        let method = if path == "/mail/status" { "GET" } else { "POST" };
+    for start in ["/link/m365", "/mail/link"] {
+        assert_eq!(lab.link("POST", start, None).await.status, StatusCode::UNAUTHORIZED);
+        let no_role = jwt(json!({ "aud": AUDIENCE, "oid": "oid-a", "roles": [] }));
+        assert_eq!(lab.link("POST", start, Some(&no_role)).await.status, StatusCode::UNAUTHORIZED);
+        let wrong_aud = jwt(json!({ "aud": BLUEPRINT, "oid": "oid-a", "roles": ["Botabot.User"] }));
+        assert_eq!(lab.link("POST", start, Some(&wrong_aud)).await.status, StatusCode::UNAUTHORIZED);
+    }
+    for (method, path) in
+        [("GET", "/link/m365/status"), ("POST", "/link/m365/unlink"), ("GET", "/mail/status"), ("POST", "/mail/unlink")]
+    {
         assert_eq!(lab.link(method, path, None).await.status, StatusCode::UNAUTHORIZED, "{path}");
     }
 }
 
 #[tokio::test]
-async fn link_url_is_pkce_auth_code_for_the_mail_app() {
+async fn link_uses_blueprint_scope() {
     let lab = lab().await;
-    let q = lab.start("oid-a").await;
-    assert_eq!(q["client_id"], MAIL_CLIENT);
+    let url = lab.start_at("/link/m365", "oid-a").await;
+    assert!(url.as_str().contains(&format!("scope=api%3A%2F%2F{BLUEPRINT}%2Faccess_as_user")), "{}", url.as_str());
+    let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    // The link app is the client: the blueprint can't be one (AADSTS82018).
+    assert_eq!(q["client_id"], LINK_APP);
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["redirect_uri"], CALLBACK);
-    assert_eq!(q["scope"], "api://mail/access_as_user offline_access openid");
+    assert_eq!(q["scope"], format!("api://{BLUEPRINT}/access_as_user offline_access openid"));
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["prompt"], "select_account");
     assert!(q["state"].len() >= 32 && q["code_challenge"].len() == 43, "{q:?}");
@@ -331,21 +277,38 @@ async fn link_url_is_pkce_auth_code_for_the_mail_app() {
 }
 
 #[tokio::test]
+async fn mail_aliases_still_work() {
+    let lab = lab().await;
+    let q: HashMap<String, String> = lab.start_at("/mail/link", "oid-a").await.query_pairs().into_owned().collect();
+    assert_eq!(q["client_id"], LINK_APP);
+    let code = lab.sign_in(&q, "oid-a");
+    let r = lab.link("GET", &format!("/mail/callback?code={code}&state={}", q["state"]), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = lab.link("GET", "/mail/status", Some(&botabot("oid-a"))).await;
+    assert_eq!(s.json()["linked"], true);
+    assert_eq!(s.json(), lab.link("GET", "/link/m365/status", Some(&botabot("oid-a"))).await.json());
+    let r = lab.link("POST", "/mail/unlink", Some(&botabot("oid-a"))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let s = lab.link("GET", "/link/m365/status", Some(&botabot("oid-a"))).await;
+    assert_eq!(s.json(), json!({"linked": false}));
+}
+
+#[tokio::test]
 async fn link_state_is_single_use_and_expires() {
     let lab = lab().await;
     let q = lab.start("oid-a").await;
-    let code = lab.sign_in(&q, "oid-a", &["Botabot.Mail"]);
+    let code = lab.sign_in(&q, "oid-a");
     assert_eq!(lab.callback(&code, "forged-state").await.status, StatusCode::BAD_REQUEST);
     assert_eq!(lab.callback(&code, &q["state"]).await.status, StatusCode::OK);
     // Used once: a replay is refused, even with a fresh code.
-    let again = lab.sign_in(&q, "oid-a", &["Botabot.Mail"]);
+    let again = lab.sign_in(&q, "oid-a");
     assert_eq!(lab.callback(&again, &q["state"]).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(lab.callback(&again, "").await.status, StatusCode::BAD_REQUEST);
 
     // A state past its lifetime is refused and links nothing.
     let lab = lab_with(Duration::ZERO).await;
     let q = lab.start("oid-b").await;
-    let code = lab.sign_in(&q, "oid-b", &["Botabot.Mail"]);
+    let code = lab.sign_in(&q, "oid-b");
     let r = lab.callback(&code, &q["state"]).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(lab.broker.store().get("oid-b").await.unwrap().is_none());
@@ -355,30 +318,35 @@ async fn link_state_is_single_use_and_expires() {
 async fn callback_rejects_a_different_account() {
     let lab = lab().await;
     let q = lab.start("oid-a").await;
-    let code = lab.sign_in(&q, "oid-b", &["Botabot.Mail"]);
+    let code = lab.sign_in(&q, "oid-b");
     let r = lab.callback(&code, &q["state"]).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert!(r.body.contains("You signed in as a different account than the one linking."), "{}", r.body);
     assert!(lab.broker.store().get("oid-a").await.unwrap().is_none());
     assert!(lab.broker.store().get("oid-b").await.unwrap().is_none());
     // And A's sessions get nothing from it.
-    assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.authz(Some(&actor("a"))).await.json(), json!({ "error": UNLINKED }));
+    assert_eq!(lab.count(OBO), 0);
 }
 
 #[tokio::test]
-async fn callback_needs_the_mail_role() {
+async fn callback_needs_a_token_for_the_blueprint() {
     let lab = lab().await;
     let q = lab.start("oid-a").await;
-    let code = lab.sign_in(&q, "oid-a", &[]);
+    let code = lab.sign_in_for(&q, "oid-a", "some-other-api");
     assert_eq!(lab.callback(&code, &q["state"]).await.status, StatusCode::FORBIDDEN);
     assert!(lab.broker.store().get("oid-a").await.unwrap().is_none());
+    // `api://<blueprint>` is the same audience.
+    let q = lab.start("oid-a").await;
+    let code = lab.sign_in_for(&q, "oid-a", &format!("api://{BLUEPRINT}"));
+    assert_eq!(lab.callback(&code, &q["state"]).await.status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn callback_reports_a_declined_sign_in() {
     let lab = lab().await;
     let q = lab.start("oid-a").await;
-    let r = lab.link("GET", &format!("/mail/callback?error=access_denied&state={}", q["state"]), None).await;
+    let r = lab.link("GET", &format!("/link/m365/callback?error=access_denied&state={}", q["state"]), None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("access_denied") && !r.body.contains("<script"), "{}", r.body);
     assert!(lab.broker.store().get("oid-a").await.unwrap().is_none());
@@ -388,70 +356,121 @@ async fn callback_reports_a_declined_sign_in() {
 async fn callback_stores_refresh_token() {
     let lab = lab().await;
     let q = lab.start("oid-a").await;
-    let code = lab.sign_in(&q, "oid-a", &["Botabot.Mail"]);
+    let code = lab.sign_in(&q, "oid-a");
     let r = lab.callback(&code, &q["state"]).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("Mail linked. You can close this tab."), "{}", r.body);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Microsoft 365 connected. You can close this tab."), "{}", r.body);
     assert_eq!(r.headers["cache-control"], "no-store");
     let link = lab.broker.store().get("oid-a").await.unwrap().unwrap();
     assert_eq!(link.upn, "oid-a@example.com");
     assert!(lab.entra.refresh.lock().unwrap().contains_key(link.refresh_token.expose_secret()));
     assert!(link.linked_at.ends_with('Z'), "{}", link.linked_at);
 
-    let s = lab.link("GET", "/mail/status", Some(&botabot("oid-a"))).await;
+    // The redemption: the link app, with the managed identity's token as its credential.
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    let redeem = reqs.iter().find(|f| f["grant_type"] == "authorization_code").unwrap();
+    assert_eq!(redeem["client_id"], LINK_APP);
+    assert_eq!(redeem["client_assertion_type"], testutil::JWT_BEARER);
+    assert_eq!(&redeem["client_assertion"], &lab.entra.imds.lock().unwrap()[0]);
+    assert!(!redeem.contains_key("client_secret"));
+
+    let s = lab.link("GET", "/link/m365/status", Some(&botabot("oid-a"))).await;
     assert_eq!(s.json(), json!({"linked": true, "upn": "oid-a@example.com", "linked_at": link.linked_at}));
-    let s = lab.link("GET", "/mail/status", Some(&botabot("oid-b"))).await;
+    let s = lab.link("GET", "/link/m365/status", Some(&botabot("oid-b"))).await;
     assert_eq!(s.json(), json!({"linked": false}));
 
-    // The link is usable right away (the code's own access token is cached, no refresh).
+    // The link is usable right away (the code's own token is cached, no refresh).
     let r = lab.authz(Some(&actor("a"))).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(lab.issued_to(&r), (MAIL_ID.into(), "oid-a".into(), MAIL_SCOPE.into()));
     assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 // --- ext_authz ---
 
 #[tokio::test]
-async fn authz_returns_assertion_for_session_creator() {
+async fn mail_authz_returns_agent_token_not_assertion() {
     let lab = lab().await;
     lab.linked("oid-a").await;
     let r = lab.authz(Some(&actor("a"))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let assertion = r.headers["x-user-assertion"].to_str().unwrap();
-    let c = claims_of(assertion);
-    assert_eq!((c["oid"].as_str(), c["aud"].as_str()), (Some("oid-a"), Some(MAIL_CLIENT)));
-    // Cached: a second call doesn't refresh again.
+    assert!(r.headers.get("x-user-assertion").is_none(), "the person's own token must not leave the broker");
+    assert!(r.headers.get("x-botabot-caller").is_none() && r.headers.get("x-botabot-session").is_none());
+    assert!(r.headers["authorization"].is_sensitive());
+    // The mail agent's token for oid-a, for Graph Mail.Read: the three-step exchange.
+    assert_eq!(lab.issued_to(&r), (MAIL_ID.into(), "oid-a".into(), MAIL_SCOPE.into()));
+    let grants = lab.entra.grants();
+    assert_eq!(grants, ["refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer"]);
+    // The refresh: the link app, its credential the IMDS token, the blueprint's scope.
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    assert_eq!(reqs[0]["client_id"], LINK_APP);
+    assert_eq!(reqs[0]["scope"], format!("api://{BLUEPRINT}/access_as_user offline_access"));
+    assert_eq!(&reqs[0]["client_assertion"], &lab.entra.imds.lock().unwrap()[0]);
+    // Cached: a second call makes no request.
     let r2 = lab.authz(Some(&actor("a"))).await;
-    assert_eq!(r2.headers["x-user-assertion"], r.headers["x-user-assertion"]);
+    assert_eq!(r2.bearer(), r.bearer());
+    assert_eq!(lab.entra.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn delegate_authz_returns_three_headers() {
+    let lab = lab().await;
+    lab.linked("oid-a").await;
+    let r = lab.delegate(Some(&actor("assist"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(lab.issued_to(&r), (ASSIST_ID.into(), "oid-a".into(), SERVER_SCOPE.into()));
+    assert_eq!(r.headers["x-botabot-caller"], "kagent/assistant");
+    assert_eq!(r.headers["x-botabot-session"], "session-assist");
+    assert!(r.headers.get("x-user-assertion").is_none());
+    // kagent/probe is on DELEGATE_FROM too.
+    let r = lab.delegate(Some(&actor("dprobe"))).await;
+    assert_eq!(lab.issued_to(&r), (PROBE_ID.into(), "oid-a".into(), SERVER_SCOPE.into()));
+    assert_eq!(r.headers["x-botabot-caller"], "kagent/probe");
+    assert_eq!(r.headers["x-botabot-session"], "session-dprobe");
+    // One refresh served both agents.
     assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn authz_unlinked_is_403() {
+async fn delegate_refuses_other_callers() {
     let lab = lab().await;
-    let r = lab.authz(Some(&actor("c"))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        r.json(),
-        json!({"error": "the person hasn't linked mail yet: ask them to choose Connect mail in Botabot (the card in this conversation, or Settings → Mail)"})
-    );
-    assert!(r.headers.get("x-user-assertion").is_none());
+    lab.linked("oid-a").await;
+    for (who, agent) in [("probe", "kagent/mail-probe"), ("a", "kagent/mail"), ("coder", "kagent/coder")] {
+        let r = lab.delegate(Some(&actor(who))).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        assert_eq!(r.json(), json!({ "error": format!("{agent} may not use delegate") }));
+        assert!(r.headers.get("authorization").is_none() && r.headers.get("x-botabot-caller").is_none());
+    }
+    assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token was minted for them");
+}
+
+#[tokio::test]
+async fn unlinked_message() {
+    let lab = lab().await;
+    for r in [lab.authz(Some(&actor("c"))).await, lab.delegate(Some(&actor("assist"))).await] {
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            r.json(),
+            json!({"error": "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot"})
+        );
+        assert!(r.headers.get("authorization").is_none());
+    }
 
     // A session no person created (a run under a service account) gets nothing either.
-    let r = lab.authz(Some(&actor("sched"))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    assert!(r.json()["error"].as_str().unwrap().contains("signed-in person"), "{}", r.body);
-    assert!(r.headers.get("x-user-assertion").is_none());
+    for r in [lab.authz(Some(&actor("sched"))).await, lab.delegate(Some(&actor("sched-assist"))).await] {
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        assert!(r.json()["error"].as_str().unwrap().contains("signed-in person"), "{}", r.body);
+        assert!(r.headers.get("authorization").is_none());
+    }
 
-    // Unlinking ends it, even with a token cached.
+    // Unlinking ends it, even with tokens cached.
     lab.linked("oid-a").await;
     assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
-    let r = lab.link("POST", "/mail/unlink", Some(&botabot("oid-a"))).await;
+    let r = lab.link("POST", "/link/m365/unlink", Some(&botabot("oid-a"))).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert!(lab.broker.store().get("oid-a").await.unwrap().is_none());
     let r = lab.authz(Some(&actor("a"))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert!(r.headers.get("x-user-assertion").is_none());
+    assert_eq!(r.json(), json!({ "error": UNLINKED }));
+    assert!(r.headers.get("authorization").is_none());
 }
 
 #[tokio::test]
@@ -466,71 +485,132 @@ async fn authz_never_crosses_people() {
                 assert_eq!(r.status, StatusCode::FORBIDDEN, "C must never get A's or B's token");
                 continue;
             }
-            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-            let c = claims_of(r.headers["x-user-assertion"].to_str().unwrap());
-            assert_eq!(c["oid"], oid);
+            assert_eq!(lab.issued_to(&r).1, oid);
+        }
+        for (who, oid) in [("assist-b", "oid-b"), ("assist", "oid-a")] {
+            assert_eq!(lab.issued_to(&lab.delegate(Some(&actor(who))).await).1, oid);
         }
     }
     let used = lab.entra.used.lock().unwrap().clone();
     assert_eq!(used, vec![rt_b, rt_a], "each person's token comes from their own refresh token");
 }
 
-/// The actor token's audience (`kagent-agent-info`) is shared with whoami-mcp and the git
-/// gateway, which every agent calls. Only the mail agents may turn one into a mail token, so a
-/// session of an agent with a way out (the assistant, with Exa) never gets one, however its
-/// actor token reached the mail gateway.
+/// The actor token's audience (`kagent-agent-info`) is shared with other services every agent
+/// calls. Only the mail agents may get a mail token, so a session of an agent with a way out (the
+/// assistant, with Exa) never gets one, however its actor token reached the mail gateway.
 #[tokio::test]
 async fn authz_only_for_the_mail_agents() {
     let lab = lab().await;
     lab.linked("oid-a").await;
     let r = lab.authz(Some(&actor("assist"))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    assert_eq!(r.json(), json!({"error": "agent kagent/assistant may not read mail"}));
-    assert!(r.headers.get("x-user-assertion").is_none());
-    assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 0, "no token was minted for it");
-    // The same person's mail-probe session still gets their token.
+    assert_eq!(r.json(), json!({"error": "kagent/assistant may not use mail"}));
+    assert!(r.headers.get("authorization").is_none());
+    assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token was minted for it");
+    // The same person's mail-probe session gets its own agent's token.
     let r = lab.authz(Some(&actor("probe"))).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(claims_of(r.headers["x-user-assertion"].to_str().unwrap())["oid"], "oid-a");
+    assert_eq!(lab.issued_to(&r), (MAIL_PROBE_ID.into(), "oid-a".into(), MAIL_SCOPE.into()));
 }
 
 #[test]
-fn mail_agents_setting() {
-    use crate::mail_agents;
+fn agent_list_settings() {
+    use crate::{delegate_from, mail_agents};
     assert_eq!(mail_agents(None), vec!["kagent/mail".to_string(), "kagent/mail-probe".to_string()]);
     assert_eq!(mail_agents(Some(" kagent/mail , ,other/x ")), vec!["kagent/mail".to_string(), "other/x".to_string()]);
     assert_eq!(mail_agents(Some("  ")), mail_agents(None));
+    assert_eq!(delegate_from(None), vec!["kagent/assistant".to_string(), "kagent/probe".to_string()]);
+    assert_eq!(delegate_from(Some("kagent/x")), vec!["kagent/x".to_string()]);
+}
+
+#[test]
+fn purposes_fix_their_scopes() {
+    let c = config("http://127.0.0.1:9", Duration::from_secs(1));
+    assert_eq!(Purpose::Mail.scope(&c), "https://graph.microsoft.com/Mail.Read");
+    assert_eq!(Purpose::Delegate.scope(&c), SERVER_SCOPE);
+    assert_eq!(Purpose::Mail.callers(&c), crate::mail_agents(None).as_slice());
+    assert_eq!(Purpose::Delegate.callers(&c), crate::delegate_from(None).as_slice());
+    assert_eq!((Purpose::Mail.name(), Purpose::Delegate.name()), ("mail", "delegate"));
 }
 
 #[tokio::test]
-async fn authz_invalid_grant_says_relink() {
+async fn authz_invalid_grant_says_connect_again() {
     let lab = lab().await;
     let rt = lab.linked("oid-a").await;
     lab.entra.revoked.lock().unwrap().insert(rt);
+    for r in [lab.authz(Some(&actor("a"))).await, lab.delegate(Some(&actor("assist"))).await] {
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.json(), json!({"error": crate::authz::EXPIRED}));
+        assert!(r.json()["error"].as_str().unwrap().contains("Connect Microsoft 365"));
+        assert!(r.headers.get("authorization").is_none());
+    }
+}
+
+/// A refreshed token that names someone else is never used, and never passed on.
+#[tokio::test]
+async fn refreshed_token_for_someone_else_is_refused() {
+    let lab = lab().await;
+    let rt_b = lab.entra.seed("oid-b");
+    lab.store_link("oid-a", &rt_b).await;
     let r = lab.authz(Some(&actor("a"))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert_eq!(r.json(), json!({"error": "your mail link has expired: link your mail again in Botabot"}));
-    assert!(r.headers.get("x-user-assertion").is_none());
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    assert!(r.headers.get("authorization").is_none());
+    assert_eq!(lab.count(OBO), 0, "no agent token for anyone");
+}
+
+#[tokio::test]
+async fn agent_without_consent_is_a_setup_gap() {
+    let lab = lab().await;
+    lab.linked("oid-a").await;
+    lab.entra.no_consent.lock().unwrap().insert(MAIL_ID.into());
+    let r = lab.authz(Some(&actor("a"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json(), json!({"error": "this agent isn't set up for Microsoft 365 yet; tell the lab's admin"}));
+    assert!(r.headers.get("authorization").is_none());
+    // The link is untouched: once the grant exists, the same link works.
+    assert!(lab.broker.store().get("oid-a").await.unwrap().is_some());
+    lab.entra.no_consent.lock().unwrap().clear();
+    assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
+
+    // An allowed caller with no agent identity is the same gap.
+    let mut c = config(&lab.entra_url, Duration::from_secs(600));
+    c.mail_agents.push("kagent/coder".into());
+    let broker = Broker::new(
+        c,
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        MemoryStore::default(),
+    )
+    .unwrap();
+    let rt = lab.entra.seed("oid-a");
+    broker
+        .store()
+        .put(&Link { oid: "oid-a".into(), upn: "a".into(), refresh_token: Secret::new(rt), linked_at: String::new() })
+        .await
+        .unwrap();
+    let r = call(authz_router(broker, Purpose::Mail), "GET", "/", Some(&actor("coder"))).await;
+    assert_eq!(r.json(), json!({"error": crate::authz::NOT_SET_UP}), "{}", r.body);
 }
 
 #[tokio::test]
 async fn authz_concurrent_refresh_is_single_flight() {
     let lab = lab().await;
     let old_rt = lab.linked("oid-a").await;
-    let calls = (0..10).map(|_| {
+    let calls = (0..10).map(|i| {
         let broker = lab.broker.clone();
-        tokio::spawn(async move { call(authz_router(broker), "GET", "/", Some(&actor("a"))).await })
+        let (purpose, who) = if i % 2 == 0 { (Purpose::Mail, "a") } else { (Purpose::Delegate, "assist") };
+        tokio::spawn(async move { call(authz_router(broker, purpose), "GET", "/", Some(&actor(who))).await })
     });
     let replies: Vec<Reply> = futures_join(calls).await;
     let tokens: HashSet<String> = replies
         .iter()
         .map(|r| {
             assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-            r.headers["x-user-assertion"].to_str().unwrap().to_string()
+            r.bearer()
         })
         .collect();
-    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens.len(), 2, "one token per agent");
     assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 1, "one refresh for ten calls");
+    assert_eq!(lab.count(OBO), 2, "one OBO per agent");
     // Entra rotated the refresh token: the new one is saved.
     let stored = lab.broker.store().get("oid-a").await.unwrap().unwrap();
     assert_ne!(stored.refresh_token.expose_secret(), old_rt);
@@ -542,8 +622,10 @@ async fn authz_concurrent_refresh_is_single_flight() {
 async fn authz_refresh_survives_a_cancelled_call() {
     let lab = lab().await;
     let old_rt = lab.linked("oid-a").await;
-    // Warm the session lookup, so the call below is in Entra's 100 ms refresh when it's dropped.
+    // Warm the session lookup and the IMDS token, so the call below is in Entra's 100 ms refresh
+    // when it's dropped.
     lab.broker.identity.owner(&actor("a")).await.unwrap();
+    lab.broker.agents.credential.assertion().await.unwrap();
     // The gateway gives up on ext_authz (its timeout) while Entra is still answering.
     let r = tokio::time::timeout(Duration::from_millis(40), lab.authz(Some(&actor("a")))).await;
     assert!(r.is_err(), "the fake Entra takes 100 ms to answer");
@@ -552,9 +634,10 @@ async fn authz_refresh_survives_a_cancelled_call() {
     let stored = lab.broker.store().get("oid-a").await.unwrap().unwrap();
     assert_ne!(stored.refresh_token.expose_secret(), old_rt, "rotated refresh token lost");
     assert!(lab.entra.refresh.lock().unwrap().contains_key(stored.refresh_token.expose_secret()));
-    // And its access token is cached for the next call.
+    // And its tokens are cached for the next call.
     assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
     assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(lab.count(OBO), 1);
 }
 
 async fn futures_join<T: Send + 'static>(handles: impl Iterator<Item = tokio::task::JoinHandle<T>>) -> Vec<T> {
@@ -570,10 +653,11 @@ async fn authz_without_actor_is_401() {
     let lab = lab().await;
     lab.linked("oid-a").await;
     for bearer in [None, Some(""), Some("no-dots"), Some(actor("stranger").as_str())] {
-        let r = lab.authz(bearer).await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{bearer:?}");
-        assert_eq!(r.json(), json!({"error": "no session identity on this request"}));
-        assert!(r.headers.get("x-user-assertion").is_none());
+        for r in [lab.authz(bearer).await, lab.delegate(bearer).await] {
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{bearer:?}");
+            assert_eq!(r.json(), json!({"error": "no session identity on this request"}));
+            assert!(r.headers.get("authorization").is_none());
+        }
     }
     // A Botabot sign-in token isn't a session identity either.
     assert_eq!(lab.authz(Some(&botabot("oid-a"))).await.status, StatusCode::UNAUTHORIZED);
@@ -586,7 +670,7 @@ async fn authz_502_when_entra_or_kagent_is_down() {
     lab.entra.down.store(true, Ordering::SeqCst);
     let r = lab.authz(Some(&actor("a"))).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
-    assert!(r.headers.get("x-user-assertion").is_none());
+    assert!(r.headers.get("authorization").is_none());
     // The link survives an outage.
     assert!(lab.broker.store().get("oid-a").await.unwrap().is_some());
     lab.entra.down.store(false, Ordering::SeqCst);
@@ -599,7 +683,7 @@ async fn authz_502_when_entra_or_kagent_is_down() {
         MemoryStore::default(),
     )
     .unwrap();
-    let r = call(authz_router(down), "GET", "/", Some(&actor("a"))).await;
+    let r = call(authz_router(down, Purpose::Mail), "GET", "/", Some(&actor("a"))).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
 }
 
@@ -609,27 +693,27 @@ async fn logs_never_contain_tokens() {
     let lab = lab().await;
     // A full life: link, use, rotate, expire, unlink.
     let q = lab.start("oid-a").await;
-    let code = lab.sign_in(&q, "oid-a", &["Botabot.Mail"]);
+    let code = lab.sign_in(&q, "oid-a");
     assert_eq!(lab.callback(&code, &q["state"]).await.status, StatusCode::OK);
     lab.linked("oid-b").await;
     assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
     assert_eq!(lab.authz(Some(&actor("b"))).await.status, StatusCode::OK);
+    assert_eq!(lab.delegate(Some(&actor("assist-b"))).await.status, StatusCode::OK);
     assert_eq!(lab.authz(Some(&actor("c"))).await.status, StatusCode::FORBIDDEN);
     let wrong = lab.start("oid-a").await;
-    let other = lab.sign_in(&wrong, "oid-b", &["Botabot.Mail"]);
+    let other = lab.sign_in(&wrong, "oid-b");
     assert_eq!(lab.callback(&other, &wrong["state"]).await.status, StatusCode::FORBIDDEN);
     // A link that stops working (invalid_grant) is logged too.
     let rt_c = lab.linked("oid-c").await;
     lab.entra.revoked.lock().unwrap().insert(rt_c.clone());
     let r = lab.authz(Some(&actor("c"))).await;
     assert_eq!(r.json(), json!({"error": crate::authz::EXPIRED}));
-    lab.link("POST", "/mail/unlink", Some(&botabot("oid-a"))).await;
+    lab.link("POST", "/link/m365/unlink", Some(&botabot("oid-a"))).await;
     let stored_b = lab.broker.store().get("oid-b").await.unwrap().unwrap();
-    lab.link("POST", "/mail/unlink", Some(&botabot("oid-b"))).await;
+    lab.link("POST", "/link/m365/unlink", Some(&botabot("oid-b"))).await;
 
     let mut secret: Vec<String> = lab.entra.secrets.lock().unwrap().clone();
     secret.extend([
-        CLIENT_SECRET.to_string(),
         SA.to_string(),
         actor("a"),
         actor("b"),
@@ -653,58 +737,91 @@ async fn logs_never_contain_tokens() {
     }
 }
 
+// --- Settings ----------------------------------------------------------------------------------
+
+fn env(over: &[(&str, Option<&str>)]) -> impl Fn(&str) -> Option<String> {
+    let mut m: HashMap<String, String> = [
+        ("ENTRA_AUDIENCE", AUDIENCE),
+        ("TENANT_ID", TENANT),
+        ("LINK_APP_ID", LINK_APP),
+        ("CALLBACK_URL", CALLBACK),
+        ("BLUEPRINT_APP_ID", "0b1c-bp"),
+        ("AGENT_IDS", "kagent/mail=aa-1,kagent/assistant=bb-2"),
+        ("UAMI_CLIENT_ID", "cc-3"),
+        ("SERVER_SCOPE", SERVER_SCOPE),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    for (k, v) in over {
+        match v {
+            Some(v) => m.insert(k.to_string(), v.to_string()),
+            None => m.remove(*k),
+        };
+    }
+    move |k| m.get(k).cloned()
+}
+
+#[test]
+fn from_env_reads_every_setting() {
+    let c = Config::from_lookup(env(&[])).unwrap();
+    assert_eq!((c.tenant_id.as_str(), c.link_app_id.as_str()), (TENANT, LINK_APP));
+    assert_eq!(c.agent_ids.blueprint, "0b1c-bp");
+    assert_eq!(c.agent_ids.identity("kagent/assistant"), Some("bb-2"));
+    assert_eq!(c.uami_client_id, "cc-3");
+    assert_eq!(c.server_scope, SERVER_SCOPE);
+    assert_eq!(c.token_base_url, "https://login.microsoftonline.com");
+    assert_eq!(c.imds_url, crate::DEFAULT_IMDS_URL);
+    assert_eq!(c.mail_agents, crate::mail_agents(None));
+    assert_eq!(c.delegate_from, crate::delegate_from(None));
+    assert_eq!(c.blueprint_scope(), "api://0b1c-bp/access_as_user");
+
+    let c = Config::from_lookup(env(&[
+        ("DELEGATE_FROM", Some("kagent/assistant")),
+        ("MAIL_AGENTS", Some("kagent/mail")),
+        ("IMDS_URL", Some("http://127.0.0.1:1/")),
+        ("TOKEN_BASE_URL", Some("http://127.0.0.1:2/")),
+    ]))
+    .unwrap();
+    assert_eq!(c.delegate_from, ["kagent/assistant"]);
+    assert_eq!(c.mail_agents, ["kagent/mail"]);
+    assert_eq!((c.imds_url.as_str(), c.token_base_url.as_str()), ("http://127.0.0.1:1", "http://127.0.0.1:2"));
+}
+
+/// Agent ID's settings go together: the link, mail and delegation all need every one of them, so
+/// a broker with only some (or none) refuses to start, naming what's missing.
+#[test]
+fn from_env_agent_id_settings_all_or_none_refused() {
+    let agent_id = ["BLUEPRINT_APP_ID", "AGENT_IDS", "UAMI_CLIENT_ID", "LINK_APP_ID", "SERVER_SCOPE"];
+    for k in agent_id.iter().chain(&["ENTRA_AUDIENCE", "TENANT_ID", "CALLBACK_URL"]) {
+        for v in [None, Some("  ")] {
+            let e = Config::from_lookup(env(&[(k, v)])).unwrap_err().to_string();
+            assert!(e.contains(k), "{k}={v:?}: {e}");
+        }
+    }
+    let none: Vec<(&str, Option<&str>)> = agent_id.iter().map(|k| (*k, None)).collect();
+    assert!(Config::from_lookup(env(&none)).is_err(), "none of them: still refused");
+    for (k, v) in [
+        ("CALLBACK_URL", "http://lab.example/link/m365/callback"),
+        ("TENANT_ID", "tenant/../x"),
+        ("BLUEPRINT_APP_ID", "bp/../x"),
+        ("AGENT_IDS", "kagent/mail"),
+        ("IMDS_URL", "file:///etc/passwd"),
+    ] {
+        assert!(Config::from_lookup(env(&[(k, Some(v))])).is_err(), "{k}={v} accepted");
+    }
+}
+
 // --- The Agent ID exchange -------------------------------------------------------------------
 
-const MAIL_ID: &str = "mail-agent-id";
-const ASSIST_ID: &str = "assistant-agent-id";
-const SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
-
-struct AgentLab {
-    broker: Arc<Broker<MemoryStore>>,
-    fake: Arc<testutil::FakeAgentEntra>,
+/// A person's token as the fake tenant knows it, with the oid it belongs to.
+fn person(oid: &str) -> PersonToken {
+    PersonToken { oid: oid.into(), token: Secret::new(format!("user-{oid}")) }
 }
 
-/// A broker set up for Agent ID (blueprint, two agent identities, IMDS) against the fake tenant.
-async fn agent_lab() -> AgentLab {
-    let (url, fake) = testutil::fake_agent_entra(TENANT).await;
-    let mut ids = AgentIds::parse(&format!(" kagent/mail={MAIL_ID}, kagent/assistant={ASSIST_ID} ,")).unwrap();
-    ids.blueprint = testutil::BLUEPRINT.into();
-    let config = Config {
-        entra_audience: AUDIENCE.into(),
-        mail_tenant_id: TENANT.into(),
-        mail_client_id: MAIL_CLIENT.into(),
-        mail_client_secret: Secret::new(CLIENT_SECRET.into()),
-        mail_scope: "api://mail/access_as_user".into(),
-        callback_url: CALLBACK.into(),
-        token_base_url: url.clone(),
-        link_ttl: Duration::from_secs(600),
-        mail_agents: crate::mail_agents(None),
-        agent_ids: Some(ids),
-        uami_client_id: Some(testutil::UAMI.into()),
-        imds_url: url,
-    };
-    let broker = Broker::new(
-        config,
-        Identity::new("http://127.0.0.1:9", "/nonexistent", ISSUER),
-        EntraVerifier::new(ISSUER, "http://127.0.0.1:9/keys"),
-        MemoryStore::default(),
-    )
-    .unwrap();
-    AgentLab { broker, fake }
-}
-
-/// The person's own token, as the fake tenant knows it.
-fn user(oid: &str) -> Secret {
-    Secret::new(format!("user-{oid}"))
-}
-
-impl AgentLab {
-    async fn token(&self, agent: &str, oid: &str, scope: &str) -> Result<String, TokenError> {
-        self.broker.agent_token(agent, oid, &user(oid), scope).await.map(|t| t.expose_secret().to_string())
-    }
-
-    fn count(&self, grant: &str) -> usize {
-        self.fake.grants().iter().filter(|g| g.as_str() == grant).count()
+impl Lab {
+    async fn token(&self, agent: &str, oid: &str, purpose: Purpose) -> Result<String, TokenError> {
+        self.broker.agent_token(agent, &person(oid), purpose).await.map(|t| t.expose_secret().to_string())
     }
 }
 
@@ -714,33 +831,33 @@ const OBO: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 #[tokio::test]
 async fn agent_token_does_three_steps() {
     testutil::log_lines();
-    let lab = agent_lab().await;
-    let token = lab.token("kagent/mail", "oid-sam", SCOPE).await.unwrap();
+    let lab = lab().await;
+    let token = lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
     assert!(token.starts_with(&format!("obo-{MAIL_ID}-user-oid-sam-")), "{token}");
 
-    let imds = lab.fake.imds.lock().unwrap().clone();
+    let imds = lab.entra.imds.lock().unwrap().clone();
     assert_eq!(imds.len(), 1, "one IMDS call");
-    let reqs = lab.fake.requests.lock().unwrap().clone();
-    assert_eq!(lab.fake.grants(), [CC, OBO], "T1, then OBO");
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    assert_eq!(lab.entra.grants(), [CC, OBO], "T1, then OBO");
     let (t1, obo) = (&reqs[0], &reqs[1]);
-    assert_eq!(t1["client_id"], testutil::BLUEPRINT);
+    assert_eq!(t1["client_id"], BLUEPRINT);
     assert_eq!(t1["client_assertion_type"], testutil::JWT_BEARER);
     assert_eq!(t1["client_assertion"], imds[0], "the blueprint's credential is the IMDS token");
     assert_eq!(t1["scope"], "api://AzureADTokenExchange/.default");
     assert_eq!(t1["fmi_path"], MAIL_ID);
-    let issued: Vec<String> = lab.fake.t1s.lock().unwrap().keys().cloned().collect();
+    let issued: Vec<String> = lab.entra.t1s.lock().unwrap().keys().cloned().collect();
     assert_eq!(issued.len(), 1);
     assert_eq!(obo["client_id"], MAIL_ID);
     assert_eq!(obo["client_assertion_type"], testutil::JWT_BEARER);
     assert_eq!(obo["client_assertion"], issued[0], "the OBO's credential is the T1 it was issued");
     assert_eq!(obo["assertion"], "user-oid-sam");
-    assert_eq!(obo["scope"], SCOPE);
+    assert_eq!(obo["scope"], MAIL_SCOPE);
     assert_eq!(obo["requested_token_use"], "on_behalf_of");
     assert!(!obo.contains_key("fmi_path") && !t1.contains_key("assertion"));
 
     // Nothing secret in the logs: not the IMDS token, T1, the user's token or the result.
-    let mut secrets = lab.fake.secrets.lock().unwrap().clone();
-    secrets.push(user("oid-sam").expose_secret().to_string());
+    let mut secrets = lab.entra.secrets.lock().unwrap().clone();
+    secrets.push(person("oid-sam").token.expose_secret().to_string());
     for line in testutil::log_lines() {
         for s in &secrets {
             assert!(!line.contains(s.as_str()), "a secret was logged: {line}");
@@ -750,48 +867,49 @@ async fn agent_token_does_three_steps() {
 
 #[tokio::test]
 async fn t1_cached_per_agent() {
-    let lab = agent_lab().await;
-    lab.token("kagent/mail", "oid-sam", SCOPE).await.unwrap();
-    lab.token("kagent/mail", "oid-jamie", SCOPE).await.unwrap();
+    let lab = lab().await;
+    lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
+    lab.token("kagent/mail", "oid-jamie", Purpose::Mail).await.unwrap();
     assert_eq!(lab.count(CC), 1, "one T1 for two calls as the same agent");
     assert_eq!(lab.count(OBO), 2);
     // Another agent gets its own T1, for its own identity; the IMDS token is reused.
-    lab.token("kagent/assistant", "oid-sam", "api://botabot/.default").await.unwrap();
+    lab.token("kagent/assistant", "oid-sam", Purpose::Delegate).await.unwrap();
     assert_eq!(lab.count(CC), 2);
-    let reqs = lab.fake.requests.lock().unwrap().clone();
+    let reqs = lab.entra.requests.lock().unwrap().clone();
     let last_t1 = reqs.iter().rfind(|f| f["grant_type"] == CC).unwrap();
     assert_eq!(last_t1["fmi_path"], ASSIST_ID);
     assert_eq!(reqs.last().unwrap()["client_id"], ASSIST_ID);
-    assert_eq!(lab.fake.imds.lock().unwrap().len(), 1, "IMDS token cached");
+    assert_eq!(reqs.last().unwrap()["scope"], SERVER_SCOPE);
+    assert_eq!(lab.entra.imds.lock().unwrap().len(), 1, "IMDS token cached");
 }
 
 #[tokio::test]
 async fn final_token_cached_per_person() {
-    let lab = agent_lab().await;
-    let sam = lab.token("kagent/mail", "oid-sam", SCOPE).await.unwrap();
-    let jamie = lab.token("kagent/mail", "oid-jamie", SCOPE).await.unwrap();
+    let lab = lab().await;
+    let sam = lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
+    let jamie = lab.token("kagent/mail", "oid-jamie", Purpose::Mail).await.unwrap();
     assert_eq!(lab.count(OBO), 2, "one OBO per person");
     assert_ne!(sam, jamie);
     assert!(sam.contains("user-oid-sam-") && jamie.contains("user-oid-jamie-"), "each gets their own");
-    let again = lab.token("kagent/mail", "oid-sam", SCOPE).await.unwrap();
+    let again = lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
     assert_eq!(again, sam);
     assert_eq!(lab.count(OBO), 2, "sam again: cached, no request");
-    // The cache is per agent and per scope too.
-    let other_scope = lab.token("kagent/mail", "oid-sam", "https://graph.microsoft.com/User.Read").await.unwrap();
-    assert_ne!(other_scope, sam);
-    let other_agent = lab.token("kagent/assistant", "oid-sam", SCOPE).await.unwrap();
+    // The cache is per agent and per purpose (scope) too.
+    let other_purpose = lab.token("kagent/mail", "oid-sam", Purpose::Delegate).await.unwrap();
+    assert_ne!(other_purpose, sam);
+    let other_agent = lab.token("kagent/assistant", "oid-sam", Purpose::Mail).await.unwrap();
     assert!(other_agent.starts_with(&format!("obo-{ASSIST_ID}-")), "{other_agent}");
     assert_eq!(lab.count(OBO), 4);
 }
 
 #[tokio::test]
 async fn agent_token_concurrent_is_single_flight() {
-    let lab = agent_lab().await;
+    let lab = lab().await;
     let calls = (0..10).map(|_| {
         let broker = lab.broker.clone();
         tokio::spawn(async move {
             broker
-                .agent_token("kagent/mail", "oid-sam", &user("oid-sam"), SCOPE)
+                .agent_token("kagent/mail", &person("oid-sam"), Purpose::Mail)
                 .await
                 .unwrap()
                 .expose_secret()
@@ -802,43 +920,72 @@ async fn agent_token_concurrent_is_single_flight() {
     assert_eq!(tokens.len(), 1);
     assert_eq!(lab.count(CC), 1, "one T1 for ten calls");
     assert_eq!(lab.count(OBO), 1, "one OBO for ten calls");
-    assert_eq!(lab.fake.imds.lock().unwrap().len(), 1);
+    assert_eq!(lab.entra.imds.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn unknown_agent_refused() {
-    let lab = agent_lab().await;
-    let r = lab.token("kagent/coder", "oid-sam", SCOPE).await;
-    assert!(matches!(r, Err(TokenError::Refused(_))), "{r:?}");
-    assert!(lab.fake.requests.lock().unwrap().is_empty(), "no token request");
-    assert!(lab.fake.imds.lock().unwrap().is_empty(), "no IMDS call");
-
-    // A broker with no Agent ID settings (mail only, as today) refuses every agent.
-    let mut config = lab.broker.config().clone();
-    config.agent_ids = None;
-    config.uami_client_id = None;
-    let plain = Broker::new(
-        config,
-        Identity::new("http://127.0.0.1:9", "/nonexistent", ISSUER),
-        EntraVerifier::new(ISSUER, "http://127.0.0.1:9/keys"),
-        MemoryStore::default(),
-    )
-    .unwrap();
-    let r = plain.agent_token("kagent/mail", "oid-sam", &user("oid-sam"), SCOPE).await;
-    assert!(matches!(r, Err(TokenError::Refused(_))), "{r:?}");
-    assert!(lab.fake.requests.lock().unwrap().is_empty());
+    let lab = lab().await;
+    let r = lab.token("kagent/coder", "oid-sam", Purpose::Mail).await;
+    assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
+    assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token request");
+    assert!(lab.entra.imds.lock().unwrap().is_empty(), "no IMDS call");
 }
 
 #[tokio::test]
-async fn obo_consent_error_is_grant_error() {
-    let lab = agent_lab().await;
-    lab.fake.no_consent.lock().unwrap().insert(MAIL_ID.into());
-    let r = lab.token("kagent/mail", "oid-sam", SCOPE).await;
-    assert!(matches!(r, Err(TokenError::Grant(_))), "{r:?}");
+async fn obo_consent_error_is_a_setup_gap() {
+    let lab = lab().await;
+    lab.entra.no_consent.lock().unwrap().insert(MAIL_ID.into());
+    let r = lab.token("kagent/mail", "oid-sam", Purpose::Mail).await;
+    assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
     // Failures aren't cached: once consent is granted, the next call works.
-    lab.fake.no_consent.lock().unwrap().clear();
-    assert!(lab.token("kagent/mail", "oid-sam", SCOPE).await.is_ok());
-    assert_eq!(lab.count(CC), 1, "the T1 was still good");
+    lab.entra.no_consent.lock().unwrap().clear();
+    assert!(lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.is_ok());
+    assert_eq!(lab.count(CC), 1, "the T1 was still good: kept");
+}
+
+#[tokio::test]
+async fn t1_dropped_only_on_invalid_client() {
+    let lab = lab().await;
+    lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
+    assert_eq!(lab.count(CC), 1);
+    // Entra stops accepting the T1 (invalid_client): the next call fails, and the one after gets
+    // a new T1.
+    lab.entra.t1s.lock().unwrap().clear();
+    let r = lab.token("kagent/mail", "oid-jamie", Purpose::Mail).await;
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_client"), "{r:?}");
+    assert!(lab.token("kagent/mail", "oid-jamie", Purpose::Mail).await.is_ok());
+    assert_eq!(lab.count(CC), 2, "a new T1 after invalid_client");
+    // Entra down (503) keeps the T1.
+    lab.entra.down.store(true, Ordering::SeqCst);
+    let r = lab.token("kagent/mail", "oid-other", Purpose::Mail).await;
+    assert!(matches!(r, Err(TokenError::Unreachable(_))), "{r:?}");
+    lab.entra.down.store(false, Ordering::SeqCst);
+    assert!(lab.token("kagent/mail", "oid-other", Purpose::Mail).await.is_ok());
+    assert_eq!(lab.count(CC), 2, "the T1 was kept through an outage");
+    // Another refusal (here: Entra doesn't take the person's token) keeps it too.
+    let bogus = PersonToken { oid: "oid-x".into(), token: Secret::new("not-a-user-token".into()) };
+    let r = lab.broker.agent_token("kagent/mail", &bogus, Purpose::Mail).await;
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_request"), "{r:?}");
+    assert!(lab.token("kagent/mail", "oid-y", Purpose::Mail).await.is_ok());
+    assert_eq!(lab.count(CC), 2, "the T1 was kept after invalid_request");
+}
+
+#[tokio::test]
+async fn imds_410_and_429_are_retryable() {
+    let (url, fake) = testutil::fake_entra(TENANT).await;
+    let cred = ImdsCredential::new(&url, testutil::UAMI);
+    for (status, retryable) in [(410, true), (429, true), (503, true), (400, false), (404, false)] {
+        *fake.imds_status.lock().unwrap() = Some(status);
+        let r = cred.assertion().await;
+        match r {
+            Err(TokenError::Unreachable(_)) => assert!(retryable, "{status} is a setup problem, not retryable"),
+            Err(TokenError::Refused(_)) => assert!(!retryable, "{status} should be retryable"),
+            other => panic!("{status}: {other:?}"),
+        }
+    }
+    *fake.imds_status.lock().unwrap() = None;
+    assert!(cred.assertion().await.is_ok());
 }
 
 #[tokio::test]

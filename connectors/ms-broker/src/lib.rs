@@ -1,12 +1,16 @@
-//! ms-broker: links each person's Microsoft mailbox once, and answers the `mail` gateway's
-//! ext_authz with that person's token for the mail app.
+//! ms-broker: the Microsoft 365 broker. Each person connects Microsoft 365 once, to Botabot's Entra
+//! Agent ID blueprint; the broker turns that one link into a token for one agent acting for that
+//! person, for one purpose.
 //!
-//! - **Linking** (`:8080`, through the Entra-checked `kagent` gateway): auth code + PKCE against
-//!   the `botabot-lab-mail` app, run by the broker itself, so the refresh token goes from Entra
-//!   straight here. The account that signs in must be the account that started the link.
-//! - **Each tool call** (`:8081`, ext_authz, reached only by the `mail` gateway): the session's
-//!   actor token -> kagent -> the person who created the session -> their refresh token -> an
-//!   access token for the mail app, handed back in `x-user-assertion` for the gateway's OBO.
+//! - **Linking** (`:8080`, through the Entra-checked `kagent` gateway): auth code + PKCE, run by
+//!   the broker itself with the link app (`botabot-lab-link`, `LINK_APP_ID`) as the client and the
+//!   broker's managed identity token as its credential, for `api://<blueprint>/access_as_user`. The
+//!   refresh token goes from Entra straight here. The account that signs in must be the account
+//!   that started the link.
+//! - **ext_authz, one listener per [`Purpose`]** (`:8081` for the `mail` gateway, `:8082` for the
+//!   `delegate` gateway): the session's actor token -> kagent -> the person who created the
+//!   session and the calling agent -> the person's token for the blueprint (refresh grant) -> the
+//!   three-step Agent ID exchange ([`agentid`]) -> `authorization: Bearer <agent token>`.
 //! - **Taint and confirmations** (D1, [`taint`]): `:8083` for `delegate-mcp` and `git-broker`,
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
 //!
@@ -37,120 +41,187 @@ pub use link::link_router;
 pub use store::{KubeStore, Link, LinkStore, MemoryStore};
 pub use taint::{taint_router, tools_authz_router};
 
-/// The role the mail app's tokens must carry: only people given it may link mail.
-pub const MAIL_ROLE: &str = "Botabot.Mail";
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
 /// Azure's instance metadata service, where the broker's managed identity gets its token.
 pub const DEFAULT_IMDS_URL: &str = "http://169.254.169.254";
+/// What a mail agent's token is for. Fixed here: no caller chooses a scope.
+pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+
+/// What an ext_authz listener hands out tokens for. Each purpose has its own listener, its own
+/// allowed callers and its own scope, all fixed by the broker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read`.
+    Mail,
+    /// `:8082`, the `delegate` gateway: callers `DELEGATE_FROM`, scope `SERVER_SCOPE`.
+    Delegate,
+}
+
+impl Purpose {
+    pub fn name(self) -> &'static str {
+        match self {
+            Purpose::Mail => "mail",
+            Purpose::Delegate => "delegate",
+        }
+    }
+
+    /// The agents (`namespace/name`) whose sessions may get a token for this purpose.
+    pub fn callers(self, c: &Config) -> &[String] {
+        match self {
+            Purpose::Mail => &c.mail_agents,
+            Purpose::Delegate => &c.delegate_from,
+        }
+    }
+
+    /// The scope of the agent token for this purpose.
+    pub fn scope(self, c: &Config) -> &str {
+        match self {
+            Purpose::Mail => GRAPH_MAIL_SCOPE,
+            Purpose::Delegate => &c.server_scope,
+        }
+    }
+}
 
 /// Settings, from the environment in the pod (see [`Config::from_env`]).
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Audience of the Botabot sign-in tokens (`ENTRA_AUDIENCE`).
     pub entra_audience: String,
-    pub mail_tenant_id: String,
-    /// The mail app (`botabot-lab-mail`): the link's client, and its tokens' audience.
-    pub mail_client_id: String,
-    pub mail_client_secret: Secret,
-    /// `api://<mail app>/access_as_user`.
-    pub mail_scope: String,
-    /// Where Entra sends the browser back (`https://<vm>/mail/callback`).
+    /// `TENANT_ID`.
+    pub tenant_id: String,
+    /// The link app (`botabot-lab-link`, `LINK_APP_ID`): the link's authorization-code client.
+    pub link_app_id: String,
+    /// Where Entra sends the browser back (`https://<vm>/link/m365/callback`).
     pub callback_url: String,
     /// `https://login.microsoftonline.com`, or a test stub.
     pub token_base_url: String,
     /// How long a started link may wait for its callback.
     pub link_ttl: Duration,
-    /// The agents (`namespace/name`) whose sessions may get a mail token (`MAIL_AGENTS`).
+    /// The agents whose sessions may get a mail token (`MAIL_AGENTS`).
     pub mail_agents: Vec<String>,
-    /// Entra Agent ID: the blueprint and each agent's identity (`BLUEPRINT_APP_ID`, `AGENT_IDS`).
-    /// `None` until the lab has them: the mail flow works without.
-    pub agent_ids: Option<AgentIds>,
-    /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the blueprint's credential.
-    pub uami_client_id: Option<String>,
+    /// The agents whose sessions may delegate (`DELEGATE_FROM`).
+    pub delegate_from: Vec<String>,
+    /// The Botabot server API's scope, `api://<server>/access_as_user` (`SERVER_SCOPE`).
+    pub server_scope: String,
+    /// The blueprint and each agent's identity (`BLUEPRINT_APP_ID`, `AGENT_IDS`).
+    pub agent_ids: AgentIds,
+    /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the credential of the
+    /// blueprint and of the link app.
+    pub uami_client_id: String,
     /// `IMDS_URL`, default [`DEFAULT_IMDS_URL`].
     pub imds_url: String,
+}
+
+fn agent_list(setting: Option<&str>, default: &[&str]) -> Vec<String> {
+    let list: Vec<String> =
+        setting.unwrap_or("").split(',').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
+    if list.is_empty() { default.iter().map(|a| a.to_string()).collect() } else { list }
 }
 
 /// The agents that may read mail: `MAIL_AGENTS`, comma-separated `namespace/name`, default
 /// `kagent/mail,kagent/mail-probe`. The actor token's audience (`kagent-agent-info`) is shared
 /// with other services every agent calls, so the session's agent is checked too: an agent with a
-/// way to send data out (the assistant, with Exa) must never be handed a person's mail token.
+/// way to send data out (the assistant, with Exa) must never be handed a mail token.
 pub fn mail_agents(setting: Option<&str>) -> Vec<String> {
-    let list: Vec<String> =
-        setting.unwrap_or("").split(',').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
-    if list.is_empty() { vec!["kagent/mail".into(), "kagent/mail-probe".into()] } else { list }
+    agent_list(setting, &["kagent/mail", "kagent/mail-probe"])
+}
+
+/// The agents that may delegate: `DELEGATE_FROM`, default `kagent/assistant,kagent/probe`.
+pub fn delegate_from(setting: Option<&str>) -> Vec<String> {
+    agent_list(setting, &["kagent/assistant", "kagent/probe"])
+}
+
+/// An id that goes into a URL: letters, digits, `-` and `.` only.
+fn plain_id(v: &str) -> bool {
+    v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
 impl Config {
-    /// `ENTRA_AUDIENCE`, `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`,
-    /// `CALLBACK_URL` (all required), `TOKEN_BASE_URL` (a test override: `http` allowed only
-    /// there; default `https://login.microsoftonline.com`) and `MAIL_AGENTS` ([`mail_agents`]).
-    /// Agent ID, all three or none: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
-    /// `UAMI_CLIENT_ID`; and `IMDS_URL` (default [`DEFAULT_IMDS_URL`]).
+    /// From the process environment; see [`Config::from_lookup`].
     pub fn from_env() -> anyhow::Result<Config> {
+        Config::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
+    /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
+    /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
+    /// `DELEGATE_FROM` ([`delegate_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]) and
+    /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
+        let optional = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let var = |k: &str| -> anyhow::Result<String> {
-            let v = std::env::var(k).with_context(|| format!("{k} is not set"))?;
-            let v = v.trim().to_string();
-            if v.is_empty() {
-                bail!("{k} is blank");
+            match get(k) {
+                None => bail!("{k} is not set"),
+                Some(v) if v.trim().is_empty() => bail!("{k} is blank"),
+                Some(v) => Ok(v.trim().to_string()),
             }
-            Ok(v)
         };
-        let tenant = var("MAIL_TENANT_ID")?;
-        if !tenant.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
-            bail!("MAIL_TENANT_ID must be a tenant id or domain");
+        let tenant = var("TENANT_ID")?;
+        if !plain_id(&tenant) {
+            bail!("TENANT_ID must be a tenant id or domain");
         }
         let callback = var("CALLBACK_URL")?;
         if !callback.starts_with("https://") {
             bail!("CALLBACK_URL must be https");
         }
-        let token_base_url = match std::env::var("TOKEN_BASE_URL") {
-            Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
-            _ => "https://login.microsoftonline.com".to_string(),
-        };
-        let optional = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let (blueprint, ids, uami) = (optional("BLUEPRINT_APP_ID"), optional("AGENT_IDS"), optional("UAMI_CLIENT_ID"));
-        let agent_ids = match (blueprint, ids, &uami) {
-            (None, None, None) => None,
-            (Some(blueprint), Some(ids), Some(_)) => {
-                let mut ids = AgentIds::parse(&ids)?;
-                ids.blueprint = blueprint;
-                Some(ids)
-            }
-            _ => bail!("BLUEPRINT_APP_ID, AGENT_IDS and UAMI_CLIENT_ID go together: set all three or none"),
-        };
-        let imds_url =
-            optional("IMDS_URL").unwrap_or_else(|| DEFAULT_IMDS_URL.into()).trim_end_matches('/').to_string();
-        if !matches!(reqwest::Url::parse(&imds_url).map(|u| u.scheme().to_string()).as_deref(), Ok("http" | "https")) {
-            bail!("IMDS_URL must be an http(s) URL");
+        let blueprint = var("BLUEPRINT_APP_ID")?;
+        if !plain_id(&blueprint) {
+            bail!("BLUEPRINT_APP_ID must be an appId");
         }
+        let mut agent_ids = AgentIds::parse(&var("AGENT_IDS")?)?;
+        if agent_ids.map.is_empty() {
+            bail!("AGENT_IDS names no agent");
+        }
+        agent_ids.blueprint = blueprint;
+        let link_app_id = var("LINK_APP_ID")?;
+        if !plain_id(&link_app_id) {
+            bail!("LINK_APP_ID must be an appId");
+        }
+        let url_setting = |k: &str, default: &str| -> anyhow::Result<String> {
+            let v = optional(k).unwrap_or_else(|| default.into()).trim_end_matches('/').to_string();
+            if !matches!(reqwest::Url::parse(&v).map(|u| u.scheme().to_string()).as_deref(), Ok("http" | "https")) {
+                bail!("{k} must be an http(s) URL");
+            }
+            Ok(v)
+        };
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
-            mail_tenant_id: tenant,
-            mail_client_id: var("MAIL_CLIENT_ID")?,
-            mail_client_secret: Secret::from_env("MAIL_CLIENT_SECRET")?,
-            mail_scope: var("MAIL_SCOPE")?,
+            tenant_id: tenant,
+            link_app_id,
             callback_url: callback,
-            token_base_url,
+            token_base_url: url_setting("TOKEN_BASE_URL", "https://login.microsoftonline.com")?,
             link_ttl: Duration::from_secs(600),
-            mail_agents: mail_agents(std::env::var("MAIL_AGENTS").ok().as_deref()),
+            mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
+            delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
+            server_scope: var("SERVER_SCOPE")?,
             agent_ids,
-            uami_client_id: uami,
-            imds_url,
+            uami_client_id: var("UAMI_CLIENT_ID")?,
+            imds_url: url_setting("IMDS_URL", DEFAULT_IMDS_URL)?,
         })
     }
 
-    fn token_url(&self) -> String {
-        format!("{}/{}/oauth2/v2.0/token", self.token_base_url.trim_end_matches('/'), self.mail_tenant_id)
+    /// `api://<blueprint>/access_as_user`: what the link asks for, and the person's token is for.
+    pub fn blueprint_scope(&self) -> String {
+        format!("api://{}/access_as_user", self.agent_ids.blueprint)
+    }
+
+    fn login_url(&self, endpoint: &str) -> String {
+        format!("{}/{}/oauth2/v2.0/{endpoint}", self.token_base_url.trim_end_matches('/'), self.tenant_id)
     }
 }
 
-/// A mail-app access token held for one person.
-pub(crate) struct Cached {
+/// A person's own token for the blueprint, with the oid it was verified to name: the two only
+/// ever travel together, so an agent token is never asked for one person with another's token.
+#[derive(Clone)]
+pub(crate) struct PersonToken {
+    pub oid: String,
     pub token: Secret,
-    pub upn: String,
-    /// 5 minutes before the token expires.
+}
+
+/// A person's token held until 5 minutes before it expires.
+pub(crate) struct Cached {
+    pub person: PersonToken,
     pub until: Instant,
 }
 
@@ -176,8 +247,8 @@ pub struct Broker<S: LinkStore> {
     pub(crate) pending: Mutex<HashMap<String, Pending>>,
     /// oid -> token slot.
     slots: Mutex<HashMap<String, Slot>>,
-    /// Entra Agent ID: the agents' identities, the blueprint's credential, the token caches.
-    pub(crate) agents: Option<agentid::Agents>,
+    /// Entra Agent ID: the agents' identities, the managed identity's credential, the caches.
+    pub(crate) agents: agentid::Agents,
     /// D1: tainted sessions seen, calls held for confirmation, approvals.
     pub(crate) taints: taint::Taints,
 }
@@ -188,22 +259,19 @@ impl<S: LinkStore> Broker<S> {
         if !matches!(url.scheme(), "https" | "http") {
             bail!("TOKEN_BASE_URL must be http(s)");
         }
+        if config.agent_ids.blueprint.is_empty() || config.uami_client_id.is_empty() || config.link_app_id.is_empty() {
+            bail!("BLUEPRINT_APP_ID, UAMI_CLIENT_ID and LINK_APP_ID are required");
+        }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("botabot-ms-broker/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let agents = match (&config.agent_ids, &config.uami_client_id) {
-            (None, _) => None,
-            (Some(ids), Some(uami)) => {
-                if ids.blueprint.is_empty() {
-                    bail!("BLUEPRINT_APP_ID is not set");
-                }
-                Some(agentid::Agents::new(ids.clone(), ImdsCredential::new(&config.imds_url, uami)))
-            }
-            (Some(_), None) => bail!("UAMI_CLIENT_ID is not set"),
-        };
+        let agents = agentid::Agents::new(
+            config.agent_ids.clone(),
+            ImdsCredential::new(&config.imds_url, &config.uami_client_id),
+        );
         Ok(Arc::new(Broker {
             config,
             identity,
@@ -229,13 +297,24 @@ impl<S: LinkStore> Broker<S> {
         self.slots.lock().unwrap().entry(oid.to_string()).or_default().clone()
     }
 
-    /// Calls the mail app's token endpoint with `form` (the client id and secret are added).
-    pub(crate) async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
-        let c = &self.config;
-        let mut body: Vec<(&str, &str)> =
-            vec![("client_id", &c.mail_client_id), ("client_secret", c.mail_client_secret.expose_secret())];
+    /// Calls the token endpoint as the link app with `form`: its client id and its credential
+    /// (the managed identity's token, as a client assertion) are added.
+    pub(crate) async fn link_token_request(&self, form: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
+        let assertion = self.agents.credential.assertion().await?;
+        let mut body: Vec<(&str, &str)> = vec![
+            ("client_id", &self.config.link_app_id),
+            ("client_assertion_type", agentid::JWT_BEARER_ASSERTION),
+            ("client_assertion", assertion.expose_secret()),
+        ];
         body.extend_from_slice(form);
         self.token_post(&body).await
+    }
+
+    /// Verifies a person's token for the blueprint (audience the blueprint's appId or
+    /// `api://<appId>`; no role: the blueprint has none). The oid it names is the person.
+    pub(crate) async fn verify_person_token(&self, token: &str) -> Result<Claims, String> {
+        let bp = &self.config.agent_ids.blueprint;
+        self.entra.verify_for(token, &[bp, &format!("api://{bp}")], None).await
     }
 
     /// Posts `body` as it stands to the tenant's token endpoint, and reads the reply.
@@ -243,7 +322,7 @@ impl<S: LinkStore> Broker<S> {
         let c = &self.config;
         let resp = self
             .http
-            .post(c.token_url())
+            .post(c.login_url("token"))
             .form(body)
             .send()
             .await
@@ -271,12 +350,12 @@ impl<S: LinkStore> Broker<S> {
             .map_err(|_| TokenError::Unreachable(format!("Entra returned {status} with no JSON")))?;
         if status != 200 || !raw.error.is_empty() || raw.access_token.is_empty() {
             let code = if raw.error.is_empty() { format!("HTTP {status}") } else { raw.error };
-            // AADSTS65001: the person (or an admin) hasn't consented for this client.
+            // AADSTS65001: nobody consented for this client to this scope.
             let no_consent = raw.error_codes.iter().any(|c| c.as_u64() == Some(65001));
             // Only the error code, never its description (it can quote what was sent).
             return Err(match code.as_str() {
+                _ if no_consent => TokenError::Consent(format!("{code} (AADSTS65001)")),
                 "invalid_grant" | "interaction_required" | "consent_required" => TokenError::Grant(code),
-                _ if no_consent => TokenError::Grant(format!("{code} (AADSTS65001)")),
                 _ => TokenError::Refused(code),
             });
         }
@@ -310,6 +389,12 @@ pub enum TokenError {
     /// The grant itself is dead (refresh token revoked or expired, consent withdrawn, password
     /// reset, or Entra wants the person to sign in again): only linking again fixes it.
     Grant(String),
+    /// AADSTS65001: no consent for this client to this scope. For the link app, the person links
+    /// again; for an agent identity, it's the lab's setup (its permission grant is missing).
+    Consent(String),
+    /// The agent has no identity, or its identity has no permission grant: the lab's setup, not
+    /// the person's link. Only from `Broker::agent_token`.
+    NotSetUp(String),
     /// Entra refused the broker's request for another reason (its own credential, say).
     Refused(String),
     /// Entra couldn't be reached, or failed.

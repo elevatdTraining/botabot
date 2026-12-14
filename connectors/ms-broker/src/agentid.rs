@@ -1,13 +1,15 @@
 //! The Entra Agent ID exchange: a token for one agent, acting for one person.
 //!
 //! 1. The blueprint's credential: the broker's managed identity token from IMDS
-//!    ([`ImdsCredential`]), audience `api://AzureADTokenExchange`.
+//!    ([`ImdsCredential`]), audience `api://AzureADTokenExchange`. The link app trusts the same
+//!    identity, so the link's redemption and refreshes use it too.
 //! 2. **T1**: the blueprint's `client_credentials` grant with that credential as its assertion,
 //!    `scope=api://AzureADTokenExchange/.default` and `fmi_path=<agent identity>`. Cached per
 //!    agent identity.
 //! 3. **OBO**: the agent identity's `jwt-bearer` grant with T1 as its assertion and the person's
 //!    token as `assertion`. Cached per (person, agent, scope), so one person's token is never
-//!    handed out for another, and concurrent calls for the same key make one request.
+//!    handed out for another, and concurrent calls for the same key make one request. The scope
+//!    comes from the [`Purpose`], never from a caller.
 //!
 //! Nothing here logs a token, T1, the IMDS token or an assertion: only agent names, person oids
 //! and scopes.
@@ -22,9 +24,9 @@ use anyhow::{bail, ensure};
 use connector_core::Secret;
 use serde::Deserialize;
 
-use crate::{Broker, LinkStore, TokenError, TokenReply};
+use crate::{Broker, LinkStore, PersonToken, Purpose, TokenError, TokenReply};
 
-const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+pub(crate) const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const OBO_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
 const EXCHANGE_RESOURCE: &str = "api://AzureADTokenExchange";
@@ -90,8 +92,9 @@ impl ImdsCredential {
             .await
             .map_err(|e| TokenError::Unreachable(format!("IMDS: {e}")))?;
         if status != 200 {
-            // IMDS answers 4xx for a wrong client id or a missing identity: a setup problem.
-            return Err(if status >= 500 {
+            // IMDS answers 4xx for a wrong client id or a missing identity: a setup problem. But
+            // 410 (still starting up) and 429 (throttled) pass, as 5xx does: try again.
+            return Err(if status >= 500 || status == 410 || status == 429 {
                 TokenError::Unreachable(format!("IMDS returned {status}"))
             } else {
                 TokenError::Refused(format!("IMDS returned {status}"))
@@ -197,7 +200,8 @@ impl<K: Eq + Hash> Slots<K> {
 /// caches.
 pub(crate) struct Agents {
     pub ids: AgentIds,
-    credential: ImdsCredential,
+    /// The managed identity's token: the blueprint's credential and the link app's.
+    pub credential: ImdsCredential,
     /// agent identity appId -> T1.
     t1: Slots<String>,
     /// (person oid, agent, scope) -> the agent's token for that person.
@@ -211,24 +215,21 @@ impl Agents {
 }
 
 impl<S: LinkStore> Broker<S> {
-    /// A token for `agent` (`namespace/name`) acting for the person `person_oid`, whose own token
-    /// is `user_token`, for `scope`. The caller must pass the oid that `user_token` belongs to:
-    /// the cache is keyed by it.
-    // Called by the mail and delegation paths from the next tasks on; only tests call it yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// A token for `agent` (`namespace/name`) acting for `person`, for `purpose`'s scope. The
+    /// person's oid and token come together from one verified link ([`PersonToken`]): the cache
+    /// is keyed by that oid.
     pub(crate) async fn agent_token(
         &self,
         agent: &str,
-        person_oid: &str,
-        user_token: &Secret,
-        scope: &str,
+        person: &PersonToken,
+        purpose: Purpose,
     ) -> Result<Secret, TokenError> {
-        let Some(agents) = &self.agents else {
-            return Err(TokenError::Refused("agent identities are not configured".into()));
-        };
+        let agents = &self.agents;
+        let scope = purpose.scope(self.config());
         let Some(identity) = agents.ids.identity(agent) else {
-            return Err(TokenError::Refused(format!("{agent} has no agent identity")));
+            return Err(TokenError::NotSetUp(format!("{agent} has no agent identity")));
         };
+        let person_oid = person.oid.as_str();
         let slot = agents.obo.get((person_oid.to_string(), agent.to_string(), scope.to_string()));
         let mut held = slot.lock().await;
         if let Some(t) = Held::fresh(&held) {
@@ -241,7 +242,7 @@ impl<S: LinkStore> Broker<S> {
                 ("client_id", identity),
                 ("client_assertion_type", JWT_BEARER_ASSERTION),
                 ("client_assertion", t1.expose_secret()),
-                ("assertion", user_token.expose_secret()),
+                ("assertion", person.token.expose_secret()),
                 ("scope", scope),
                 ("requested_token_use", "on_behalf_of"),
             ])
@@ -250,11 +251,17 @@ impl<S: LinkStore> Broker<S> {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("agent token refused: agent={agent} person={person_oid} scope={scope}: {e:?}");
-                if matches!(e, TokenError::Refused(_)) {
-                    // Perhaps T1 itself was refused: fetch a new one next time.
-                    *agents.t1.get(identity.to_string()).lock().await = None;
-                }
-                return Err(e);
+                return Err(match e {
+                    // The agent identity has no permission grant for this scope: the lab's setup.
+                    TokenError::Consent(code) => TokenError::NotSetUp(code),
+                    TokenError::Refused(code) if code == "invalid_client" => {
+                        // Entra no longer takes the T1: fetch a new one next time. (Only then: a
+                        // T1 is good for an hour, and other failures say nothing about it.)
+                        *agents.t1.get(identity.to_string()).lock().await = None;
+                        TokenError::Refused(code)
+                    }
+                    other => other,
+                });
             }
         };
         log::info!("agent token issued: agent={agent} person={person_oid} scope={scope}");
@@ -285,7 +292,7 @@ impl<S: LinkStore> Broker<S> {
                 log::warn!("agent T1 refused: agent={agent}: {e:?}");
                 // A failed T1 is the broker's setup, never the person's grant.
                 match e {
-                    TokenError::Grant(code) => TokenError::Refused(code),
+                    TokenError::Grant(code) | TokenError::Consent(code) => TokenError::Refused(code),
                     other => other,
                 }
             })?;

@@ -1,8 +1,8 @@
 //! Entra access tokens, verified against the tenant's published keys.
 //!
-//! Two kinds pass through the broker: the person's Botabot sign-in (on `/mail/link`, `/status`,
-//! `/unlink`; the kagent gateway checks it too, the broker checks again because it holds people's
-//! refresh tokens), and the mail app's own tokens (from the link's code redemption and from each
+//! Two kinds pass through the broker: the person's Botabot sign-in (on the link routes; the kagent
+//! gateway checks it too, the broker checks again because it holds people's refresh tokens), and
+//! the person's token for the Agent ID blueprint (from the link's code redemption and from each
 //! refresh), whose `oid` must be the person the broker is acting for.
 //!
 //! RS256 only; issuer, audience and `exp` required; keys from the JWKS, refetched when a token
@@ -95,6 +95,17 @@ impl EntraVerifier {
     /// when present), a non-empty `oid`, and `required_role` among its `roles`. The error text
     /// never repeats the token.
     pub async fn verify(&self, token: &str, audience: &str, required_role: &str) -> Result<Claims, String> {
+        self.verify_for(token, &[audience], Some(required_role)).await
+    }
+
+    /// As [`EntraVerifier::verify`], for a token whose audience is any of `audiences`, and that
+    /// needs `required_role` only when one is given.
+    pub async fn verify_for(
+        &self,
+        token: &str,
+        audiences: &[&str],
+        required_role: Option<&str>,
+    ) -> Result<Claims, String> {
         let header = decode_header(token).map_err(|e| format!("bad token: {e}"))?;
         if header.alg != Algorithm::RS256 {
             return Err(format!("token algorithm {:?} not accepted", header.alg));
@@ -102,7 +113,7 @@ impl EntraVerifier {
         let kid = header.kid.ok_or("token has no key id")?;
         let key = self.key_for(&kid).await?;
         let mut v = Validation::new(Algorithm::RS256);
-        v.set_audience(&[audience]);
+        v.set_audience(audiences);
         v.set_issuer(&[&self.issuer]);
         v.set_required_spec_claims(&["exp", "iss", "aud"]);
         v.validate_nbf = true;
@@ -111,8 +122,10 @@ impl EntraVerifier {
         if c.oid.is_empty() {
             return Err("token has no object id".into());
         }
-        if !c.roles.iter().any(|r| r == required_role) {
-            return Err(format!("your account doesn't have the {required_role} role"));
+        if let Some(role) = required_role
+            && !c.roles.iter().any(|r| r == role)
+        {
+            return Err(format!("your account doesn't have the {role} role"));
         }
         Ok(Claims { oid: c.oid, upn: c.upn.or(c.preferred_username), roles: c.roles })
     }
@@ -202,6 +215,20 @@ mod tests {
         for (name, token) in cases {
             assert!(v.verify(&token, AUD, ROLE).await.is_err(), "{name} was accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn verify_for_takes_any_listed_audience_and_an_optional_role() {
+        let (uri, _) = jwks().await;
+        let v = EntraVerifier::new(ISSUER, &uri);
+        let bp = |aud: &str| with(json!({"aud": aud, "roles": null}));
+        for aud in ["bp-id", "api://bp-id"] {
+            let c = v.verify_for(&bp(aud), &["bp-id", "api://bp-id"], None).await.unwrap();
+            assert_eq!(c.oid, "oid-1");
+        }
+        assert!(v.verify_for(&bp("other"), &["bp-id", "api://bp-id"], None).await.is_err());
+        assert!(v.verify_for(&bp("bp-id"), &["bp-id"], Some(ROLE)).await.is_err(), "role still checked when asked");
+        assert!(v.verify_for(&with(json!({"oid": null, "aud": "bp-id"})), &["bp-id"], None).await.is_err());
     }
 
     #[tokio::test]

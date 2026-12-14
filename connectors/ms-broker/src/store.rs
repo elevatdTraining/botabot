@@ -1,9 +1,12 @@
-//! Mail links: one per person, kept as Kubernetes Secrets in the broker's own namespace.
+//! Microsoft 365 links: one per person, kept as Kubernetes Secrets in the broker's own namespace.
 //!
-//! The Secret is named `mail-link-<first 20 hex of sha256(oid)>` (the name doesn't reveal whose it
-//! is), labelled `botabot.dev/link: mail`, and holds the person's oid, UPN, refresh token and link
-//! time. The broker reaches the API server with its pod's service-account token (reread on each
-//! call; kubelet rotates it) and CA. Its Role allows only Secrets in its own namespace.
+//! The Secret is named `m365-link-<first 20 hex of sha256(oid)>` (the name doesn't reveal whose it
+//! is), labelled `botabot.dev/link: m365`, and holds the person's oid, UPN, refresh token (for the
+//! Agent ID blueprint, through the link app) and link time. Secrets from before Agent ID
+//! (`mail-link-*`) are never read: those people link again.
+//!
+//! The broker reaches the API server with its pod's service-account token (reread on each call;
+//! kubelet rotates it) and CA. Its Role allows only Secrets in its own namespace.
 //!
 //! Tainted sessions (D1) are Secrets too: `taint-<first 20 hex of sha256(session)>`, labelled
 //! `botabot.dev/taint: "true"`, with no data at all, so nothing of the session is kept.
@@ -20,7 +23,7 @@ use connector_core::Secret;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// One person's link to their mailbox.
+/// One person's Microsoft 365 link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     /// Entra object id: who this link belongs to.
@@ -55,7 +58,7 @@ pub fn taint_secret_name(session: &str) -> String {
 
 /// The Secret's name for a person: a hash, so the name reveals nothing about whose it is.
 pub fn secret_name(oid: &str) -> String {
-    format!("mail-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20])
+    format!("m365-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20])
 }
 
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -135,7 +138,7 @@ fn secret_body(link: &Link, namespace: &str) -> Value {
         "metadata": {
             "name": secret_name(&link.oid),
             "namespace": namespace,
-            "labels": { "botabot.dev/link": "mail", "app.kubernetes.io/managed-by": "ms-broker" },
+            "labels": { "botabot.dev/link": "m365", "app.kubernetes.io/managed-by": "ms-broker" },
         },
         "type": "Opaque",
         "data": {
@@ -150,9 +153,9 @@ fn secret_body(link: &Link, namespace: &str) -> Value {
 /// A link from a Secret's `data`, which must belong to `oid`.
 fn link_from(secret: &Value, oid: &str) -> anyhow::Result<Link> {
     let field = |k: &str| -> anyhow::Result<String> {
-        let v = secret["data"][k].as_str().ok_or_else(|| anyhow!("mail link has no {k}"))?;
-        let bytes = STANDARD.decode(v).map_err(|_| anyhow!("mail link's {k} is not base64"))?;
-        String::from_utf8(bytes).map_err(|_| anyhow!("mail link's {k} is not text"))
+        let v = secret["data"][k].as_str().ok_or_else(|| anyhow!("Microsoft 365 link has no {k}"))?;
+        let bytes = STANDARD.decode(v).map_err(|_| anyhow!("Microsoft 365 link's {k} is not base64"))?;
+        String::from_utf8(bytes).map_err(|_| anyhow!("Microsoft 365 link's {k} is not text"))
     };
     let link = Link {
         oid: field("oid")?,
@@ -161,10 +164,10 @@ fn link_from(secret: &Value, oid: &str) -> anyhow::Result<Link> {
         linked_at: field("linked_at").unwrap_or_default(),
     };
     if link.oid != oid {
-        bail!("the stored mail link belongs to someone else");
+        bail!("the stored Microsoft 365 link belongs to someone else");
     }
     if link.refresh_token.is_empty() {
-        bail!("the stored mail link has no refresh token");
+        bail!("the stored Microsoft 365 link has no refresh token");
     }
     Ok(link)
 }
@@ -175,10 +178,10 @@ impl LinkStore for KubeStore {
         match status {
             404 => Ok(None),
             200 => {
-                let secret: Value = serde_json::from_slice(&data).context("reading mail link")?;
+                let secret: Value = serde_json::from_slice(&data).context("reading Microsoft 365 link")?;
                 link_from(&secret, oid).map(Some)
             }
-            s => bail!("reading mail link: HTTP {s}"),
+            s => bail!("reading Microsoft 365 link: HTTP {s}"),
         }
     }
 
@@ -190,7 +193,7 @@ impl LinkStore for KubeStore {
             (status, _) = self.send(reqwest::Method::POST, &self.path(None), Some(&body)).await?;
         }
         if status >= 300 {
-            bail!("saving mail link: HTTP {status}");
+            bail!("saving Microsoft 365 link: HTTP {status}");
         }
         Ok(())
     }
@@ -198,7 +201,7 @@ impl LinkStore for KubeStore {
     async fn delete(&self, oid: &str) -> anyhow::Result<()> {
         let (status, _) = self.send(reqwest::Method::DELETE, &self.path(Some(&secret_name(oid))), None).await?;
         if status >= 300 && status != 404 {
-            bail!("deleting mail link: HTTP {status}");
+            bail!("deleting Microsoft 365 link: HTTP {status}");
         }
         Ok(())
     }
@@ -279,9 +282,9 @@ pub(crate) mod tests {
         let oid = "7d3c2a51-1111-2222-3333-444455556666";
         let name = secret_name(oid);
         assert_eq!(name, secret_name(oid), "not stable");
-        let want = format!("mail-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20]);
+        let want = format!("m365-link-{}", &hex::encode(Sha256::digest(oid.as_bytes()))[..20]);
         assert_eq!(name, want);
-        assert_eq!(name.len(), "mail-link-".len() + 20);
+        assert_eq!(name.len(), "m365-link-".len() + 20);
         assert!(!name.contains("7d3c2a51") && !name.contains(oid));
         assert_ne!(name, secret_name("another-oid"));
         // A valid Kubernetes object name: lowercase alphanumerics and '-'.
@@ -436,7 +439,7 @@ pub(crate) mod tests {
 
         // What's stored: the label, the name, base64 data, and no oid in the metadata.
         let stored = secrets.lock().unwrap().get(&secret_name("oid-a")).cloned().unwrap();
-        assert_eq!(stored["metadata"]["labels"]["botabot.dev/link"], "mail");
+        assert_eq!(stored["metadata"]["labels"]["botabot.dev/link"], "m365");
         assert_eq!(stored["type"], "Opaque");
         assert!(!stored["metadata"].to_string().contains("oid-a"));
         assert!(!stored.to_string().contains("rt-a2"), "refresh token not base64-encoded in data");
@@ -450,6 +453,13 @@ pub(crate) mod tests {
         s.delete("oid-a").await.unwrap();
         assert!(s.get("oid-a").await.unwrap().is_none());
         s.delete("oid-a").await.unwrap(); // 404 is fine
+
+        // A link from before Agent ID (`mail-link-*`) is never read: the person links again.
+        let mut old = stored.clone();
+        let old_name = format!("mail-link-{}", &hex::encode(Sha256::digest(b"oid-a"))[..20]);
+        old["metadata"]["name"] = json!(old_name);
+        secrets.lock().unwrap().insert(old_name, old);
+        assert!(s.get("oid-a").await.unwrap().is_none());
 
         let logged = testutil::log_lines();
         assert!(!logged.iter().any(|l| l.contains("rt-a2") || l.contains("kube-sa")), "a secret was logged");

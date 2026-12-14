@@ -1,22 +1,27 @@
-//! ext_authz for the `mail` gateway (`:8081`; any method and path).
+//! ext_authz, one listener per [`Purpose`]: `:8081` for the `mail` gateway, `:8082` for the
+//! `delegate` gateway (any method and path on each).
 //!
 //! The gateway forwards only the request's `Authorization`, which Substrate's egress set to the
-//! session's actor token. The broker finds whose session it is (kagent), takes that person's
-//! link, and answers 200 with `x-user-assertion: <mail-app access token>`, which the gateway then
-//! exchanges for a Graph `Mail.Read` token (OBO). Everything else is a denial the agent can act on:
+//! session's actor token. The broker finds whose session it is and which agent runs it (kagent),
+//! takes that person's link, and does the Agent ID exchange for that agent and the purpose's
+//! scope. It answers 200 with `authorization: Bearer <agent token>`, and for `delegate` also
+//! `x-botabot-caller: <namespace/agent>` and `x-botabot-session: <session>`. The person's own
+//! token never leaves the broker. Everything else is a denial the agent can act on:
 //!
 //! | case | answer |
 //! |---|---|
 //! | no actor token, or kagent doesn't accept it | 401 `no session identity on this request` |
 //! | the session wasn't created by a signed-in person | 403 |
-//! | the session's agent isn't one of the mail agents (`MAIL_AGENTS`) | 403 `agent <ns/name> may not read mail` |
-//! | the person hasn't linked mail | 403 `the person hasn't linked mail yet: ...` |
-//! | the link no longer works (`invalid_grant`) | 403 `your mail link has expired: ...` |
-//! | kagent, Entra or the store can't be reached | 502 |
+//! | the session's agent isn't one of the purpose's callers | 403 `<agent> may not use <purpose>` |
+//! | the person hasn't connected Microsoft 365 | 403 [`UNLINKED`] |
+//! | the link no longer works (`invalid_grant`) | 403 [`EXPIRED`] |
+//! | the agent has no identity or no permission grant (AADSTS65001) | 403 [`NOT_SET_UP`] |
+//! | kagent, Entra, IMDS or the store can't be reached | 502 |
 //!
-//! Access tokens are cached per person until 5 minutes before they expire. A refresh happens
+//! The person's token is cached per person until 5 minutes before it expires. A refresh happens
 //! under that person's slot lock, so concurrent calls make one refresh, and the rotated refresh
-//! token Entra returns is saved before anyone else can use the old one.
+//! token Entra returns is saved before anyone else can use the old one. Agent tokens are cached per
+//! (person, agent, scope) in [`crate::agentid`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,148 +35,177 @@ use connector_core::Secret;
 
 use crate::identity::{IdentityError, Owner};
 use crate::store::{Link, LinkStore};
-use crate::{Broker, Cached, MAIL_ROLE, TokenError, bearer, error_json};
+use crate::{Broker, Cached, PersonToken, Purpose, TokenError, bearer, error_json};
 
 pub const NO_ACTOR: &str = "no session identity on this request";
-pub const EXPIRED: &str = "your mail link has expired: link your mail again in Botabot";
+/// The app matches "hasn't connected Microsoft 365" to show its Connect card.
+pub const UNLINKED: &str =
+    "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot";
+pub const EXPIRED: &str =
+    "the person's Microsoft 365 connection has expired: ask them to choose Connect Microsoft 365 in Botabot again";
+pub const NOT_SET_UP: &str = "this agent isn't set up for Microsoft 365 yet; tell the lab's admin";
 
-/// The ext_authz listener's routes (`:8081`): every method and path.
-pub fn authz_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
-    Router::new().fallback(check::<S>).with_state(broker)
+/// The ext_authz listener's routes for `purpose`: every method and path.
+pub fn authz_router<S: LinkStore>(broker: Arc<Broker<S>>, purpose: Purpose) -> Router {
+    Router::new().fallback(check::<S>).with_state((broker, purpose))
 }
 
 /// Why a request gets no token.
 enum Denied {
     Unlinked,
     Expired,
-    NoRole(String),
+    NotSetUp,
     Down(String),
 }
 
-fn audit(o: Option<&Owner>, decision: &str, detail: &str) {
+fn audit(purpose: Purpose, o: Option<&Owner>, decision: &str, detail: &str) {
     let (person, session, agent) = match o {
         Some(o) => (o.creator.as_str(), o.session.as_str(), o.agent.as_str()),
         None => ("-", "-", "-"),
     };
     let detail = if detail.is_empty() { String::new() } else { format!(" detail={}", detail.escape_default()) };
-    log::info!("audit person={person} session={session} agent={agent} decision={decision}{detail}");
+    let p = purpose.name();
+    log::info!("audit purpose={p} person={person} session={session} agent={agent} decision={decision}{detail}");
 }
 
-async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {
+async fn check<S: LinkStore>(State((b, purpose)): State<(Arc<Broker<S>>, Purpose)>, headers: HeaderMap) -> Response {
     let Some(actor) = bearer(&headers) else {
-        audit(None, "deny-no-actor", "");
+        audit(purpose, None, "deny-no-actor", "");
         return error_json(StatusCode::UNAUTHORIZED, NO_ACTOR);
     };
     let owner = match b.identity.owner(actor).await {
         Ok(o) => o,
         Err(e @ (IdentityError::NoActor | IdentityError::Rejected(_))) => {
-            audit(None, "deny-no-actor", &e.to_string());
+            audit(purpose, None, "deny-no-actor", &e.to_string());
             return error_json(StatusCode::UNAUTHORIZED, NO_ACTOR);
         }
         Err(IdentityError::NotAPerson(m)) => {
-            audit(None, "deny-not-a-person", &m);
+            audit(purpose, None, "deny-not-a-person", &m);
             return error_json(
                 StatusCode::FORBIDDEN,
-                &format!("{m}: mail is read only for a person signed in to Botabot, in a session they started"),
+                &format!(
+                    "{m}: Microsoft 365 is used only for a person signed in to Botabot, in a session they started"
+                ),
             );
         }
         Err(IdentityError::Unreachable(m)) => {
-            audit(None, "error-kagent", &m);
-            return error_json(StatusCode::BAD_GATEWAY, "the mail broker couldn't reach kagent: try again shortly");
+            audit(purpose, None, "error-kagent", &m);
+            return error_json(
+                StatusCode::BAD_GATEWAY,
+                "the Microsoft 365 broker couldn't reach kagent: try again shortly",
+            );
         }
     };
-    // Checked before any token is minted: only the mail agents, which have no way to send data
-    // out, may read mail, whoever's session it is.
-    if !b.config().mail_agents.contains(&owner.agent) {
-        audit(Some(&owner), "deny-agent", "");
-        return error_json(StatusCode::FORBIDDEN, &format!("agent {} may not read mail", owner.agent));
+    // Checked before any token is minted: only the purpose's callers (for mail, the agents with
+    // no way to send data out) get a token, whoever's session it is.
+    if !purpose.callers(b.config()).contains(&owner.agent) {
+        audit(purpose, Some(&owner), "deny-agent", "");
+        return error_json(StatusCode::FORBIDDEN, &format!("{} may not use {}", owner.agent, purpose.name()));
     }
-    match token_for(&b, &owner.creator).await {
-        Ok((token, _)) => {
-            let Ok(mut value) = HeaderValue::from_str(token.expose_secret()) else {
-                audit(Some(&owner), "error-token", "Entra's token is not a valid header value");
-                return error_json(StatusCode::BAD_GATEWAY, "the mail broker got an unusable token from Entra");
-            };
-            value.set_sensitive(true);
-            audit(Some(&owner), "allow", "");
-            let mut resp = StatusCode::OK.into_response();
-            resp.headers_mut().insert("x-user-assertion", value);
-            resp
-        }
+    let token = match token_for(&b, &owner, purpose).await {
+        Ok(t) => t,
         Err(Denied::Unlinked) => {
-            audit(Some(&owner), "deny-unlinked", "");
-            error_json(
-                StatusCode::FORBIDDEN,
-                "the person hasn't linked mail yet: ask them to choose Connect mail in Botabot (the card in this conversation, or Settings → Mail)",
-            )
+            audit(purpose, Some(&owner), "deny-unlinked", "");
+            return error_json(StatusCode::FORBIDDEN, UNLINKED);
         }
         Err(Denied::Expired) => {
-            audit(Some(&owner), "deny-expired", "");
-            error_json(StatusCode::FORBIDDEN, EXPIRED)
+            audit(purpose, Some(&owner), "deny-expired", "");
+            return error_json(StatusCode::FORBIDDEN, EXPIRED);
         }
-        Err(Denied::NoRole(who)) => {
-            audit(Some(&owner), "deny-no-role", "");
-            error_json(
-                StatusCode::FORBIDDEN,
-                &format!("{who} may no longer read mail through Botabot (no {MAIL_ROLE} role): ask an admin"),
-            )
+        Err(Denied::NotSetUp) => {
+            audit(purpose, Some(&owner), "deny-not-set-up", "");
+            return error_json(StatusCode::FORBIDDEN, NOT_SET_UP);
         }
         Err(Denied::Down(m)) => {
-            audit(Some(&owner), "error-upstream", &m);
-            error_json(StatusCode::BAD_GATEWAY, "the mail broker couldn't get a mail token: try again shortly")
+            audit(purpose, Some(&owner), "error-upstream", &m);
+            return error_json(
+                StatusCode::BAD_GATEWAY,
+                "the Microsoft 365 broker couldn't get a token: try again shortly",
+            );
         }
+    };
+    let Ok(mut auth) = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret())) else {
+        audit(purpose, Some(&owner), "error-token", "Entra's token is not a valid header value");
+        return error_json(StatusCode::BAD_GATEWAY, "the Microsoft 365 broker got an unusable token from Entra");
+    };
+    auth.set_sensitive(true);
+    let mut resp = StatusCode::OK.into_response();
+    resp.headers_mut().insert(axum::http::header::AUTHORIZATION, auth);
+    if purpose == Purpose::Delegate {
+        let (Ok(caller), Ok(session)) = (HeaderValue::from_str(&owner.agent), HeaderValue::from_str(&owner.session))
+        else {
+            audit(purpose, Some(&owner), "error-session", "the agent or session name is not a valid header value");
+            return error_json(StatusCode::BAD_GATEWAY, "the Microsoft 365 broker got an unusable session from kagent");
+        };
+        resp.headers_mut().insert("x-botabot-caller", caller);
+        resp.headers_mut().insert("x-botabot-session", session);
     }
+    audit(purpose, Some(&owner), "allow", "");
+    resp
 }
 
-/// The person's current access token for the mail app: cached, or refreshed (once, however many
-/// calls are waiting). Only `oid`'s own link is ever read, and the token Entra returns must name
-/// `oid`, so one person's token never reaches another's session.
+/// The agent token for `owner`'s session: the person's token (cached, or refreshed once however
+/// many calls are waiting), then the Agent ID exchange for the session's agent and `purpose`.
 ///
 /// Runs in its own task: if the caller gives up (the gateway's ext_authz timeout drops this
 /// request), a refresh already sent to Entra still finishes and saves the rotated refresh token.
-async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str) -> Result<(Secret, String), Denied> {
-    let (b, oid) = (b.clone(), oid.to_string());
-    tokio::spawn(async move { cached_or_refreshed(&b, &oid).await })
-        .await
-        .unwrap_or_else(|e| Err(Denied::Down(format!("token task failed: {e}"))))
+async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, owner: &Owner, purpose: Purpose) -> Result<Secret, Denied> {
+    let (b, oid, agent) = (b.clone(), owner.creator.clone(), owner.agent.clone());
+    tokio::spawn(async move {
+        let person = person_token(&b, &oid).await?;
+        b.agent_token(&agent, &person, purpose).await.map_err(|e| match e {
+            TokenError::NotSetUp(_) => Denied::NotSetUp,
+            TokenError::Grant(_) | TokenError::Consent(_) => Denied::Expired,
+            TokenError::Refused(code) => Denied::Down(format!("Entra refused the agent token: {code}")),
+            TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(Denied::Down(format!("token task failed: {e}"))))
 }
 
-async fn cached_or_refreshed<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<(Secret, String), Denied> {
+/// The person's current token for the blueprint, from their own link only. The token Entra
+/// returns must name `oid`, and the oid it names travels with it ([`PersonToken`]), so one
+/// person's token never reaches another's session.
+async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonToken, Denied> {
     let slot = b.slot(oid);
     let mut cached = slot.lock().await;
     if let Some(c) = cached.as_ref()
         && Instant::now() < c.until
+        && c.person.oid == oid
     {
-        return Ok((c.token.clone(), c.upn.clone()));
+        return Ok(c.person.clone());
     }
     *cached = None;
     let link = b.store().get(oid).await.map_err(|e| Denied::Down(format!("store: {e:#}")))?.ok_or(Denied::Unlinked)?;
-    let scope = format!("{} offline_access", b.config().mail_scope);
+    if link.oid != oid {
+        return Err(Denied::Down("the stored link belongs to someone else".into()));
+    }
+    let scope = format!("{} offline_access", b.config().blueprint_scope());
     let reply = b
-        .token_request(&[
+        .link_token_request(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", link.refresh_token.expose_secret()),
             ("scope", &scope),
         ])
         .await
         .map_err(|e| match e {
-            TokenError::Grant(code) => {
-                log::info!("mail link for {oid} no longer works: Entra said {code}");
+            TokenError::Grant(code) | TokenError::Consent(code) => {
+                log::info!("the Microsoft 365 link for {oid} no longer works: Entra said {code}");
                 Denied::Expired
             }
-            TokenError::Refused(code) => Denied::Down(format!("Entra refused the refresh: {code}")),
+            TokenError::NotSetUp(m) | TokenError::Refused(m) => Denied::Down(format!("Entra refused the refresh: {m}")),
             TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
         })?;
-    let claims = match b.entra.verify(reply.access_token.expose_secret(), &b.config().mail_client_id, MAIL_ROLE).await {
-        Ok(c) => c,
-        Err(e) if e.contains(MAIL_ROLE) => return Err(Denied::NoRole(link.upn.clone())),
-        Err(e) => return Err(Denied::Down(format!("Entra's token didn't verify: {e}"))),
-    };
+    let claims = b
+        .verify_person_token(reply.access_token.expose_secret())
+        .await
+        .map_err(|e| Denied::Down(format!("Entra's token didn't verify: {e}")))?;
     if claims.oid != oid {
         log::error!("Entra returned a token for {} when refreshing {oid}'s link: refused", claims.oid);
         return Err(Denied::Down("Entra's token names someone else".into()));
     }
-    // Entra may rotate the refresh token (and may stop honouring the old one): save the new one
+    // Entra rotates the refresh token (and may stop honouring the old one): save the new one
     // before releasing the slot.
     if let Some(rt) = reply.refresh_token
         && rt != link.refresh_token
@@ -181,11 +215,10 @@ async fn cached_or_refreshed<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<(
             log::warn!("saving {oid}'s rotated refresh token failed (the old one is kept): {e:#}");
         }
     }
-    let token = reply.access_token;
+    let person = PersonToken { oid: claims.oid, token: reply.access_token };
     *cached = Some(Cached {
-        token: token.clone(),
-        upn: link.upn.clone(),
+        person: person.clone(),
         until: Instant::now() + reply.expires_in.saturating_sub(Duration::from_secs(300)),
     });
-    Ok((token, link.upn))
+    Ok(person)
 }

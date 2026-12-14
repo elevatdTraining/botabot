@@ -1,7 +1,9 @@
 //! Test helpers: a fake Entra tenant (its own RSA key, served as a JWKS like Entra's), token
 //! minting, local axum stubs, and a logger that captures every record.
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -10,6 +12,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub const KID: &str = "test-key";
 pub const ISSUER: &str = "https://login.example/tenant-1/v2.0";
@@ -178,31 +181,54 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
     .await
 }
 
-/// A fake Entra token endpoint for the Agent ID exchange, and a fake IMDS. Every token it issues
-/// is unique and recorded, every request it sees is kept (in order).
+/// A fake Entra tenant for the whole Microsoft 365 flow: its JWKS (`/keys`), its token endpoint
+/// (`/{tenant}/oauth2/v2.0/token`: the link app's code redemption and refresh, the blueprint's
+/// T1, the agent identities' OBO) and a fake IMDS (`/metadata/identity/oauth2/token`), all on one
+/// base URL. Every token it issues is unique and recorded; every request it sees is kept.
 #[derive(Default)]
-pub struct FakeAgentEntra {
+pub struct FakeEntra {
     /// The forms the token endpoint received, in order.
-    pub requests: Mutex<Vec<std::collections::HashMap<String, String>>>,
+    pub requests: Mutex<Vec<HashMap<String, String>>>,
     /// T1 -> the agent identity it was issued for (`fmi_path`).
-    pub t1s: Mutex<std::collections::HashMap<String, String>>,
+    pub t1s: Mutex<HashMap<String, String>>,
     /// IMDS tokens issued.
     pub imds: Mutex<Vec<String>>,
+    /// When set, IMDS answers with this status and no token.
+    pub imds_status: Mutex<Option<u16>>,
     /// Agent identities with no delegated permission grant: their OBO fails with AADSTS65001.
-    pub no_consent: Mutex<std::collections::HashSet<String>>,
-    /// Every secret that passed through (IMDS tokens, T1s, OBO tokens).
+    pub no_consent: Mutex<HashSet<String>>,
+    /// code -> who signs in, the link's PKCE challenge, the audience of the token it redeems for.
+    pub codes: Mutex<HashMap<String, Code>>,
+    /// refresh token -> oid
+    pub refresh: Mutex<HashMap<String, String>>,
+    pub revoked: Mutex<HashSet<String>>,
+    pub refresh_calls: AtomicUsize,
+    /// The refresh token each refresh call used.
+    pub used: Mutex<Vec<String>>,
+    /// The person's token for the blueprint -> their oid.
+    pub users: Mutex<HashMap<String, String>>,
+    /// OBO token -> (agent identity, oid, scope).
+    pub obos: Mutex<HashMap<String, (String, String, String)>>,
+    /// The token endpoint answers 503.
+    pub down: AtomicBool,
+    /// Everything secret that passed through: tokens, codes, refresh tokens, verifiers.
     pub secrets: Mutex<Vec<String>>,
+    n: AtomicUsize,
 }
+
+/// An auth code: who signs in, the link's PKCE challenge, the audience of the token it gives.
+pub type Code = (String, String, String);
 
 pub const BLUEPRINT: &str = "blueprint-app-id";
 pub const UAMI: &str = "uami-client-id";
+pub const LINK_APP: &str = "link-app-id";
+pub const CALLBACK: &str = "https://lab.example/link/m365/callback";
 pub const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
-impl FakeAgentEntra {
+impl FakeEntra {
     fn issue(&self, prefix: &str) -> String {
-        let mut s = self.secrets.lock().unwrap();
-        let t = format!("{prefix}-{}-{}", s.len(), now());
-        s.push(t.clone());
+        let t = format!("{prefix}-{}-{}", self.n.fetch_add(1, Ordering::SeqCst), now());
+        self.secrets.lock().unwrap().push(t.clone());
         t
     }
 
@@ -210,16 +236,149 @@ impl FakeAgentEntra {
     pub fn grants(&self) -> Vec<String> {
         self.requests.lock().unwrap().iter().map(|f| f.get("grant_type").cloned().unwrap_or_default()).collect()
     }
+
+    /// What a redemption or refresh returns for `oid`: their token (audience `aud`) and a new
+    /// refresh token.
+    pub fn mint(&self, oid: &str, aud: &str) -> (String, String) {
+        let n = self.n.fetch_add(1, Ordering::SeqCst);
+        let access = jwt(json!({
+            "aud": aud, "oid": oid, "upn": format!("{oid}@example.com"), "azp": LINK_APP,
+            "scp": "access_as_user", "n": n,
+        }));
+        let rt = format!("rt-{oid}-{n}");
+        self.refresh.lock().unwrap().insert(rt.clone(), oid.to_string());
+        self.users.lock().unwrap().insert(access.clone(), oid.to_string());
+        self.secrets.lock().unwrap().extend([access.clone(), rt.clone()]);
+        (access, rt)
+    }
+
+    /// A refresh token for `oid`, as an earlier link would have left.
+    pub fn seed(&self, oid: &str) -> String {
+        self.mint(oid, BLUEPRINT).1
+    }
+
+    /// Who an OBO token was issued to: (agent identity, oid, scope).
+    pub fn obo(&self, token: &str) -> Option<(String, String, String)> {
+        self.obos.lock().unwrap().get(token).cloned()
+    }
 }
 
-/// Serves the fake tenant's token endpoint at `/{tenant}/oauth2/v2.0/token` and IMDS at
-/// `/metadata/identity/oauth2/token`, both on one base URL. User tokens are `user-<oid>`; an OBO
-/// token is `obo-<n>-…` and recorded as issued for (agent identity, oid, scope) in `requests`.
-pub async fn fake_agent_entra(tenant: &str) -> (String, std::sync::Arc<FakeAgentEntra>) {
+type Reply = (axum::http::StatusCode, axum::Json<Value>);
+
+fn bad(e: &str, code: u32) -> Reply {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        axum::Json(json!({"error": e, "error_description": format!("AADSTS{code}: no"), "error_codes": [code]})),
+    )
+}
+
+fn ok(access: &str, refresh: Option<&str>) -> Reply {
+    let mut body = json!({"access_token": access, "expires_in": 3599, "token_type": "Bearer"});
+    if let Some(rt) = refresh {
+        body["refresh_token"] = json!(rt);
+    }
+    (axum::http::StatusCode::OK, axum::Json(body))
+}
+
+async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Reply {
+    fake.requests.lock().unwrap().push(form.clone());
+    if fake.down.load(Ordering::SeqCst) {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": "temporarily_unavailable"})));
+    }
+    let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+    if get("client_assertion_type") != JWT_BEARER || form.contains_key("client_secret") {
+        return bad("invalid_client", 7000216);
+    }
+    let imds_assertion = fake.imds.lock().unwrap().iter().any(|t| t == get("client_assertion"));
+    let link_scope = format!("api://{BLUEPRINT}/access_as_user offline_access");
+    match get("grant_type") {
+        "authorization_code" => {
+            if get("client_id") != LINK_APP || !imds_assertion {
+                return bad("invalid_client", 700016);
+            }
+            if get("redirect_uri") != CALLBACK || get("scope") != format!("{link_scope} openid") {
+                return bad("invalid_request", 50011);
+            }
+            let Some((oid, challenge, aud)) = fake.codes.lock().unwrap().remove(get("code")) else {
+                return bad("invalid_grant", 70008);
+            };
+            let verifier = get("code_verifier").to_string();
+            fake.secrets.lock().unwrap().push(verifier.clone());
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge {
+                return bad("invalid_grant", 501481);
+            }
+            let (access, rt) = fake.mint(&oid, &aud);
+            ok(&access, Some(&rt))
+        }
+        "refresh_token" => {
+            if get("client_id") != LINK_APP || !imds_assertion {
+                return bad("invalid_client", 700016);
+            }
+            fake.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if get("scope") != link_scope {
+                return bad("invalid_request", 70011);
+            }
+            let rt = get("refresh_token").to_string();
+            fake.used.lock().unwrap().push(rt.clone());
+            // Slow enough that concurrent callers overlap.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if fake.revoked.lock().unwrap().contains(&rt) {
+                return bad("invalid_grant", 700082);
+            }
+            let Some(oid) = fake.refresh.lock().unwrap().get(&rt).cloned() else {
+                return bad("invalid_grant", 9002313);
+            };
+            // Entra rotates the refresh token.
+            let (access, new_rt) = fake.mint(&oid, BLUEPRINT);
+            ok(&access, Some(&new_rt))
+        }
+        "client_credentials" => {
+            if get("client_id") != BLUEPRINT
+                || get("scope") != "api://AzureADTokenExchange/.default"
+                || !imds_assertion
+                || get("fmi_path").is_empty()
+            {
+                return bad("invalid_client", 700027);
+            }
+            let t1 = fake.issue("t1");
+            fake.t1s.lock().unwrap().insert(t1.clone(), get("fmi_path").to_string());
+            ok(&t1, None)
+        }
+        "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
+            // Slow enough that concurrent callers overlap.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let agent = get("client_id");
+            if fake.t1s.lock().unwrap().get(get("client_assertion")).map(String::as_str) != Some(agent) {
+                return bad("invalid_client", 700024);
+            }
+            // The person's token: one this tenant issued, or `user-<oid>` (unit tests).
+            let assertion = get("assertion");
+            let oid = fake
+                .users
+                .lock()
+                .unwrap()
+                .get(assertion)
+                .cloned()
+                .or_else(|| assertion.strip_prefix("user-").map(String::from));
+            let Some(oid) = oid.filter(|_| get("requested_token_use") == "on_behalf_of" && !get("scope").is_empty())
+            else {
+                return bad("invalid_request", 50027);
+            };
+            if fake.no_consent.lock().unwrap().contains(agent) {
+                return bad("invalid_grant", 65001);
+            }
+            let t = fake.issue(&format!("obo-{agent}-user-{oid}"));
+            fake.obos.lock().unwrap().insert(t.clone(), (agent.to_string(), oid, get("scope").to_string()));
+            ok(&t, None)
+        }
+        _ => bad("unsupported_grant_type", 70003),
+    }
+}
+
+/// Serves [`FakeEntra`] for `tenant_id`; returns its base URL (also the IMDS URL).
+pub async fn fake_entra(tenant_id: &str) -> (String, Arc<FakeEntra>) {
     use axum::http::{HeaderMap, StatusCode};
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    let fake = Arc::new(FakeAgentEntra::default());
+    let fake = Arc::new(FakeEntra::default());
     let imds = {
         let fake = fake.clone();
         move |headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
@@ -229,9 +388,12 @@ pub async fn fake_agent_entra(tenant: &str) -> (String, std::sync::Arc<FakeAgent
                 assert_eq!(q.get("api-version").map(String::as_str), Some("2018-02-01"));
                 assert_eq!(q.get("resource").map(String::as_str), Some("api://AzureADTokenExchange"));
                 assert_eq!(q.get("client_id").map(String::as_str), Some(UAMI));
+                if let Some(s) = *fake.imds_status.lock().unwrap() {
+                    return (StatusCode::from_u16(s).unwrap(), axum::Json(json!({"error": "unavailable"})));
+                }
                 let t = fake.issue("imds");
                 fake.imds.lock().unwrap().push(t.clone());
-                axum::Json(json!({"access_token": t, "expires_in": "86399", "token_type": "Bearer"}))
+                (StatusCode::OK, axum::Json(json!({"access_token": t, "expires_in": "86399", "token_type": "Bearer"})))
             }
         }
     };
@@ -239,65 +401,12 @@ pub async fn fake_agent_entra(tenant: &str) -> (String, std::sync::Arc<FakeAgent
         let fake = fake.clone();
         move |axum::Form(form): axum::Form<HashMap<String, String>>| {
             let fake = fake.clone();
-            async move {
-                fake.requests.lock().unwrap().push(form.clone());
-                let bad = |e: &str, code: u32| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        axum::Json(
-                            json!({"error": e, "error_description": format!("AADSTS{code}: no"), "error_codes": [code]}),
-                        ),
-                    )
-                };
-                let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
-                if get("client_assertion_type") != JWT_BEARER || form.contains_key("client_secret") {
-                    return bad("invalid_client", 7000216);
-                }
-                match get("grant_type") {
-                    "client_credentials" => {
-                        if get("client_id") != BLUEPRINT
-                            || get("scope") != "api://AzureADTokenExchange/.default"
-                            || !fake.imds.lock().unwrap().iter().any(|t| t == get("client_assertion"))
-                            || get("fmi_path").is_empty()
-                        {
-                            return bad("invalid_client", 700027);
-                        }
-                        let t1 = fake.issue("t1");
-                        fake.t1s.lock().unwrap().insert(t1.clone(), get("fmi_path").to_string());
-                        (
-                            StatusCode::OK,
-                            axum::Json(json!({"access_token": t1, "expires_in": 3599, "token_type": "Bearer"})),
-                        )
-                    }
-                    "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
-                        // Slow enough that concurrent callers overlap.
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        let agent = get("client_id");
-                        if fake.t1s.lock().unwrap().get(get("client_assertion")).map(String::as_str) != Some(agent) {
-                            return bad("invalid_client", 700024);
-                        }
-                        if get("requested_token_use") != "on_behalf_of"
-                            || !get("assertion").starts_with("user-")
-                            || get("scope").is_empty()
-                        {
-                            return bad("invalid_request", 50027);
-                        }
-                        if fake.no_consent.lock().unwrap().contains(agent) {
-                            return bad("invalid_grant", 65001);
-                        }
-                        let t = fake.issue(&format!("obo-{agent}-{}", get("assertion")));
-                        (
-                            StatusCode::OK,
-                            axum::Json(json!({"access_token": t, "expires_in": 3599, "token_type": "Bearer"})),
-                        )
-                    }
-                    _ => bad("unsupported_grant_type", 70003),
-                }
-            }
+            async move { token_endpoint(&fake, form).await }
         }
     };
     let app = axum::Router::new()
+        .route("/keys", axum::routing::get(|| async { axum::Json(tenant().jwks.clone()) }))
         .route("/metadata/identity/oauth2/token", axum::routing::get(imds))
-        .route(&format!("/{tenant}/oauth2/v2.0/token"), axum::routing::post(token));
+        .route(&format!("/{tenant_id}/oauth2/v2.0/token"), axum::routing::post(token));
     (spawn(app).await, fake)
 }

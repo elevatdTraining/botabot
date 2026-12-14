@@ -1,11 +1,13 @@
 //! ms-broker's listeners: `:8080` for linking and confirmations (through the `kagent` gateway),
-//! `:8081` for the `mail` gateway's ext_authz, `:8083` for the internal taint API (`delegate-mcp`,
-//! `git-broker`) and `:8084` for the tools gateway's ext_authz. See `README.md` for the environment.
+//! `:8081` for the `mail` gateway's ext_authz, `:8082` for the `delegate` gateway's ext_authz,
+//! `:8083` for the internal taint API (`delegate-mcp`, `git-broker`) and `:8084` for the tools
+//! gateway's ext_authz. See `README.md` for the environment.
 
 use anyhow::Context;
 use connector_core::serve::{init_logging, serve};
 use ms_broker::{
-    Broker, Config, EntraVerifier, Identity, KubeStore, authz_router, link_router, taint_router, tools_authz_router,
+    Broker, Config, EntraVerifier, Identity, KubeStore, Purpose, authz_router, link_router, taint_router,
+    tools_authz_router,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -44,11 +46,17 @@ async fn main() -> anyhow::Result<()> {
             r
         }
     };
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, c, d, e) = tokio::join!(
         run("ms-broker link", "LINK_ADDR", "0.0.0.0:8080", link_router(broker.clone())),
-        run("ms-broker ext_authz", "AUTHZ_ADDR", "0.0.0.0:8081", authz_router(broker.clone())),
+        run("ms-broker mail ext_authz", "AUTHZ_ADDR", "0.0.0.0:8081", authz_router(broker.clone(), Purpose::Mail)),
+        run(
+            "ms-broker delegate ext_authz",
+            "DELEGATE_AUTHZ_ADDR",
+            "0.0.0.0:8082",
+            authz_router(broker.clone(), Purpose::Delegate)
+        ),
         run("ms-broker taint", "TAINT_ADDR", "0.0.0.0:8083", taint_router(broker.clone())),
         run("ms-broker tools ext_authz", "TOOLS_AUTHZ_ADDR", "0.0.0.0:8084", tools_authz_router(broker)),
     );
-    a.and(b).and(c).and(d)
+    a.and(b).and(c).and(d).and(e)
 }
