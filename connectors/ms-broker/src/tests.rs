@@ -1218,3 +1218,20 @@ async fn git_check_push_needs_confirmation() {
     let r = lab.taint_api("/taint/check", json!({"actor_token": actor("nobody"), "op": push, "summary": ""})).await;
     assert_eq!(r.json()["allow"], false, "{}", r.body);
 }
+
+#[tokio::test]
+async fn one_approval_never_passes_a_call_twice_in_a_batch() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let x = rpc("web_search_exa", json!({"query": "x"}));
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "x"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    let twice = json!([x.clone(), x]).to_string();
+    let r = lab.tools(Some(&actor("assist")), twice).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], format!("{CONFIRM}web_search_exa {{\"query\":\"x\"}}"));
+    // The approval wasn't spent on the refused batch: the single call still passes, once.
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "x"})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "x"})).await.status, StatusCode::FORBIDDEN);
+}

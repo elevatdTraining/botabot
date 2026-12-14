@@ -122,11 +122,19 @@ impl Taints {
     }
 
     /// Spends one approval for each of `calls` if every one has one; otherwise spends none.
-    /// Returns the calls without an approval.
+    /// Returns the calls without an approval. An approval is for one call: a call that appears
+    /// more than once in `calls` counts as missing, so one Allow never passes two copies.
     pub(crate) fn take_approvals<'c>(&self, calls: &'c [Call], now: Instant) -> Vec<&'c Call> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
-        let missing: Vec<&Call> = calls.iter().filter(|c| !st.approved.contains_key(&c.fingerprint)).collect();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for c in calls {
+            *seen.entry(c.fingerprint.as_str()).or_default() += 1;
+        }
+        let missing: Vec<&Call> = calls
+            .iter()
+            .filter(|c| seen[c.fingerprint.as_str()] > 1 || !st.approved.contains_key(&c.fingerprint))
+            .collect();
         if missing.is_empty() {
             for c in calls {
                 st.approved.remove(&c.fingerprint);
