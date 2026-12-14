@@ -159,8 +159,10 @@ resource "msgraph_update_resource" "blueprint_preauth" {
     api = {
       requestedAccessTokenVersion = 2
       oauth2PermissionScopes      = local.blueprint_scopes
+      # Sorted: Graph returns preAuthorizedApplications ordered by appId, so any other order
+      # shows up as a permanent diff in every plan.
       preAuthorizedApplications = [
-        for app in [azuread_application.botabot.client_id, local.azure_cli_app_id] : {
+        for app in sort([azuread_application.botabot.client_id, local.azure_cli_app_id]) : {
           appId                  = app
           delegatedPermissionIds = [random_uuid.blueprint_scope.result]
         }
