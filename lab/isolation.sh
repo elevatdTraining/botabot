@@ -66,6 +66,9 @@ polygon_other() { polygon_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","
 p polygon_tool_list polygon_list
 p polygon_tool_call polygon_call
 p polygon_other_tool polygon_other
+# A ticker is part of the URL path: "../" must not reach an endpoint the gateway withholds.
+polygon_escape() { polygon_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"polygon_ticker_details","arguments":{"ticker":"../../../v1/marketstatus/now"}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
+p polygon_escape polygon_escape
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
 # Every tool the gateway exposes that is NOT a get_/list_ read. The read prefixes admit only reads
 # (Linear names every mutation save_/create_/delete_/retire_/restore_/share_/mark_/prepare_), so
@@ -94,7 +97,7 @@ echo "running the probe in a live sandbox (agent kagent/probe, as the signed-in 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 BOTABOT_LIVE_KAGENT=$KAGENT BOTABOT_LIVE_AGENT=kagent/probe BOTABOT_LIVE_PROMPT=$prompt \
-  cargo test -q -- --ignored live_prompt --exact backend::kagent::tests::live_prompt --nocapture >"$log" 2>&1 || {
+  cargo test -q --features runtime-shaders -- --ignored live_prompt --exact backend::kagent::tests::live_prompt --nocapture >"$log" 2>&1 || {
   echo "the probe run failed:"; tail -20 "$log"; exit 1; }
 out=$(sed -n '/^REPLY-BEGIN$/,/^REPLY-END$/p' "$log")
 
@@ -158,6 +161,7 @@ check exa_tool_list     is:web_fetch_exa,web_search_exa "Exa: only the two allow
 check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news "Polygon: only the four allowed tools"
 check polygon_tool_call has:close    "Polygon: previous close returns data"
 check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
+check polygon_escape    has:"invalid ticker" "Polygon: ../ in a ticker refused"
 check linear_tool_write is:extract_images,save_comment,save_issue,search_documentation "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polygon_mcp::{
-    DailyBarsArgs, Shaped, TickerArgs, TickerNewsArgs, ToolCall, auth_header, build_request, parse_body,
+    DailyBarsArgs, Shaped, TickerArgs, TickerNewsArgs, ToolCall, auth_header, build_request, parse_body, validate,
     shape_response,
 };
 use rmcp::handler::server::wrapper::Parameters;
@@ -32,6 +32,9 @@ impl Polygon {
     /// One tool call: build the request, add the Bearer key, call Polygon, shape the reply. Every
     /// outcome, errors included, is an ordinary tool result carrying JSON text (as in Python).
     async fn call(&self, call: ToolCall) -> CallToolResult {
+        if let Err(error) = validate(&call) {
+            return result(&Shaped::Error { error });
+        }
         let req = build_request(&call, &self.base_url);
         let (name, value) = auth_header(&self.key);
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).expect("static method");
@@ -47,11 +50,15 @@ impl Polygon {
                 }
             }
         };
-        // Serialized straight from `Shaped` (not via `Value`, whose map would sort the keys), so
-        // the text keeps polygon.py's key order, indented by 2 as the Python server does.
-        let text = serde_json::to_string_pretty(&shaped).expect("shaped responses serialize");
-        CallToolResult::success(vec![ContentBlock::text(text)])
+        result(&shaped)
     }
+}
+
+/// Serialized straight from `Shaped` (not via `Value`, whose map would sort the keys), so the
+/// text keeps polygon.py's key order, indented by 2 as the Python server does.
+fn result(shaped: &Shaped) -> CallToolResult {
+    let text = serde_json::to_string_pretty(shaped).expect("shaped responses serialize");
+    CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
 #[tool_router]

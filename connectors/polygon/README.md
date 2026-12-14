@@ -22,7 +22,7 @@ Environment: `POLYGON_API_KEY` (trimmed; empty means every call returns Polygon'
 
 Parity against the Python goldens (on a host with Docker, from the repo root):
 
-    connectors/polygon/parity/run.sh botabot/polygon-mcp:0.2 > rust.json
+    connectors/polygon/parity/run.sh botabot/polygon-mcp:0.3 > rust.json
     diff <(jq -S . connectors/polygon/parity/python.json) <(jq -S . rust.json)
 
 ## Build and load (on the lab VM)
@@ -30,4 +30,4 @@ Parity against the Python goldens (on a host with Docker, from the repo root):
 The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to the files the build needs.
 
-    docker build -f connectors/polygon/Dockerfile -t botabot/polygon-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.2
+    docker build -f connectors/polygon/Dockerfile -t botabot/polygon-mcp:0.3 . && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.3

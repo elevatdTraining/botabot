@@ -68,6 +68,36 @@ pub fn auth_header(key: &str) -> (&'static str, String) {
     ("Authorization", format!("Bearer {}", key.trim()))
 }
 
+/// Refuses arguments that could change which Polygon endpoint is called. Tickers and dates are
+/// spliced into the URL path, so "../" in one would reach other endpoints, including the market
+/// status the gateway withholds. (The Python server had the same hole.) Tickers: letters,
+/// digits, `.`, `-` and `:` (`BRK.A`, `X:BTCUSD`, option symbols), never `..`, at most 32
+/// characters. Dates: `YYYY-MM-DD`.
+pub fn validate(call: &ToolCall) -> Result<(), String> {
+    fn ticker(t: &str) -> Result<(), String> {
+        let chars_ok = t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+        if t.is_empty() || t.len() > 32 || !chars_ok || t.contains("..") {
+            return Err(format!("invalid ticker {t:?}: use a symbol like AAPL, BRK.A or X:BTCUSD"));
+        }
+        Ok(())
+    }
+    fn date(d: &str) -> Result<(), String> {
+        let b = d.as_bytes();
+        let shape_ok = b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+        if !shape_ok {
+            return Err(format!("invalid date {d:?}: use YYYY-MM-DD"));
+        }
+        Ok(())
+    }
+    match call {
+        ToolCall::DailyBars { ticker: t, from, to } => ticker(t).and(date(from)).and(date(to)),
+        ToolCall::PreviousClose { ticker: t } | ToolCall::TickerDetails { ticker: t } => ticker(t),
+        ToolCall::TickerNews { ticker: t, .. } => ticker(t),
+        ToolCall::MarketStatus => Ok(()),
+    }
+}
+
 pub fn build_request(call: &ToolCall, base_url: &str) -> PolygonRequest {
     let get = |url: String, query: Vec<(&'static str, String)>| PolygonRequest { method: "GET", url, query };
     match call {
@@ -307,6 +337,32 @@ fn lenient_int<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn validate_accepts_real_tickers_and_dates() {
+        for t in ["AAPL", "BRK.A", "brk-b", "X:BTCUSD", "O:SPY251219C00650000", "I:SPX"] {
+            assert_eq!(validate(&ToolCall::PreviousClose { ticker: t.into() }), Ok(()), "{t}");
+        }
+        let bars = ToolCall::DailyBars { ticker: "AAPL".into(), from: "2026-06-01".into(), to: "2026-06-30".into() };
+        assert_eq!(validate(&bars), Ok(()));
+        assert_eq!(validate(&ToolCall::MarketStatus), Ok(()));
+    }
+
+    #[test]
+    fn validate_refuses_path_escapes() {
+        // A ticker or date is spliced into the URL path: "../" would reach other Polygon
+        // endpoints, including the market status the gateway withholds.
+        for t in ["../../v1/marketstatus/now#", "AAPL/prev", "..", "A..B", "", "AA PL", "%2e%2e", "AAPL?x=1", &"A".repeat(33)] {
+            assert!(validate(&ToolCall::TickerDetails { ticker: t.into() }).is_err(), "{t:?}");
+            assert!(validate(&ToolCall::TickerNews { ticker: t.into(), limit: 5 }).is_err(), "{t:?}");
+        }
+        for d in ["2026-06-01/../../../v1/marketstatus/now", "2026-6-1", "yesterday", ""] {
+            let from_bad = ToolCall::DailyBars { ticker: "AAPL".into(), from: d.into(), to: "2026-06-30".into() };
+            let to_bad = ToolCall::DailyBars { ticker: "AAPL".into(), from: "2026-06-01".into(), to: d.into() };
+            assert!(validate(&from_bad).is_err(), "{d:?}");
+            assert!(validate(&to_bad).is_err(), "{d:?}");
+        }
+    }
 
     const BASE: &str = "https://api.polygon.io";
 
