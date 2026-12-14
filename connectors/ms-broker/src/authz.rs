@@ -119,7 +119,17 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap
 /// The person's current access token for the mail app: cached, or refreshed (once, however many
 /// calls are waiting). Only `oid`'s own link is ever read, and the token Entra returns must name
 /// `oid`, so one person's token never reaches another's session.
-async fn token_for<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<(Secret, String), Denied> {
+///
+/// Runs in its own task: if the caller gives up (the gateway's ext_authz timeout drops this
+/// request), a refresh already sent to Entra still finishes and saves the rotated refresh token.
+async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str) -> Result<(Secret, String), Denied> {
+    let (b, oid) = (b.clone(), oid.to_string());
+    tokio::spawn(async move { cached_or_refreshed(&b, &oid).await })
+        .await
+        .unwrap_or_else(|e| Err(Denied::Down(format!("token task failed: {e}"))))
+}
+
+async fn cached_or_refreshed<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<(Secret, String), Denied> {
     let slot = b.slot(oid);
     let mut cached = slot.lock().await;
     if let Some(c) = cached.as_ref()

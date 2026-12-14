@@ -493,6 +493,25 @@ async fn authz_concurrent_refresh_is_single_flight() {
     assert_eq!(stored.linked_at, "2026-12-14T00:00:00Z", "rotation keeps the link's other fields");
 }
 
+#[tokio::test]
+async fn authz_refresh_survives_a_cancelled_call() {
+    let lab = lab().await;
+    let old_rt = lab.linked("oid-a").await;
+    // Warm the session lookup, so the call below is in Entra's 100 ms refresh when it's dropped.
+    lab.broker.identity.owner(&actor("a")).await.unwrap();
+    // The gateway gives up on ext_authz (its timeout) while Entra is still answering.
+    let r = tokio::time::timeout(Duration::from_millis(40), lab.authz(Some(&actor("a")))).await;
+    assert!(r.is_err(), "the fake Entra takes 100 ms to answer");
+    // The refresh still finishes, and the rotated refresh token is saved.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let stored = lab.broker.store().get("oid-a").await.unwrap().unwrap();
+    assert_ne!(stored.refresh_token.expose_secret(), old_rt, "rotated refresh token lost");
+    assert!(lab.entra.refresh.lock().unwrap().contains_key(stored.refresh_token.expose_secret()));
+    // And its access token is cached for the next call.
+    assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
+    assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
 async fn futures_join<T: Send + 'static>(handles: impl Iterator<Item = tokio::task::JoinHandle<T>>) -> Vec<T> {
     let mut out = Vec::new();
     for h in handles.collect::<Vec<_>>() {
@@ -547,14 +566,18 @@ async fn logs_never_contain_tokens() {
     let q = lab.start("oid-a").await;
     let code = lab.sign_in(&q, "oid-a", &["Botabot.Mail"]);
     assert_eq!(lab.callback(&code, &q["state"]).await.status, StatusCode::OK);
-    let rt_b = lab.linked("oid-b").await;
+    lab.linked("oid-b").await;
     assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
     assert_eq!(lab.authz(Some(&actor("b"))).await.status, StatusCode::OK);
     assert_eq!(lab.authz(Some(&actor("c"))).await.status, StatusCode::FORBIDDEN);
     let wrong = lab.start("oid-a").await;
     let other = lab.sign_in(&wrong, "oid-b", &["Botabot.Mail"]);
     assert_eq!(lab.callback(&other, &wrong["state"]).await.status, StatusCode::FORBIDDEN);
-    lab.entra.revoked.lock().unwrap().insert(rt_b.clone());
+    // A link that stops working (invalid_grant) is logged too.
+    let rt_c = lab.linked("oid-c").await;
+    lab.entra.revoked.lock().unwrap().insert(rt_c.clone());
+    let r = lab.authz(Some(&actor("c"))).await;
+    assert_eq!(r.json(), json!({"error": crate::authz::EXPIRED}));
     lab.link("POST", "/mail/unlink", Some(&botabot("oid-a"))).await;
     let stored_b = lab.broker.store().get("oid-b").await.unwrap().unwrap();
     lab.link("POST", "/mail/unlink", Some(&botabot("oid-b"))).await;
