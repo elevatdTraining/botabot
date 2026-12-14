@@ -67,6 +67,8 @@ locals {
 # Blueprint and blueprint principal (script)
 # ---------------------------------------------------------------------------
 
+# Owners and sponsors are set only when the script creates an object: changing local.owners
+# later updates this input but does not re-run the script or change existing objects.
 resource "terraform_data" "blueprint" {
   triggers_replace = [local.blueprint_name]
   # Destroy-time provisioners may only use self, so everything they need is in input.
@@ -95,8 +97,9 @@ resource "terraform_data" "blueprint" {
   }
 }
 
+# The typed collection, the same one agentid.sh looks up (so a plain app can never match).
 data "msgraph_resource" "blueprint" {
-  url = "applications"
+  url = "applications/microsoft.graph.agentIdentityBlueprint"
   query_parameters = {
     "$filter" = ["displayName eq '${local.blueprint_name}'"]
   }
@@ -152,6 +155,7 @@ resource "msgraph_update_resource" "blueprint_api" {
 # Agent identities (script) and their permission grants
 # ---------------------------------------------------------------------------
 
+# Sponsors, as for the blueprint, are set only at creation.
 resource "terraform_data" "agent" {
   for_each         = local.agent_identities
   triggers_replace = ["${var.prefix}-${each.key}"]
