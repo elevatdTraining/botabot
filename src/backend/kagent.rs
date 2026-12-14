@@ -844,7 +844,7 @@ mod tests {
         let entries = crate::history::entries_from_events(replay_tasks(tasks), 100);
         use crate::session::Entry;
         assert!(matches!(&entries[0], Entry::User(t) if t == "first"));
-        assert!(matches!(&entries[1], Entry::Tool { name, result: Some((false, r)), .. } if name == "Bash" && r == "fizzbuzz.py"));
+        assert!(matches!(&entries[1], Entry::Tool { name, result: Some((false, r)), .. } if name == "Running a command" && r == "fizzbuzz.py"));
         assert!(matches!(&entries[2], Entry::Assistant(t) if t == "Found it."));
         assert!(matches!(&entries[3], Entry::User(t) if t == "second"));
         assert!(matches!(&entries[4], Entry::Notice(t) if t == "task failed"));
@@ -872,7 +872,7 @@ mod tests {
         let entries = crate::history::entries_from_events(replay_tasks(tasks), 100);
         use crate::session::Entry;
         assert!(matches!(&entries[0], Entry::User(t) if t == "build it"));
-        assert!(entries.iter().any(|e| matches!(e, Entry::Tool { name, .. } if name == "Bash")));
+        assert!(entries.iter().any(|e| matches!(e, Entry::Tool { name, .. } if name == "Running a command")));
     }
 
     /// Against a real kagent: `BOTABOT_LIVE_KAGENT=http://host:8083

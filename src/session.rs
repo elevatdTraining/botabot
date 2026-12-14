@@ -360,30 +360,62 @@ pub fn last_turn(transcript: &[Entry], times: &[std::time::SystemTime]) -> Optio
         .map(|(_, t)| *t)
 }
 
-/// A delegation step's label: `ask_agent` (however kagent prefixes the MCP tool's name) reads
-/// "Asked <agent>: <first line of the task>". None for every other tool.
+/// A plain-words activity for an agent step: what it is doing ("Reading your email"), not which
+/// tool it called. Tool names arrive however kagent prefixes them (`delegate__ask_agent`,
+/// `mcp__tools__web_search_exa`), so only the last part counts. None when there's no good phrase.
+pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    if tool == "ask_agent" {
+        let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
+        return Some(match agent.rsplit('/').next().unwrap_or(agent) {
+            "mail" | "mail-probe" => "Reading your email",
+            "coder" | "coder-worker" => "Working on code",
+            "linear" => "Checking Linear",
+            _ => "Checking with another agent",
+        });
+    }
+    Some(match tool {
+        "list_messages" | "get_message" => "Reading your email",
+        "search_messages" => "Searching your email",
+        "web_search_exa" => "Searching the web",
+        "web_fetch_exa" | "crawling_exa" => "Reading a web page",
+        "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" => "Checking Linear",
+        "save_issue" | "save_comment" => "Updating Linear",
+        t if t.starts_with("polygon_") => "Looking up market data",
+        "Read" => "Reading a file",
+        "Edit" | "Write" | "MultiEdit" => "Editing a file",
+        "Grep" | "Glob" => "Searching files",
+        "Bash" => "Running a command",
+        "WebSearch" => "Searching the web",
+        "WebFetch" => "Reading a web page",
+        _ => return None,
+    })
+}
+
+/// A delegation step's detail line: the first line of the task the assistant handed over, kept
+/// so the step still says exactly what was asked. None for every other tool.
 pub fn tool_label(name: &str, input: &Value) -> Option<String> {
     if !name.ends_with("ask_agent") {
         return None;
     }
-    let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
-    let short = agent.rsplit('/').next().unwrap_or(agent);
     let task = input.get("task").and_then(Value::as_str).unwrap_or_default();
-    Some(format!("Asked {short}: {}", truncate(task.lines().next().unwrap_or(task), 160)))
+    Some(truncate(task.lines().next().unwrap_or(task), 160))
 }
 
-/// How a tool call is shown: the assistant's handoff to its coder subagent (Claude Code's `Agent`
-/// tool) is a "Coding agent" card titled with the task, a handoff to another kagent agent
-/// (`ask_agent`) reads "Asked <agent>: <task>"; anything else keeps its own name.
+/// How a tool call is shown: a plain-words activity as the title ("Reading your email",
+/// "Searching the web") with what exactly was asked or looked up as the detail. The coder handoff
+/// (Claude Code's `Agent` tool) reads "Writing code"; tools with no phrase keep their own name.
 pub fn tool_display(name: &str, input: &Value) -> (String, String) {
-    if let Some(label) = tool_label(name, input) {
-        return (label, String::new());
+    if let Some(task) = tool_label(name, input) {
+        let title = activity(name, input).unwrap_or("Checking with another agent");
+        return (title.to_owned(), task);
     }
     if name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder") {
         let task = input.get("description").or_else(|| input.get("prompt")).and_then(Value::as_str).unwrap_or_default();
-        return ("Coding agent".to_owned(), truncate(task.lines().next().unwrap_or(task), 160));
+        return ("Writing code".to_owned(), truncate(task.lines().next().unwrap_or(task), 160));
     }
-    (name.to_owned(), summarize_input(input))
+    let title = activity(name, input).map(str::to_owned).unwrap_or_else(|| name.to_owned());
+    (title, summarize_input(input))
 }
 
 /// One-line, human-friendly summary of a tool input.
@@ -424,19 +456,32 @@ mod tests {
     }
 
     #[test]
-    fn subagent_call_is_a_coding_agent_card() {
+    fn subagent_call_is_a_coding_card() {
         let handoff = json!({"description": "Create and run hello.sh", "prompt": "Create the file…", "subagent_type": "coder"});
-        assert_eq!(tool_display("Agent", &handoff), ("Coding agent".to_owned(), "Create and run hello.sh".to_owned()));
+        assert_eq!(tool_display("Agent", &handoff), ("Writing code".to_owned(), "Create and run hello.sh".to_owned()));
         let bash = json!({"command": "ls -la"});
-        assert_eq!(tool_display("Bash", &bash), ("Bash".to_owned(), summarize_input(&bash)));
+        assert_eq!(tool_display("Bash", &bash), ("Running a command".to_owned(), summarize_input(&bash)));
     }
 
     #[test]
-    fn ask_agent_step_label() {
+    fn delegation_reads_as_what_the_agent_is_doing() {
         let input = json!({"agent": "kagent/mail", "task": "what did Dana send?\nmore"});
-        assert_eq!(tool_label("ask_agent", &input).as_deref(), Some("Asked mail: what did Dana send?"));
-        assert_eq!(tool_label("delegate__ask_agent", &input).as_deref(), Some("Asked mail: what did Dana send?"));
+        let want = ("Reading your email".to_owned(), "what did Dana send?".to_owned());
+        assert_eq!(tool_display("ask_agent", &input), want);
+        assert_eq!(tool_display("delegate__ask_agent", &input), want);
+        let other = json!({"agent": "kagent/k8s", "task": "list pods"});
+        assert_eq!(tool_display("ask_agent", &other).0, "Checking with another agent");
         assert_eq!(tool_label("Bash", &json!({"command": "ls"})), None);
-        assert_eq!(tool_display("ask_agent", &input).0, "Asked mail: what did Dana send?");
+    }
+
+    #[test]
+    fn tools_read_as_plain_activities() {
+        let q = json!({"query": "AAPL earnings"});
+        assert_eq!(tool_display("mcp__tools__web_search_exa", &q), ("Searching the web".to_owned(), "AAPL earnings".to_owned()));
+        assert_eq!(tool_display("save_issue", &json!({})).0, "Updating Linear");
+        assert_eq!(tool_display("list_issues", &json!({})).0, "Checking Linear");
+        assert_eq!(tool_display("search_messages", &json!({})).0, "Searching your email");
+        assert_eq!(tool_display("polygon_daily_bars", &json!({})).0, "Looking up market data");
+        assert_eq!(tool_display("some_new_tool", &json!({})).0, "some_new_tool");
     }
 }
