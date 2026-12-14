@@ -122,22 +122,43 @@ locals {
 
 resource "random_uuid" "blueprint_scope" {}
 
+locals {
+  # Defined once: both PATCHes below send it, because a PATCH replaces the whole `api` object.
+  blueprint_scopes = [{
+    id                      = random_uuid.blueprint_scope.result
+    value                   = "access_as_user"
+    type                    = "User"
+    isEnabled               = true
+    adminConsentDisplayName = "Let Botabot's agents work as the signed-in user"
+    adminConsentDescription = "Lets Botabot's agents read the user's mail and ask other agents for help, as the user, within each agent's own permissions."
+    userConsentDisplayName  = "Let Botabot's agents work for you"
+    userConsentDescription  = "Lets Botabot's agents read your mail and ask other agents for help, as you, within each agent's own permissions."
+  }]
+}
+
+# Two PATCHes: Graph rejects preAuthorizedApplications that name a scope created in the same
+# request (400 "Permission Id that cannot be found in the AppPermissions sets"), so the scope
+# goes first and the preauthorization second.
 resource "msgraph_update_resource" "blueprint_api" {
   url = "applications/${local.blueprint_id}"
   body = {
     identifierUris = ["api://${local.blueprint_app_id}"]
     api = {
       requestedAccessTokenVersion = 2
-      oauth2PermissionScopes = [{
-        id                      = random_uuid.blueprint_scope.result
-        value                   = "access_as_user"
-        type                    = "User"
-        isEnabled               = true
-        adminConsentDisplayName = "Let Botabot's agents work as the signed-in user"
-        adminConsentDescription = "Lets Botabot's agents read the user's mail and ask other agents for help, as the user, within each agent's own permissions."
-        userConsentDisplayName  = "Let Botabot's agents work for you"
-        userConsentDescription  = "Lets Botabot's agents read your mail and ask other agents for help, as you, within each agent's own permissions."
-      }]
+      oauth2PermissionScopes      = local.blueprint_scopes
+    }
+    web = {
+      redirectUris = [local.link_callback_url]
+    }
+  }
+}
+
+resource "msgraph_update_resource" "blueprint_preauth" {
+  url = "applications/${local.blueprint_id}"
+  body = {
+    api = {
+      requestedAccessTokenVersion = 2
+      oauth2PermissionScopes      = local.blueprint_scopes
       preAuthorizedApplications = [
         for app in [azuread_application.botabot.client_id, local.azure_cli_app_id] : {
           appId                  = app
@@ -145,10 +166,8 @@ resource "msgraph_update_resource" "blueprint_api" {
         }
       ]
     }
-    web = {
-      redirectUris = [local.link_callback_url]
-    }
   }
+  depends_on = [msgraph_update_resource.blueprint_api]
 }
 
 # ---------------------------------------------------------------------------
