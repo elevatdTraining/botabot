@@ -35,6 +35,13 @@ spec:
         - path: {type: PathPrefix, value: /mcp}
         # Scheduled runs, over gRPC-Web (HTTP/1.1); kagent strips the /api prefix.
         - path: {type: PathPrefix, value: /api/kagent.api.v1.ScheduledRunService/}
+      # kagent takes the person from the verified token's oid, not from these headers (1.0.1:
+      # proxy_authn.go ignores X-User-Id; the controller resets it before calling agents).
+      # Stripped anyway, so a future kagent that trusted them could not be fooled from outside.
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [X-User-Id, X-Agent-Name]
       backendRefs:
         - name: kagent-controller
           namespace: kagent
