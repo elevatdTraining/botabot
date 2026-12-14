@@ -11,6 +11,17 @@
 # Mail.Read and nothing else, so OBO can never return a token that sends, moves or deletes
 # mail, and delegated Mail.Read covers only the signed-in person's own mailbox.
 
+# The VM's tailnet name: the broker's link callback is served there (tailscale serve, lab/vm.sh).
+variable "vm_tailnet_host" {
+  description = "Tailnet DNS name of the lab VM; the mail link callback is https://<this>/mail/callback."
+  type        = string
+  default     = "botabot-lab.snowy-geological.ts.net"
+}
+
+locals {
+  mail_callback_url = "https://${var.vm_tailnet_host}/mail/callback"
+}
+
 resource "random_uuid" "mail_scope" {}
 resource "random_uuid" "mail_role_user" {}
 
@@ -22,6 +33,11 @@ resource "azuread_application" "mail" {
 
   lifecycle {
     ignore_changes = [identifier_uris]
+  }
+
+  # The broker redeems the link's auth code here (confidential client: secret + PKCE).
+  web {
+    redirect_uris = [local.mail_callback_url]
   }
 
   api {
@@ -144,6 +160,7 @@ resource "local_sensitive_file" "mail_env" {
     "MAIL_CLIENT_SECRET=${azuread_application_password.mail.value}",
     "MAIL_SCOPE=api://${azuread_application.mail.client_id}/access_as_user",
     "MAIL_TOKEN_ENDPOINT=https://login.microsoftonline.com/${local.tenant_id}/oauth2/v2.0/token",
+    "CALLBACK_URL=${local.mail_callback_url}",
     "",
   ])
 }
