@@ -115,16 +115,21 @@ data "azuread_user" "mail" {
   user_principal_name = each.key
 }
 
+locals {
+  # Owners (whoever runs tofu) already have Botabot.User from main.tf and get Botabot.Mail below.
+  mail_people = { for k, u in data.azuread_user.mail : k => u.object_id if !contains(local.owners, u.object_id) }
+}
+
 # They use Botabot (server role) and may link their mail (mail role). So may you.
 resource "azuread_app_role_assignment" "mail_users_server" {
-  for_each            = data.azuread_user.mail
+  for_each            = local.mail_people
   app_role_id         = random_uuid.server_role_user.result
-  principal_object_id = each.value.object_id
+  principal_object_id = each.value
   resource_object_id  = azuread_service_principal.server.object_id
 }
 
 resource "azuread_app_role_assignment" "mail_users_mail" {
-  for_each            = merge({ for k, u in data.azuread_user.mail : k => u.object_id }, { for o in local.owners : "owner-${o}" => o })
+  for_each            = merge(local.mail_people, { for o in local.owners : "owner-${o}" => o })
   app_role_id         = random_uuid.mail_role_user.result
   principal_object_id = each.value
   resource_object_id  = azuread_service_principal.mail.object_id
