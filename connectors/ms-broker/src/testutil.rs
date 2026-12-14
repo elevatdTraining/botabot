@@ -177,3 +177,127 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
     )
     .await
 }
+
+/// A fake Entra token endpoint for the Agent ID exchange, and a fake IMDS. Every token it issues
+/// is unique and recorded, every request it sees is kept (in order).
+#[derive(Default)]
+pub struct FakeAgentEntra {
+    /// The forms the token endpoint received, in order.
+    pub requests: Mutex<Vec<std::collections::HashMap<String, String>>>,
+    /// T1 -> the agent identity it was issued for (`fmi_path`).
+    pub t1s: Mutex<std::collections::HashMap<String, String>>,
+    /// IMDS tokens issued.
+    pub imds: Mutex<Vec<String>>,
+    /// Agent identities with no delegated permission grant: their OBO fails with AADSTS65001.
+    pub no_consent: Mutex<std::collections::HashSet<String>>,
+    /// Every secret that passed through (IMDS tokens, T1s, OBO tokens).
+    pub secrets: Mutex<Vec<String>>,
+}
+
+pub const BLUEPRINT: &str = "blueprint-app-id";
+pub const UAMI: &str = "uami-client-id";
+pub const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+impl FakeAgentEntra {
+    fn issue(&self, prefix: &str) -> String {
+        let mut s = self.secrets.lock().unwrap();
+        let t = format!("{prefix}-{}-{}", s.len(), now());
+        s.push(t.clone());
+        t
+    }
+
+    /// The `grant_type` of each token request, in order.
+    pub fn grants(&self) -> Vec<String> {
+        self.requests.lock().unwrap().iter().map(|f| f.get("grant_type").cloned().unwrap_or_default()).collect()
+    }
+}
+
+/// Serves the fake tenant's token endpoint at `/{tenant}/oauth2/v2.0/token` and IMDS at
+/// `/metadata/identity/oauth2/token`, both on one base URL. User tokens are `user-<oid>`; an OBO
+/// token is `obo-<n>-…` and recorded as issued for (agent identity, oid, scope) in `requests`.
+pub async fn fake_agent_entra(tenant: &str) -> (String, std::sync::Arc<FakeAgentEntra>) {
+    use axum::http::{HeaderMap, StatusCode};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let fake = Arc::new(FakeAgentEntra::default());
+    let imds = {
+        let fake = fake.clone();
+        move |headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+            let fake = fake.clone();
+            async move {
+                assert_eq!(headers.get("metadata").and_then(|v| v.to_str().ok()), Some("true"));
+                assert_eq!(q.get("api-version").map(String::as_str), Some("2018-02-01"));
+                assert_eq!(q.get("resource").map(String::as_str), Some("api://AzureADTokenExchange"));
+                assert_eq!(q.get("client_id").map(String::as_str), Some(UAMI));
+                let t = fake.issue("imds");
+                fake.imds.lock().unwrap().push(t.clone());
+                axum::Json(json!({"access_token": t, "expires_in": "86399", "token_type": "Bearer"}))
+            }
+        }
+    };
+    let token = {
+        let fake = fake.clone();
+        move |axum::Form(form): axum::Form<HashMap<String, String>>| {
+            let fake = fake.clone();
+            async move {
+                fake.requests.lock().unwrap().push(form.clone());
+                let bad = |e: &str, code: u32| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(
+                            json!({"error": e, "error_description": format!("AADSTS{code}: no"), "error_codes": [code]}),
+                        ),
+                    )
+                };
+                let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+                if get("client_assertion_type") != JWT_BEARER || form.contains_key("client_secret") {
+                    return bad("invalid_client", 7000216);
+                }
+                match get("grant_type") {
+                    "client_credentials" => {
+                        if get("client_id") != BLUEPRINT
+                            || get("scope") != "api://AzureADTokenExchange/.default"
+                            || !fake.imds.lock().unwrap().iter().any(|t| t == get("client_assertion"))
+                            || get("fmi_path").is_empty()
+                        {
+                            return bad("invalid_client", 700027);
+                        }
+                        let t1 = fake.issue("t1");
+                        fake.t1s.lock().unwrap().insert(t1.clone(), get("fmi_path").to_string());
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"access_token": t1, "expires_in": 3599, "token_type": "Bearer"})),
+                        )
+                    }
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
+                        // Slow enough that concurrent callers overlap.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let agent = get("client_id");
+                        if fake.t1s.lock().unwrap().get(get("client_assertion")).map(String::as_str) != Some(agent) {
+                            return bad("invalid_client", 700024);
+                        }
+                        if get("requested_token_use") != "on_behalf_of"
+                            || !get("assertion").starts_with("user-")
+                            || get("scope").is_empty()
+                        {
+                            return bad("invalid_request", 50027);
+                        }
+                        if fake.no_consent.lock().unwrap().contains(agent) {
+                            return bad("invalid_grant", 65001);
+                        }
+                        let t = fake.issue(&format!("obo-{agent}-{}", get("assertion")));
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"access_token": t, "expires_in": 3599, "token_type": "Bearer"})),
+                        )
+                    }
+                    _ => bad("unsupported_grant_type", 70003),
+                }
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/metadata/identity/oauth2/token", axum::routing::get(imds))
+        .route(&format!("/{tenant}/oauth2/v2.0/token"), axum::routing::post(token));
+    (spawn(app).await, fake)
+}

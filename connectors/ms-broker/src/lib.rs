@@ -11,6 +11,7 @@
 //! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
 //! unlinked people get nothing; one audit line per decision, never a token.
 
+pub mod agentid;
 pub mod authz;
 pub mod entra;
 pub mod identity;
@@ -25,6 +26,7 @@ use anyhow::{Context, bail};
 use connector_core::Secret;
 use serde::Deserialize;
 
+pub use agentid::{AgentIds, BlueprintCredential, ImdsCredential, StaticCredential};
 pub use authz::authz_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
@@ -35,6 +37,8 @@ pub use store::{KubeStore, Link, LinkStore, MemoryStore};
 pub const MAIL_ROLE: &str = "Botabot.Mail";
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
+/// Azure's instance metadata service, where the broker's managed identity gets its token.
+pub const DEFAULT_IMDS_URL: &str = "http://169.254.169.254";
 
 /// Settings, from the environment in the pod (see [`Config::from_env`]).
 #[derive(Clone, Debug)]
@@ -55,6 +59,13 @@ pub struct Config {
     pub link_ttl: Duration,
     /// The agents (`namespace/name`) whose sessions may get a mail token (`MAIL_AGENTS`).
     pub mail_agents: Vec<String>,
+    /// Entra Agent ID: the blueprint and each agent's identity (`BLUEPRINT_APP_ID`, `AGENT_IDS`).
+    /// `None` until the lab has them: the mail flow works without.
+    pub agent_ids: Option<AgentIds>,
+    /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the blueprint's credential.
+    pub uami_client_id: Option<String>,
+    /// `IMDS_URL`, default [`DEFAULT_IMDS_URL`].
+    pub imds_url: String,
 }
 
 /// The agents that may read mail: `MAIL_AGENTS`, comma-separated `namespace/name`, default
@@ -71,6 +82,8 @@ impl Config {
     /// `ENTRA_AUDIENCE`, `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`,
     /// `CALLBACK_URL` (all required), `TOKEN_BASE_URL` (a test override: `http` allowed only
     /// there; default `https://login.microsoftonline.com`) and `MAIL_AGENTS` ([`mail_agents`]).
+    /// Agent ID, all three or none: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
+    /// `UAMI_CLIENT_ID`; and `IMDS_URL` (default [`DEFAULT_IMDS_URL`]).
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| -> anyhow::Result<String> {
             let v = std::env::var(k).with_context(|| format!("{k} is not set"))?;
@@ -92,6 +105,22 @@ impl Config {
             Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
             _ => "https://login.microsoftonline.com".to_string(),
         };
+        let optional = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (blueprint, ids, uami) = (optional("BLUEPRINT_APP_ID"), optional("AGENT_IDS"), optional("UAMI_CLIENT_ID"));
+        let agent_ids = match (blueprint, ids, &uami) {
+            (None, None, None) => None,
+            (Some(blueprint), Some(ids), Some(_)) => {
+                let mut ids = AgentIds::parse(&ids)?;
+                ids.blueprint = blueprint;
+                Some(ids)
+            }
+            _ => bail!("BLUEPRINT_APP_ID, AGENT_IDS and UAMI_CLIENT_ID go together: set all three or none"),
+        };
+        let imds_url =
+            optional("IMDS_URL").unwrap_or_else(|| DEFAULT_IMDS_URL.into()).trim_end_matches('/').to_string();
+        if !matches!(reqwest::Url::parse(&imds_url).map(|u| u.scheme().to_string()).as_deref(), Ok("http" | "https")) {
+            bail!("IMDS_URL must be an http(s) URL");
+        }
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             mail_tenant_id: tenant,
@@ -102,6 +131,9 @@ impl Config {
             token_base_url,
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(std::env::var("MAIL_AGENTS").ok().as_deref()),
+            agent_ids,
+            uami_client_id: uami,
+            imds_url,
         })
     }
 
@@ -140,6 +172,8 @@ pub struct Broker<S: LinkStore> {
     pub(crate) pending: Mutex<HashMap<String, Pending>>,
     /// oid -> token slot.
     slots: Mutex<HashMap<String, Slot>>,
+    /// Entra Agent ID: the agents' identities, the blueprint's credential, the token caches.
+    pub(crate) agents: Option<agentid::Agents>,
 }
 
 impl<S: LinkStore> Broker<S> {
@@ -154,6 +188,16 @@ impl<S: LinkStore> Broker<S> {
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("botabot-ms-broker/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let agents = match (&config.agent_ids, &config.uami_client_id) {
+            (None, _) => None,
+            (Some(ids), Some(uami)) => {
+                if ids.blueprint.is_empty() {
+                    bail!("BLUEPRINT_APP_ID is not set");
+                }
+                Some(agentid::Agents::new(ids.clone(), ImdsCredential::new(&config.imds_url, uami)))
+            }
+            (Some(_), None) => bail!("UAMI_CLIENT_ID is not set"),
+        };
         Ok(Arc::new(Broker {
             config,
             identity,
@@ -162,6 +206,7 @@ impl<S: LinkStore> Broker<S> {
             http,
             pending: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
+            agents,
         }))
     }
 
@@ -183,10 +228,16 @@ impl<S: LinkStore> Broker<S> {
         let mut body: Vec<(&str, &str)> =
             vec![("client_id", &c.mail_client_id), ("client_secret", c.mail_client_secret.expose_secret())];
         body.extend_from_slice(form);
+        self.token_post(&body).await
+    }
+
+    /// Posts `body` as it stands to the tenant's token endpoint, and reads the reply.
+    pub(crate) async fn token_post(&self, body: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
+        let c = &self.config;
         let resp = self
             .http
             .post(c.token_url())
-            .form(&body)
+            .form(body)
             .send()
             .await
             // without_url: the URL carries nothing secret, but keep the text short.
@@ -206,29 +257,38 @@ impl<S: LinkStore> Broker<S> {
             expires_in: Option<serde_json::Value>,
             #[serde(default)]
             error: String,
+            #[serde(default)]
+            error_codes: Vec<serde_json::Value>,
         }
         let raw: Raw = serde_json::from_slice(&data)
             .map_err(|_| TokenError::Unreachable(format!("Entra returned {status} with no JSON")))?;
         if status != 200 || !raw.error.is_empty() || raw.access_token.is_empty() {
             let code = if raw.error.is_empty() { format!("HTTP {status}") } else { raw.error };
+            // AADSTS65001: the person (or an admin) hasn't consented for this client.
+            let no_consent = raw.error_codes.iter().any(|c| c.as_u64() == Some(65001));
             // Only the error code, never its description (it can quote what was sent).
             return Err(match code.as_str() {
                 "invalid_grant" | "interaction_required" | "consent_required" => TokenError::Grant(code),
+                _ if no_consent => TokenError::Grant(format!("{code} (AADSTS65001)")),
                 _ => TokenError::Refused(code),
             });
         }
-        let expires_in = match raw.expires_in {
-            Some(serde_json::Value::Number(n)) => n.as_u64(),
-            Some(serde_json::Value::String(s)) => s.parse().ok(),
-            _ => None,
-        }
-        .unwrap_or(0);
         Ok(TokenReply {
             access_token: Secret::new(raw.access_token),
             refresh_token: raw.refresh_token.filter(|r| !r.trim().is_empty()).map(Secret::new),
-            expires_in: Duration::from_secs(expires_in),
+            expires_in: expires_in(raw.expires_in),
         })
     }
+}
+
+/// A token reply's `expires_in`: a number, or a string of one (IMDS); 0 when missing.
+pub(crate) fn expires_in(v: Option<serde_json::Value>) -> Duration {
+    let secs = match v {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    Duration::from_secs(secs.unwrap_or(0))
 }
 
 /// What the token endpoint returned. Secrets stay wrapped.
@@ -239,7 +299,7 @@ pub(crate) struct TokenReply {
 }
 
 #[derive(Debug)]
-pub(crate) enum TokenError {
+pub enum TokenError {
     /// The grant itself is dead (refresh token revoked or expired, consent withdrawn, password
     /// reset, or Entra wants the person to sign in again): only linking again fixes it.
     Grant(String),
