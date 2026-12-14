@@ -269,10 +269,8 @@ mod tests {
     #[test]
     fn allow_list_matches_manifest() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/cluster/mail.yaml");
-        let Ok(yaml) = std::fs::read_to_string(&path) else {
-            println!("skipped: {} does not exist yet", path.display());
-            return;
-        };
+        // The manifest exists now: a missing one is a failure, not a skip.
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
         let allowed: BTreeSet<String> = yaml
             .lines()
             .filter_map(|l| l.split_once("mcp.tool.name == \"").map(|(_, rest)| rest))
