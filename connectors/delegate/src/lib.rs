@@ -242,6 +242,26 @@ pub fn caller_from_headers(headers: Option<&http::HeaderMap>) -> Result<Caller, 
     Ok(Caller { token: Secret::new(token.to_string()), caller, session: session.to_string() })
 }
 
+/// The non-secret claims of the person's token, for the audit line: `azp` (or `appid`), `oid` and
+/// `aud`, each `-` when missing. Decoded without checking the signature (the kagent gateway checks
+/// it); only for showing whose token it is. Each value is cut to 64 characters of
+/// `[A-Za-z0-9._:/-]`, so nothing else of the token can reach the log.
+pub fn token_claims(token: &str) -> String {
+    use base64::Engine as _;
+    let payload = token
+        .split('.')
+        .nth(1)
+        .and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or(Value::Null);
+    let claim = |names: &[&str]| -> String {
+        let v = names.iter().find_map(|n| payload.get(*n).and_then(Value::as_str)).unwrap_or("");
+        let clean: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || "._:/-".contains(*c)).take(64).collect();
+        if clean.is_empty() { "-".into() } else { clean }
+    };
+    format!("azp={} oid={} aud={}", claim(&["azp", "appid"]), claim(&["oid"]), claim(&["aud"]))
+}
+
 /// The `name` of `namespace/name`, for the person-facing text ("mail is still working").
 fn short(agent: &str) -> &str {
     agent.rsplit('/').next().unwrap_or(agent)
@@ -456,7 +476,18 @@ impl Delegate {
     /// One `ask_agent` call, as JSON for the asking agent: an [`Answer`] or a [`Refusal`].
     pub async fn ask(&self, caller: Result<Caller, Refusal>, args: AskArgs) -> Value {
         let result = match caller {
-            Ok(caller) => self.run(&caller, &args).await,
+            Ok(caller) => {
+                // One audit line per call: whose token the gateway passed (never the token).
+                let target: String =
+                    args.agent.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(130).collect();
+                log::info!(
+                    "audit ask_agent caller={} target={target} session={} {}",
+                    caller.caller,
+                    caller.session.escape_default(),
+                    token_claims(caller.token.expose_secret())
+                );
+                self.run(&caller, &args).await
+            }
             Err(refusal) => {
                 log::info!("ask_agent refused: no caller identity; target={}", args.agent);
                 Err(refusal)
@@ -725,6 +756,27 @@ mod tests {
         let (s, n, t) = scrub(&format!("{}https://evil.example/{}", "a".repeat(5995), "x".repeat(100)));
         assert_eq!((n, t), (1, true));
         assert_eq!(s, format!("{}[link", "a".repeat(5995)));
+    }
+
+    #[test]
+    fn token_claims_names_the_agent_and_person_never_the_token() {
+        use base64::Engine as _;
+        let enc = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+        let header = enc(&json!({"alg": "RS256", "typ": "JWT"}));
+        let body = enc(&json!({"azp": "agent-1", "oid": "person-1", "aud": "api-1", "scp": "access_as_user",
+            "name": "Sam secret-name"}));
+        let token = format!("{header}.{body}.c2lnbmF0dXJlLXNlY3JldA");
+        let line = token_claims(&token);
+        assert_eq!(line, "azp=agent-1 oid=person-1 aud=api-1");
+        for part in token.split('.') {
+            assert!(!line.contains(part), "the line carries a piece of the token");
+        }
+        assert!(!line.contains("secret"));
+        // v1 tokens name the client in appid; junk claims are cleaned and cut; no token at all.
+        let v1 = format!("{header}.{}.sig", enc(&json!({"appid": "agent-2", "oid": "a b\nc", "aud": "x".repeat(100)})));
+        assert_eq!(token_claims(&v1), format!("azp=agent-2 oid=abc aud={}", "x".repeat(64)));
+        assert_eq!(token_claims("not-a-jwt"), "azp=- oid=- aud=-");
+        assert_eq!(token_claims(""), "azp=- oid=- aud=-");
     }
 
     #[test]
