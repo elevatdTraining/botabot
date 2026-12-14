@@ -53,12 +53,24 @@ pub struct Config {
     pub token_base_url: String,
     /// How long a started link may wait for its callback.
     pub link_ttl: Duration,
+    /// The agents (`namespace/name`) whose sessions may get a mail token (`MAIL_AGENTS`).
+    pub mail_agents: Vec<String>,
+}
+
+/// The agents that may read mail: `MAIL_AGENTS`, comma-separated `namespace/name`, default
+/// `kagent/mail,kagent/mail-probe`. The actor token's audience (`kagent-agent-info`) is shared
+/// with other services every agent calls, so the session's agent is checked too: an agent with a
+/// way to send data out (the assistant, with Exa) must never be handed a person's mail token.
+pub fn mail_agents(setting: Option<&str>) -> Vec<String> {
+    let list: Vec<String> =
+        setting.unwrap_or("").split(',').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
+    if list.is_empty() { vec!["kagent/mail".into(), "kagent/mail-probe".into()] } else { list }
 }
 
 impl Config {
     /// `ENTRA_AUDIENCE`, `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`,
-    /// `CALLBACK_URL` (all required) and `TOKEN_BASE_URL` (a test override: `http` allowed only
-    /// there; default `https://login.microsoftonline.com`).
+    /// `CALLBACK_URL` (all required), `TOKEN_BASE_URL` (a test override: `http` allowed only
+    /// there; default `https://login.microsoftonline.com`) and `MAIL_AGENTS` ([`mail_agents`]).
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| -> anyhow::Result<String> {
             let v = std::env::var(k).with_context(|| format!("{k} is not set"))?;
@@ -89,6 +101,7 @@ impl Config {
             callback_url: callback,
             token_base_url,
             link_ttl: Duration::from_secs(600),
+            mail_agents: mail_agents(std::env::var("MAIL_AGENTS").ok().as_deref()),
         })
     }
 

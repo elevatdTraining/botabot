@@ -49,6 +49,7 @@ On `:8081`, any method and path (the gateway forwards only `Authorization`):
 | the session's creator has a working link | 200, `x-user-assertion: <mail-app access token>` |
 | no actor token, or kagent doesn't accept it | 401 `{"error":"no session identity on this request"}` |
 | the session wasn't created by a person signed in with our Entra ID | 403 |
+| the session's agent isn't a mail agent (`MAIL_AGENTS`) | 403 `{"error":"agent <ns/name> may not read mail"}`; checked before any token is minted |
 | the person hasn't linked mail | 403 `{"error":"<oid> hasn't linked mail: run lab/mail-link.sh or use Link mail in Botabot"}` |
 | the refresh token stopped working (`invalid_grant`, `interaction_required`, `consent_required`) | 403 `{"error":"your mail link has expired: link your mail again in Botabot"}` |
 | the person lost the `Botabot.Mail` role | 403 |
@@ -74,6 +75,7 @@ captures every crate's logs at trace level and checks).
 | `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`, `CALLBACK_URL` | from `lab/out/mail.env`; the secret is trimmed, and a missing or blank one stops the broker at startup |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
+| `MAIL_AGENTS` | the agents (`namespace/name`, comma-separated) whose sessions may get a mail token; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with whoami-mcp and the git gateway, so this keeps a person's mail token from any agent with a way to send data out |
 | `LINK_ADDR`, `AUTHZ_ADDR` | default `0.0.0.0:8080`, `0.0.0.0:8081` |
 | `RUST_LOG` | default `info` |
 

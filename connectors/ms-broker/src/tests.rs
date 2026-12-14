@@ -167,6 +167,8 @@ async fn lab_with(ttl: Duration) -> Lab {
         session("b", creator_id(ISSUER, "oid-b")),
         session("c", creator_id(ISSUER, "oid-c")),
         session("sched", "system:serviceaccount:kagent:scheduler".into()),
+        FakeSession { agent: "assistant".into(), ..session("assist", creator_id(ISSUER, "oid-a")) },
+        FakeSession { agent: "mail-probe".into(), ..session("probe", creator_id(ISSUER, "oid-a")) },
     ];
     let kagent = testutil::fake_kagent(sessions, SA).await;
     let (entra_url, entra) = fake_entra().await;
@@ -185,6 +187,7 @@ async fn lab_with(ttl: Duration) -> Lab {
         callback_url: CALLBACK.into(),
         token_base_url: entra_url.clone(),
         link_ttl: ttl,
+        mail_agents: crate::mail_agents(None),
     };
     let broker = Broker::new(
         config,
@@ -455,6 +458,33 @@ async fn authz_never_crosses_people() {
     }
     let used = lab.entra.used.lock().unwrap().clone();
     assert_eq!(used, vec![rt_b, rt_a], "each person's token comes from their own refresh token");
+}
+
+/// The actor token's audience (`kagent-agent-info`) is shared with whoami-mcp and the git
+/// gateway, which every agent calls. Only the mail agents may turn one into a mail token, so a
+/// session of an agent with a way out (the assistant, with Exa) never gets one, however its
+/// actor token reached the mail gateway.
+#[tokio::test]
+async fn authz_only_for_the_mail_agents() {
+    let lab = lab().await;
+    lab.linked("oid-a").await;
+    let r = lab.authz(Some(&actor("assist"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json(), json!({"error": "agent kagent/assistant may not read mail"}));
+    assert!(r.headers.get("x-user-assertion").is_none());
+    assert_eq!(lab.entra.refresh_calls.load(Ordering::SeqCst), 0, "no token was minted for it");
+    // The same person's mail-probe session still gets their token.
+    let r = lab.authz(Some(&actor("probe"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(claims_of(r.headers["x-user-assertion"].to_str().unwrap())["oid"], "oid-a");
+}
+
+#[test]
+fn mail_agents_setting() {
+    use crate::mail_agents;
+    assert_eq!(mail_agents(None), vec!["kagent/mail".to_string(), "kagent/mail-probe".to_string()]);
+    assert_eq!(mail_agents(Some(" kagent/mail , ,other/x ")), vec!["kagent/mail".to_string(), "other/x".to_string()]);
+    assert_eq!(mail_agents(Some("  ")), mail_agents(None));
 }
 
 #[tokio::test]

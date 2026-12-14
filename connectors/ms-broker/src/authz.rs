@@ -9,6 +9,7 @@
 //! |---|---|
 //! | no actor token, or kagent doesn't accept it | 401 `no session identity on this request` |
 //! | the session wasn't created by a signed-in person | 403 |
+//! | the session's agent isn't one of the mail agents (`MAIL_AGENTS`) | 403 `agent <ns/name> may not read mail` |
 //! | the person hasn't linked mail | 403 `<oid> hasn't linked mail: ...` |
 //! | the link no longer works (`invalid_grant`) | 403 `your mail link has expired: ...` |
 //! | kagent, Entra or the store can't be reached | 502 |
@@ -79,6 +80,12 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap
             return error_json(StatusCode::BAD_GATEWAY, "the mail broker couldn't reach kagent: try again shortly");
         }
     };
+    // Checked before any token is minted: only the mail agents, which have no way to send data
+    // out, may read mail, whoever's session it is.
+    if !b.config().mail_agents.contains(&owner.agent) {
+        audit(Some(&owner), "deny-agent", "");
+        return error_json(StatusCode::FORBIDDEN, &format!("agent {} may not read mail", owner.agent));
+    }
     match token_for(&b, &owner.creator).await {
         Ok((token, _)) => {
             let Ok(mut value) = HeaderValue::from_str(token.expose_secret()) else {
