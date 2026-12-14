@@ -124,6 +124,12 @@ spec:
   rules:
     - matches:
         - path: {type: PathPrefix, value: /polygon/mcp}
+      # Whatever Authorization a caller sends (e.g. a session token) never reaches polygon-mcp,
+      # which authenticates to Polygon with its own key (lab/tools-gateway-check.sh, case d).
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [authorization]
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: polygon}
 ---

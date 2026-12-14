@@ -29,7 +29,11 @@
 # gateways' backends, not this file (Cilium's toFQDNs could do names). A new pod is unprotected for
 # its first second or two, until kindnet adds its address. Sandboxes don't depend on this file.
 #
-# Addresses are kind's defaults on the lab VM. kube-system is left alone (CoreDNS forwards to
-# the node's resolver). A namespace added later has no default-deny until it is added here.
+# kube-system, kube-public and kube-node-lease are default-deny too. In kube-system only CoreDNS
+# runs on the pod network: it gets in-cluster plus the node's resolver (172.18.0.1:53, which the
+# node DNATs to Docker's 127.0.0.11), its upstream. The rest of kube-system is host-network (etcd, API server, controller manager,
+# scheduler, kindnet, kube-proxy): NetworkPolicy can't apply to them, and they already have the
+# node's own access, IMDS included (an accepted residual, see the delegation design spec).
+# Addresses are kind's defaults on the lab VM. A namespace added later has no default-deny until it is added here.
 # Check: lab/isolation.sh and lab/egress-check.sh. Generated: edit the lists at the top of
 # lab/cluster/egress.py and rerun it, rather than editing this file.

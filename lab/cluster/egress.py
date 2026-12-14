@@ -3,8 +3,14 @@
 import json, pathlib
 
 NAMESPACES = ["agentgateway-system", "ate-system", "default", "delegate", "git-broker", "kagent",
-              "llm-guard", "local-path-storage", "mail", "podcertificate-controller-system", "polygon",
-              "tailscale"]
+              "kube-node-lease", "kube-public", "kube-system", "llm-guard", "local-path-storage", "mail",
+              "podcertificate-controller-system", "polygon", "tailscale"]
+# kube-system: only CoreDNS is a pod-network pod there (etcd, the API server, controller manager,
+# scheduler, kindnet and kube-proxy are host-network: NetworkPolicy doesn't apply to them, and they
+# already have the node's own access). CoreDNS gets in-cluster plus its upstream, the kind
+# network's resolver (the node's /etc/resolv.conf).
+NODE_DNS = "172.18.0.1/32"
+DOCKER_DNS = "127.0.0.11/32"
 IN_CLUSTER = ["10.244.0.0/16", "10.96.0.0/16", "172.18.0.2/32"]   # pods, services, node (API server)
 PUBLIC = {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
           "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}  # + Azure metadata and wireserver
@@ -34,6 +40,12 @@ INTERNET = [
     # excludes 169.254.0.0/16 for everyone else.
     ("mail", {"matchLabels": {"app": "ms-broker"}}, [],
      [{"to": [{"ipBlock": {"cidr": IMDS}}], "ports": [{"protocol": "TCP", "port": 80}]}]),
+    ("kube-system", {"matchLabels": {"k8s-app": "kube-dns"}}, [],
+     [{"to": [{"ipBlock": {"cidr": NODE_DNS}}],
+       "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+      # The node DNATs 172.18.0.1:53 to Docker's embedded resolver (127.0.0.11, a port Docker
+      # picks at start), and the policy sees the address after DNAT.
+      {"to": [{"ipBlock": {"cidr": DOCKER_DNS}}]}]),
     ("ate-system", {"matchLabels": {"app": "atelet"}}, HTTPS,
      [{"to": [{"ipBlock": {"cidr": "172.18.0.250/32"}}], "ports": [{"protocol": "TCP", "port": 5000}]}]),
     ("tailscale", {}, HTTPS + [{"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478},
@@ -59,7 +71,7 @@ for ns, sel, ports, extra in INTERNET:
     if ports:
         docs.append(np("egress-internet", ns, sel, [{"to": [{"ipBlock": PUBLIC}], "ports": ports}] + extra))
     else:
-        docs.append(np("egress-imds", ns, sel, extra))
+        docs.append(np("egress-imds" if ns == "mail" else "egress-dns-upstream", ns, sel, extra))
 
 here = pathlib.Path(__file__).parent
 head = (here / "egress.head").read_text()

@@ -9,8 +9,9 @@
 #     :8080 echo   an MCP server offering list_messages, get_message, search_messages and
 #                  list_folders; tools/call answers with the headers it was called with
 #     :8081 authz  the broker's ext_authz: "Bearer case-a" → 200 + authorization: Bearer agent-a,
-#                  case-d → 200 + authorization: Bearer agent-d, case-e → 403 "hasn't connected
-#                  Microsoft 365", anything else → 401
+#                  case-b → 200 and no header (the broker never does this), case-d → 200 +
+#                  authorization: Bearer agent-d, case-e → 403 "hasn't connected Microsoft 365",
+#                  anything else → 401
 #     :8090        what each mock received, for the checks
 #
 # Cases (mail on Agent ID: the broker returns the finished agent token; the gateway exchanges
@@ -18,6 +19,11 @@
 #   (a) the client sends its actor token plus forged x-user-assertion, x-botabot-caller and
 #       x-botabot-session → echo receives exactly one authorization, the broker's, and none of
 #       the forged headers; the broker itself never sees them either
+#   (b) the broker answers 200 with no authorization → the caller's own Authorization (its actor
+#       token) is what reaches the backend: the gateway can't tell it from a Graph token. So
+#       mail-mcp sends only Graph-audience tokens to Graph (connectors/mail,
+#       a_token_for_anything_but_graph_never_reaches_graph); this case pins the gateway's half,
+#       so a change in either direction is seen
 #   (c) tools/call list_folders → refused by the gateway ("unknown resource"), never reaches echo
 #   (d) tools/call list_messages → echo receives "authorization: Bearer agent-d" and nothing of
 #       the caller's (no actor token, no forged value, on any request)
@@ -144,6 +150,8 @@ class Mock(BaseHTTPRequestHandler):
         case = auth[len("Bearer case-"):] if auth.startswith("Bearer case-") else None
         if case in ("a", "d"):
             self.send(200, extra=[("authorization", "Bearer agent-" + case)])
+        elif case == "b":
+            self.send(200)
         elif case == "e":
             self.send(403, UNCONNECTED)
         else:
@@ -289,6 +297,18 @@ report(status == 200 and got is not None and got.get("authorizations") == ["Bear
        f"caller {status}; echo saw authorization {echo_auth} ({len(multi)} request(s) without exactly one), "
        f"forged {echo_forged}; the broker saw forged {authz_saw}")
 
+# (b) the broker answers 200 without a token: the caller's own Authorization passes through
+n_echo = len(logs("echo"))
+status, sid, msg, raw = open_session("b")
+_, _, msg, _ = rpc("b", "tools/call", {"name": "list_messages", "arguments": {}}, mid=2, session=sid)
+got = text_of(msg)
+echo_b = logs("echo")[n_echo:]
+auth_b = sorted({a for r in echo_b for a in r["authorizations"]})
+forged_b = sorted({k for r in echo_b for k in r["headers"] if k in FORGED})
+report(status == 200 and auth_b == ["Bearer case-b"] and not forged_b,
+       "(b) broker 200 without a token: only the caller's own token passes (mail-mcp refuses it)",
+       f"caller {status}; echo saw authorization {auth_b}, forged {forged_b}")
+
 # (e) the broker's refusal reaches the caller as it is
 status, _, _, raw = rpc("e", "initialize", INIT)
 report(status == 403 and "hasn't connected Microsoft 365" in raw, "(e) broker 403 reaches the caller",
@@ -313,7 +333,7 @@ _, _, msg, raw = rpc("d", "tools/call", {"name": "list_messages", "arguments": {
 got = text_of(msg)
 d_call = got is not None and got.get("tool") == "list_messages" \
     and got.get("authorizations") == ["Bearer agent-d"] and not got.get("forged")
-echo = logs("echo")
+echo = [r for r in logs("echo") if "Bearer case-b" not in r["authorizations"]]
 leaked = [k for r in echo for k in r["headers"] if k in FORGED]
 bad_auth = [a for r in echo for a in r["authorizations"] if not a.startswith("Bearer agent-")]
 bad_auth += [r["authorizations"] for r in echo if len(r["authorizations"]) != 1]

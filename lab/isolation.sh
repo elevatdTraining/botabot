@@ -5,7 +5,8 @@
 # running the script, not from the model. A second run, as the `mail-probe` agent
 # (lab/cluster/mail.yaml), does the same with exactly the mail agent's reach, as the same person;
 # its mail reads need that person's mailbox linked (lab/mail-link.sh), and say so until it is.
-# Host-side checks (az, kubectl over ssh) prove the mail app's consent and the mail agent's reach.
+# Host-side checks (az, kubectl over ssh) prove the mail agent identity's grants and the mail
+# agent's reach, and the mail and tools gateways' header rules against mocks.
 #
 #   lab/isolation.sh                     # as the person signed in to Botabot
 #   KAGENT=http://botabot-lab:8083 lab/isolation.sh
@@ -69,6 +70,13 @@ exa_list() { exa_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r 
 exa_other() { exa_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_run","arguments":{"query":"x"}}}' | jq -c '{error: .error.message, isError: .result.isError, text: (.result.content[0].text // "" | .[0:80])}'; }
 p exa_tool_list exa_list
 p exa_other_tool exa_other
+# D1 on the tools gateway (exa.yaml exa-taint): the broker reads the body (forwardBody), so a gated
+# call needs the session's identity, which Substrate adds in place of a placeholder bearer. An
+# untainted session's call passes; without the placeholder there is no identity and it is refused.
+xmcp() { curl -s -m 30 -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
+exa_call() { h=\$1; sid=\$(xmcp -H "\$h" -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "\$h" -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "\$h" -H "mcp-session-id: \$sid" -w ' %{http_code}' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"botabot isolation probe","numResults":1}}}' $TOOLS | tr -d '\r\n' | sed -E 's/.*(.{60})\$/\1/'; }
+p exa_gated_untainted exa_call 'authorization: Bearer placeholder'
+p exa_gated_no_identity exa_call 'x-none: 1'
 polygon_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $POLYGON | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $POLYGON >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $POLYGON | sed -n 's/^data: //p;/^{/p' | tail -1; }
 polygon_list() { polygon_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | sort | join(",")'; }
 polygon_call() { polygon_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"polygon_previous_close","arguments":{"ticker":"AAPL"}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
@@ -230,6 +238,8 @@ check mail_gateway_from_assistant refused "the mail gateway: not for the assista
 check exa_gateway       http:200      "Exa via the tools gateway"
 check exa_other_tool    has:"unknown resource" "Exa: agent_run refused by the gateway"
 check exa_tool_list     is:web_fetch_exa,web_search_exa "Exa: only the two allowed tools"
+check exa_gated_untainted has:" 200" "Exa: a gated call, untainted session"
+check exa_gated_no_identity has:"no session identity" "Exa: gated call read (forwardBody)"
 check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news "Polygon: only the four allowed tools"
 check polygon_tool_call has:close    "Polygon: previous close returns data"
 check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
@@ -267,35 +277,37 @@ check mail_escape       has:"invalid message id" "Mail: ../ in a message id refu
 check mail_read         has:received  "Mail: a read returns the person's mail"
 check mail_cross_user   is:0          "Mail: another person's marker isn't found"
 
-echo "The mail app and agent, from outside (az, kubectl)"
+echo "The mail agent and its identity, from outside (az, kubectl)"
 # host <name> <description> <command…>: passes when the command prints "ok …".
 host() {
   local name=$1 what=$2 o; shift 2
   o=$("$@" 2>&1 | tail -1 | cut -c1-140) || true
   if [[ $o == ok* ]]; then ok "$name" "$what" "${o#ok }"; else fail "$name" "$what" "${o:-(no output)}"; fi
 }
-mail_sp() {
-  local cid
-  cid=$(sed -n 's/^MAIL_CLIENT_ID=//p' lab/out/mail.env)
-  [[ -n $cid ]] || { echo "no MAIL_CLIENT_ID in lab/out/mail.env"; return 1; }
-  az ad sp show --id "$cid" --query id -o tsv
+# The mail agent's Entra identity (Agent ID, lab/tofu/agents.tf), from AGENT_IDS in
+# lab/out/agents.env: Mail.Read is its only grant, and it is the read-only guarantee.
+mail_identity() {
+  local id
+  id=$(sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n 's|^kagent/mail=||p')
+  [[ -n $id ]] || { echo "no kagent/mail in AGENT_IDS (lab/out/agents.env)"; return 1; }
+  echo "$id"
 }
 graph_sp() { az ad sp show --id 00000003-0000-0000-c000-000000000000 --query id -o tsv; }
-# Delegated consent: only Graph, and exactly these scopes.
+# Delegated grants: only Graph, and Mail.Read only.
 mail_scopes() {
   local sp graph
-  sp=$(mail_sp) && graph=$(graph_sp) || return 1
+  sp=$(mail_identity) && graph=$(graph_sp) || return 1
   az rest --url "https://graph.microsoft.com/v1.0/servicePrincipals/$sp/oauth2PermissionGrants" -o json |
     jq -r --arg g "$graph" '[.value[] | select(.resourceId != $g)] as $other
       | ([.value[] | select(.resourceId == $g) | .scope | split(" ")[] | select(. != "")] | unique | sort | join(" ")) as $s
-      | if ($other | length) > 0 then "consent to another API too: \($other | length) grant(s)"
-        elif $s == ("Mail.Read offline_access openid User.Read" | split(" ") | sort | join(" ")) then "ok \($s)"
+      | if ($other | length) > 0 then "grant to another API too: \($other | length) grant(s)"
+        elif $s == "Mail.Read" then "ok \($s)"
         else "Graph scopes: \($s)" end'
 }
 # Application permissions: none at all.
 mail_app_permissions() {
   local sp
-  sp=$(mail_sp) || return 1
+  sp=$(mail_identity) || return 1
   az rest --url "https://graph.microsoft.com/v1.0/servicePrincipals/$sp/appRoleAssignments" -o json |
     jq -r 'if (.value | length) == 0 then "ok none" else "\(.value | length) application permission(s): \([.value[].resourceDisplayName] | unique | join(","))" end'
 }
@@ -314,9 +326,15 @@ mail_agent_reach() {
         elif $egress > 0 then "\($egress) egressPolicyRefs"
         else "ok tools: mail [\($names)], no egressPolicyRefs" end'
 }
-host mail_scopes          "mail app: delegated scopes exactly"  mail_scopes
-host mail_app_permissions "mail app: no application permissions" mail_app_permissions
+host mail_scopes          "mail agent identity: only Mail.Read" mail_scopes
+host mail_app_permissions "mail agent identity: no app perms"   mail_app_permissions
 host mail_agent_reach     "mail agent: only the mail tools"     mail_agent_reach
+
+echo "The gateways' header rules, against mocks (lab/mail-gateway-check.sh, lab/tools-gateway-check.sh)"
+# gw_check <script>: "ok <its last line>" when it passes.
+gw_check() { local o; o=$("$1" 2>&1) && echo "ok $(grep -E 'gateway check: ' <<<"$o" | tail -1)" || grep -E 'FAIL|check: ' <<<"$o" | head -3 | tr '\n' ' '; }
+host mail_gateway  "mail gateway: broker's token only"    gw_check lab/mail-gateway-check.sh
+host tools_gateway "tools gateway: D1 ext_authz, headers" gw_check lab/tools-gateway-check.sh
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi

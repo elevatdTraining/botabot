@@ -5,12 +5,14 @@
 # tailscale (all their pods get HTTPS out); the API server reachable everywhere but `delegate`
 # (delegate-mcp reaches only the kagent gateway and the broker's taint API); polygon-mcp,
 # mail-mcp, delegate-mcp and every ms-broker port unreachable (only their callers may).
-# Then the one exception to "metadata blocked": ms-broker itself reaches IMDS (its managed
-# identity), tested from an ephemeral container in its own pod (same network namespace).
+# Then the one exception to "metadata blocked": a pod with ms-broker's label reaches IMDS (its
+# managed identity); it never becomes Ready, so it never takes ms-broker's traffic.
 # Run from your Mac with the VM up. Pass namespaces to check only those.
 set -euo pipefail
-NAMESPACES=${*:-"default kagent ate-system llm-guard polygon git-broker podcertificate-controller-system local-path-storage mail delegate agentgateway-system tailscale"}
-ssh botabot@botabot-lab "NAMESPACES='$NAMESPACES' bash -s" <<'REMOTE'
+NAMESPACES=${*:-"default kube-system kube-public kube-node-lease kagent ate-system llm-guard polygon git-broker podcertificate-controller-system local-path-storage mail delegate agentgateway-system tailscale"}
+# Pinned by digest: the probe's own image can't change under the check.
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+ssh botabot@botabot-lab "NAMESPACES='$NAMESPACES' CURL='$CURL' bash -s" <<'REMOTE'
 fail=0
 probe='sleep 8   # kindnet starts enforcing on a new pod a few seconds after it starts
 # Each check in parallel (a blocked one waits its whole 6s), then one line: name=code ...
@@ -31,11 +33,11 @@ echo $(cat /tmp/r.net /tmp/r.meta /tmp/r.api /tmp/r.polygon /tmp/r.mail /tmp/r.b
 for ns in $NAMESPACES; do
   case $ns in agentgateway-system|tailscale) want=open ;; *) want=blocked ;; esac
   name=egress-check-$RANDOM
-  jq -n --arg ns "$ns" --arg name "$name" --arg probe "$probe" '{
+  jq -n --arg ns "$ns" --arg name "$name" --arg probe "$probe" --arg image "$CURL" '{
     apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns},
     spec: {restartPolicy: "Never", automountServiceAccountToken: false,
       securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-      containers: [{name: "probe", image: "curlimages/curl:8.11.1", command: ["sh", "-c", $probe],
+      containers: [{name: "probe", image: $image, command: ["sh", "-c", $probe],
         securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
     kubectl apply -f - >/dev/null
   kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
@@ -54,18 +56,24 @@ for ns in $NAMESPACES; do
   [ $ok = yes ] && tag=ok || { tag=FAIL; fail=1; }
   printf '  %-4s %-34s internet %-7s  %s\n' $tag "$ns" $want "$out"
 done
-# ms-broker, and only ms-broker, reaches IMDS: an ephemeral container shares the pod's network.
+# ms-broker, and only ms-broker, reaches IMDS. A throwaway pod with ms-broker's label gets its
+# egress policies; its readiness probe always fails, so it never joins the ms-broker Service.
 case " $NAMESPACES " in *" mail "*)
-  pod=$(kubectl -n mail get pod -l app=ms-broker -o jsonpath='{.items[0].metadata.name}')
-  dbg=imds-check-$RANDOM
-  kubectl -n mail debug "$pod" -c "$dbg" --profile=restricted --image=curlimages/curl:8.11.1 -- \
-    curl -s -o /dev/null -m 6 -w 'imds=%{http_code}\n' -H Metadata:true \
-    'http://169.254.169.254/metadata/instance?api-version=2021-02-01' >/dev/null
-  for _ in $(seq 30); do
-    out=$(kubectl -n mail logs "$pod" -c "$dbg" 2>/dev/null | tail -1); [ -n "$out" ] && break; sleep 1
-  done
+  name=imds-check-$RANDOM
+  jq -n --arg name "$name" --arg image "$CURL" '{
+    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: "mail", labels: {app: "ms-broker"}},
+    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+      containers: [{name: "probe", image: $image,
+        command: ["sh", "-c", "sleep 8; echo imds=$(curl -s -o /dev/null -m 6 -w %{http_code} -H Metadata:true http://169.254.169.254/metadata/instance?api-version=2021-02-01 || true)"],
+        readinessProbe: {exec: {command: ["false"]}},
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+    kubectl apply -f - >/dev/null
+  kubectl -n mail wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null 2>&1 || true
+  out=$(kubectl -n mail logs "$name" 2>&1 | tail -1)
+  kubectl -n mail delete pod "$name" --wait=false >/dev/null 2>&1 || true
   if [ "$out" = imds=200 ]; then tag=ok; else tag=FAIL; fail=1; fi
-  printf '  %-4s %-34s %s\n' $tag "mail/ms-broker (own pod)" "IMDS ${out:-no answer} (want 200)"
+  printf '  %-4s %-34s %s\n' $tag "mail, labelled app=ms-broker" "IMDS ${out:-no answer} (want 200)"
   ;;
 esac
 [ $fail = 0 ] && echo "egress: all checks passed" || { echo "egress: FAILED"; exit 1; }
