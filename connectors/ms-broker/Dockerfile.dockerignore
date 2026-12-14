@@ -1,0 +1,10 @@
+# Allowlist: only what the ms-broker build needs. The VM's build context also holds
+# lab/out/*.env (live secrets), which must never reach the build daemon.
+*
+!Cargo.toml
+!Cargo.lock
+!server/Cargo.toml
+!connectors/core
+!connectors/ms-broker
+!connectors/*/Cargo.toml
+connectors/*/target

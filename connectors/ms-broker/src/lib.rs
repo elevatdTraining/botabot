@@ -1,9 +1,256 @@
 //! ms-broker: links each person's Microsoft mailbox once, and answers the `mail` gateway's
-//! ext_authz with that person's token for the mail app. See `README.md`.
+//! ext_authz with that person's token for the mail app.
+//!
+//! - **Linking** (`:8080`, through the Entra-checked `kagent` gateway): auth code + PKCE against
+//!   the `botabot-lab-mail` app, run by the broker itself, so the refresh token goes from Entra
+//!   straight here. The account that signs in must be the account that started the link.
+//! - **Each tool call** (`:8081`, ext_authz, reached only by the `mail` gateway): the session's
+//!   actor token -> kagent -> the person who created the session -> their refresh token -> an
+//!   access token for the mail app, handed back in `x-user-assertion` for the gateway's OBO.
+//!
+//! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
+//! unlinked people get nothing; one audit line per decision, never a token.
 
+pub mod authz;
 pub mod entra;
 pub mod identity;
+pub mod link;
 pub mod store;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use connector_core::Secret;
+use serde::Deserialize;
+
+pub use authz::authz_router;
+pub use entra::{Claims, EntraVerifier};
+pub use identity::{Identity, IdentityError, Owner};
+pub use link::link_router;
+pub use store::{KubeStore, Link, LinkStore, MemoryStore};
+
+/// The role the mail app's tokens must carry: only people given it may link mail.
+pub const MAIL_ROLE: &str = "Botabot.Mail";
+/// The role a Botabot sign-in must carry to link, check or unlink.
+pub const USER_ROLE: &str = "Botabot.User";
+
+/// Settings, from the environment in the pod (see [`Config::from_env`]).
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Audience of the Botabot sign-in tokens (`ENTRA_AUDIENCE`).
+    pub entra_audience: String,
+    pub mail_tenant_id: String,
+    /// The mail app (`botabot-lab-mail`): the link's client, and its tokens' audience.
+    pub mail_client_id: String,
+    pub mail_client_secret: Secret,
+    /// `api://<mail app>/access_as_user`.
+    pub mail_scope: String,
+    /// Where Entra sends the browser back (`https://<vm>/mail/callback`).
+    pub callback_url: String,
+    /// `https://login.microsoftonline.com`, or a test stub.
+    pub token_base_url: String,
+    /// How long a started link may wait for its callback.
+    pub link_ttl: Duration,
+}
+
+impl Config {
+    /// `ENTRA_AUDIENCE`, `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE`,
+    /// `CALLBACK_URL` (all required) and `TOKEN_BASE_URL` (a test override: `http` allowed only
+    /// there; default `https://login.microsoftonline.com`).
+    pub fn from_env() -> anyhow::Result<Config> {
+        let var = |k: &str| -> anyhow::Result<String> {
+            let v = std::env::var(k).with_context(|| format!("{k} is not set"))?;
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                bail!("{k} is blank");
+            }
+            Ok(v)
+        };
+        let tenant = var("MAIL_TENANT_ID")?;
+        if !tenant.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            bail!("MAIL_TENANT_ID must be a tenant id or domain");
+        }
+        let callback = var("CALLBACK_URL")?;
+        if !callback.starts_with("https://") {
+            bail!("CALLBACK_URL must be https");
+        }
+        let token_base_url = match std::env::var("TOKEN_BASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
+            _ => "https://login.microsoftonline.com".to_string(),
+        };
+        Ok(Config {
+            entra_audience: var("ENTRA_AUDIENCE")?,
+            mail_tenant_id: tenant,
+            mail_client_id: var("MAIL_CLIENT_ID")?,
+            mail_client_secret: Secret::from_env("MAIL_CLIENT_SECRET")?,
+            mail_scope: var("MAIL_SCOPE")?,
+            callback_url: callback,
+            token_base_url,
+            link_ttl: Duration::from_secs(600),
+        })
+    }
+
+    fn token_url(&self) -> String {
+        format!("{}/{}/oauth2/v2.0/token", self.token_base_url.trim_end_matches('/'), self.mail_tenant_id)
+    }
+}
+
+/// A mail-app access token held for one person.
+pub(crate) struct Cached {
+    pub token: Secret,
+    pub upn: String,
+    /// 5 minutes before the token expires.
+    pub until: Instant,
+}
+
+/// One person's token slot. Its async mutex is held across a refresh, so concurrent calls for
+/// the same person wait for one refresh instead of each starting their own (and racing to save
+/// the rotated refresh token).
+pub(crate) type Slot = Arc<tokio::sync::Mutex<Option<Cached>>>;
+
+/// A link waiting for its callback: who started it, and the PKCE verifier.
+pub(crate) struct Pending {
+    pub oid: String,
+    pub verifier: String,
+    pub until: Instant,
+}
+
+pub struct Broker<S: LinkStore> {
+    config: Config,
+    pub(crate) identity: Identity,
+    pub(crate) entra: EntraVerifier,
+    store: S,
+    http: reqwest::Client,
+    /// state -> pending link (single use).
+    pub(crate) pending: Mutex<HashMap<String, Pending>>,
+    /// oid -> token slot.
+    slots: Mutex<HashMap<String, Slot>>,
+}
+
+impl<S: LinkStore> Broker<S> {
+    pub fn new(config: Config, identity: Identity, entra: EntraVerifier, store: S) -> anyhow::Result<Arc<Self>> {
+        let url = reqwest::Url::parse(&config.token_base_url).context("TOKEN_BASE_URL")?;
+        if !matches!(url.scheme(), "https" | "http") {
+            bail!("TOKEN_BASE_URL must be http(s)");
+        }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("botabot-ms-broker/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Arc::new(Broker {
+            config,
+            identity,
+            entra,
+            store,
+            http,
+            pending: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    pub(crate) fn slot(&self, oid: &str) -> Slot {
+        self.slots.lock().unwrap().entry(oid.to_string()).or_default().clone()
+    }
+
+    /// Calls the mail app's token endpoint with `form` (the client id and secret are added).
+    pub(crate) async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
+        let c = &self.config;
+        let mut body: Vec<(&str, &str)> =
+            vec![("client_id", &c.mail_client_id), ("client_secret", c.mail_client_secret.expose_secret())];
+        body.extend_from_slice(form);
+        let resp = self
+            .http
+            .post(c.token_url())
+            .form(&body)
+            .send()
+            .await
+            // without_url: the URL carries nothing secret, but keep the text short.
+            .map_err(|e| TokenError::Unreachable(e.without_url().to_string()))?;
+        let status = resp.status().as_u16();
+        let data = identity::read_capped(resp, 1 << 20).await.map_err(TokenError::Unreachable)?;
+        if status >= 500 {
+            return Err(TokenError::Unreachable(format!("Entra returned {status}")));
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            access_token: String,
+            #[serde(default)]
+            refresh_token: Option<String>,
+            #[serde(default)]
+            expires_in: Option<serde_json::Value>,
+            #[serde(default)]
+            error: String,
+        }
+        let raw: Raw = serde_json::from_slice(&data)
+            .map_err(|_| TokenError::Unreachable(format!("Entra returned {status} with no JSON")))?;
+        if status != 200 || !raw.error.is_empty() || raw.access_token.is_empty() {
+            let code = if raw.error.is_empty() { format!("HTTP {status}") } else { raw.error };
+            // Only the error code, never its description (it can quote what was sent).
+            return Err(match code.as_str() {
+                "invalid_grant" | "interaction_required" | "consent_required" => TokenError::Grant(code),
+                _ => TokenError::Refused(code),
+            });
+        }
+        let expires_in = match raw.expires_in {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => s.parse().ok(),
+            _ => None,
+        }
+        .unwrap_or(0);
+        Ok(TokenReply {
+            access_token: Secret::new(raw.access_token),
+            refresh_token: raw.refresh_token.filter(|r| !r.trim().is_empty()).map(Secret::new),
+            expires_in: Duration::from_secs(expires_in),
+        })
+    }
+}
+
+/// What the token endpoint returned. Secrets stay wrapped.
+pub(crate) struct TokenReply {
+    pub access_token: Secret,
+    pub refresh_token: Option<Secret>,
+    pub expires_in: Duration,
+}
+
+#[derive(Debug)]
+pub(crate) enum TokenError {
+    /// The grant itself is dead (refresh token revoked or expired, consent withdrawn, password
+    /// reset, or Entra wants the person to sign in again): only linking again fixes it.
+    Grant(String),
+    /// Entra refused the broker's request for another reason (its own credential, say).
+    Refused(String),
+    /// Entra couldn't be reached, or failed.
+    Unreachable(String),
+}
+
+/// A JSON error body, `{"error": msg}`.
+pub(crate) fn error_json(status: axum::http::StatusCode, msg: &str) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (status, axum::Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// The bearer token from an `Authorization` header (`Bearer` in any case), trimmed.
+pub(crate) fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let v = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim()).filter(|t| !t.is_empty())
+}
 
 #[cfg(test)]
 pub(crate) mod testutil;
+
+#[cfg(test)]
+mod tests;
