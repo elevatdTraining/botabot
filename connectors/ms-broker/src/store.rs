@@ -4,8 +4,11 @@
 //! is), labelled `botabot.dev/link: mail`, and holds the person's oid, UPN, refresh token and link
 //! time. The broker reaches the API server with its pod's service-account token (reread on each
 //! call; kubelet rotates it) and CA. Its Role allows only Secrets in its own namespace.
+//!
+//! Tainted sessions (D1) are Secrets too: `taint-<first 20 hex of sha256(session)>`, labelled
+//! `botabot.dev/taint: "true"`, with no data at all, so nothing of the session is kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -36,6 +39,18 @@ pub trait LinkStore: Send + Sync + 'static {
     fn put(&self, link: &Link) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Removes the person's link; removing none is not an error.
     fn delete(&self, oid: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Marks `session` tainted (D1), for good; tainting it again is not an error.
+    fn taint(&self, session: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Whether `session` was marked tainted. An error when the store can't tell.
+    fn is_tainted(&self, session: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+}
+
+/// The label every taint Secret carries.
+pub const TAINT_LABEL: &str = "botabot.dev/taint";
+
+/// The taint Secret's name for a session: a hash, so the name reveals nothing of the session.
+pub fn taint_secret_name(session: &str) -> String {
+    format!("taint-{}", &hex::encode(Sha256::digest(session.as_bytes()))[..20])
 }
 
 /// The Secret's name for a person: a hash, so the name reveals nothing about whose it is.
@@ -187,28 +202,70 @@ impl LinkStore for KubeStore {
         }
         Ok(())
     }
+
+    async fn taint(&self, session: &str) -> anyhow::Result<()> {
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": taint_secret_name(session),
+                "namespace": self.namespace,
+                "labels": { TAINT_LABEL: "true", "app.kubernetes.io/managed-by": "ms-broker" },
+            },
+            "type": "Opaque",
+        });
+        let (status, _) = self.send(reqwest::Method::POST, &self.path(None), Some(&body)).await?;
+        // 409: already tainted.
+        if status >= 300 && status != 409 {
+            bail!("saving taint: HTTP {status}");
+        }
+        Ok(())
+    }
+
+    async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
+        let (status, data) =
+            self.send(reqwest::Method::GET, &self.path(Some(&taint_secret_name(session))), None).await?;
+        match status {
+            404 => Ok(false),
+            200 => {
+                let secret: Value = serde_json::from_slice(&data).context("reading taint")?;
+                Ok(secret["metadata"]["labels"][TAINT_LABEL] == "true")
+            }
+            s => bail!("reading taint: HTTP {s}"),
+        }
+    }
 }
 
 /// Links in memory: for tests, and for running the broker on a laptop.
 #[derive(Default)]
-pub struct MemoryStore(Mutex<HashMap<String, Link>>);
+pub struct MemoryStore {
+    links: Mutex<HashMap<String, Link>>,
+    tainted: Mutex<HashSet<String>>,
+}
 
 impl LinkStore for MemoryStore {
     async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
-        Ok(self.0.lock().unwrap().get(oid).cloned())
+        Ok(self.links.lock().unwrap().get(oid).cloned())
     }
     async fn put(&self, link: &Link) -> anyhow::Result<()> {
-        self.0.lock().unwrap().insert(link.oid.clone(), link.clone());
+        self.links.lock().unwrap().insert(link.oid.clone(), link.clone());
         Ok(())
     }
     async fn delete(&self, oid: &str) -> anyhow::Result<()> {
-        self.0.lock().unwrap().remove(oid);
+        self.links.lock().unwrap().remove(oid);
         Ok(())
+    }
+    async fn taint(&self, session: &str) -> anyhow::Result<()> {
+        self.tainted.lock().unwrap().insert(session.to_string());
+        Ok(())
+    }
+    async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
+        Ok(self.tainted.lock().unwrap().contains(session))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil;
     use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -257,9 +314,56 @@ mod tests {
         s.delete("a").await.unwrap(); // deleting nothing is fine
     }
 
+    #[test]
+    fn taint_secret_name_hides_the_session() {
+        let name = taint_secret_name("session-1");
+        assert_eq!(name, format!("taint-{}", &hex::encode(Sha256::digest(b"session-1"))[..20]));
+        assert!(!name.contains("session-1"));
+        assert_ne!(name, taint_secret_name("session-2"));
+        assert_ne!(name, secret_name("session-1"));
+    }
+
+    #[tokio::test]
+    async fn memory_store_taints() {
+        let s = MemoryStore::default();
+        assert!(!s.is_tainted("s1").await.unwrap());
+        s.taint("s1").await.unwrap();
+        s.taint("s1").await.unwrap();
+        assert!(s.is_tainted("s1").await.unwrap());
+        assert!(!s.is_tainted("s2").await.unwrap());
+        // A taint isn't a link.
+        assert!(s.get("s1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn kube_store_taints() {
+        let (api, secrets, _) = fake_api().await;
+        let dir = std::env::temp_dir().join(format!("ms-broker-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("sa-token-3");
+        std::fs::write(&token_file, "kube-sa").unwrap();
+        let s = KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
+        assert!(!s.is_tainted("s1").await.unwrap());
+        s.taint("s1").await.unwrap();
+        s.taint("s1").await.unwrap(); // already there: fine
+        assert!(s.is_tainted("s1").await.unwrap());
+        assert!(!s.is_tainted("s2").await.unwrap());
+        let stored = secrets.lock().unwrap().get(&taint_secret_name("s1")).cloned().unwrap();
+        assert_eq!(stored["metadata"]["labels"]["botabot.dev/taint"], "true");
+        // A Secret under that name without the label isn't a taint.
+        let mut other = stored.clone();
+        other["metadata"]["labels"] = json!({});
+        secrets.lock().unwrap().insert(taint_secret_name("s3"), other);
+        assert!(!s.is_tainted("s3").await.unwrap());
+        // Unreachable: an error, never "not tainted".
+        let down = KubeStore::new("http://127.0.0.1:9", "mail", token_file.to_str().unwrap(), None).unwrap();
+        assert!(down.is_tainted("s1").await.is_err());
+        assert!(down.taint("s1").await.is_err());
+    }
+
     /// A fake API server holding Secrets in one namespace; records each request's method, path
     /// and Authorization header.
-    async fn fake_api() -> (String, Arc<Mutex<HashMap<String, Value>>>, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn fake_api() -> (String, Arc<Mutex<HashMap<String, Value>>>, Arc<Mutex<Vec<String>>>) {
         let secrets = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let saw = Arc::new(Mutex::new(Vec::<String>::new()));
         let app = axum::Router::new().fallback({
@@ -293,6 +397,9 @@ mod tests {
                         Method::POST => {
                             let v: Value = serde_json::from_slice(&body).unwrap();
                             let name = v["metadata"]["name"].as_str().unwrap().to_string();
+                            if map.contains_key(&name) {
+                                return (StatusCode::CONFLICT, axum::Json(json!({"reason": "AlreadyExists"})));
+                            }
                             map.insert(name, v.clone());
                             (StatusCode::CREATED, axum::Json(v))
                         }

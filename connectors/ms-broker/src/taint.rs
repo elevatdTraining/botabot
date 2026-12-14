@@ -1,0 +1,577 @@
+//! D1: once a session has had an answer from the mail agent it is tainted for good, and its
+//! outbound tools need the person's one-time confirmation in Botabot.
+//!
+//! - **`:8083`** (internal, from `delegate-mcp` and `git-broker` only):
+//!   `POST /taint {"session"}` marks a session tainted (204), persisted in the store so a restart
+//!   can't clear it. `POST /taint/check {actor_token, op, summary}` answers git-broker:
+//!   `{"allow": bool, "message"?}`; ops starting `git push ` or `pull request ` are gated.
+//! - **`:8084`** (the tools gateway's ext_authz, with the request's body): the JSON-RPC body (one
+//!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]). With none,
+//!   the call passes without asking anyone. Otherwise the actor token is resolved to its session;
+//!   untainted, it passes; tainted, each gated call needs a one-shot approval, or the request is
+//!   refused with 403 `needs your confirmation in Botabot: <tool> <summary>` and the call is held
+//!   for the session's creator to confirm. A body that can't be read while tainted is refused.
+//! - **The person** (`:8080`, routes in [`crate::link`]): lists their held calls and allows or
+//!   denies each. An approval is for that exact call (session, tool, arguments) and is spent by
+//!   the first request that uses it.
+//!
+//! Held calls and approvals live in memory for 24 hours: a restart drops them, and the assistant's
+//! next try holds the call again. Audit lines name the session, person, tool and decision; never
+//! the arguments, the summary or a token.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::authz::NO_ACTOR;
+use crate::identity::{IdentityError, Owner};
+use crate::store::LinkStore;
+use crate::{Broker, bearer, error_json};
+
+/// The tools whose arguments leave the person's control (MCP tool names, exact).
+pub const GATED_TOOLS: [&str; 4] = ["web_fetch_exa", "web_search_exa", "save_issue", "save_comment"];
+/// git-broker ops that are gated (prefixes of `op`).
+pub const GATED_OPS: [&str; 2] = ["git push ", "pull request "];
+/// The start of every refusal for want of a confirmation.
+pub const CONFIRM: &str = "needs your confirmation in Botabot";
+/// How long a held call, or an approval, is kept.
+pub const PENDING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// A summary's length, in characters.
+pub const SUMMARY_CHARS: usize = 200;
+
+/// A call held for the person's confirmation.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub id: String,
+    pub session: String,
+    /// The session creator's oid: the only person who may see or confirm it.
+    pub person: String,
+    pub tool: String,
+    pub summary: String,
+    /// RFC 3339.
+    pub created_at: String,
+    fingerprint: String,
+    until: Instant,
+}
+
+/// What the person's app sees of a held call.
+#[derive(Serialize)]
+pub(crate) struct HeldView {
+    id: String,
+    session: String,
+    tool: String,
+    summary: String,
+    created_at: String,
+}
+
+/// Tainted sessions seen (a cache: the store is the record), held calls and approvals.
+#[derive(Default)]
+pub struct Taints {
+    tainted: Mutex<HashSet<String>>,
+    state: Mutex<Book>,
+}
+
+#[derive(Default)]
+struct Book {
+    /// id -> held call.
+    held: HashMap<String, Held>,
+    /// fingerprint -> until when the one-shot approval may be used.
+    approved: HashMap<String, Instant>,
+}
+
+impl Book {
+    fn expire(&mut self, now: Instant) {
+        self.held.retain(|_, h| now < h.until);
+        self.approved.retain(|_, until| now < *until);
+    }
+}
+
+impl Taints {
+    /// Holds a call for `person` to confirm, unless the same call is already held.
+    pub(crate) fn hold(&self, session: &str, person: &str, call: &Call, now: Instant) {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        if st.held.values().any(|h| h.fingerprint == call.fingerprint) {
+            return;
+        }
+        let id = hex::encode(random(16));
+        st.held.insert(
+            id.clone(),
+            Held {
+                id,
+                session: session.to_string(),
+                person: person.to_string(),
+                tool: call.tool.clone(),
+                summary: call.summary.clone(),
+                created_at: rfc3339_now(),
+                fingerprint: call.fingerprint.clone(),
+                until: now + PENDING_TTL,
+            },
+        );
+    }
+
+    /// Spends one approval for each of `calls` if every one has one; otherwise spends none.
+    /// Returns the calls without an approval.
+    pub(crate) fn take_approvals<'c>(&self, calls: &'c [Call], now: Instant) -> Vec<&'c Call> {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        let missing: Vec<&Call> = calls.iter().filter(|c| !st.approved.contains_key(&c.fingerprint)).collect();
+        if missing.is_empty() {
+            for c in calls {
+                st.approved.remove(&c.fingerprint);
+            }
+        }
+        missing
+    }
+
+    /// `person`'s held calls, oldest first.
+    pub(crate) fn held_for(&self, person: &str, now: Instant) -> Vec<HeldView> {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        let mut mine: Vec<&Held> = st.held.values().filter(|h| h.person == person).collect();
+        mine.sort_by_key(|h| h.until);
+        mine.into_iter()
+            .map(|h| HeldView {
+                id: h.id.clone(),
+                session: h.session.clone(),
+                tool: h.tool.clone(),
+                summary: h.summary.clone(),
+                created_at: h.created_at.clone(),
+            })
+            .collect()
+    }
+
+    /// Settles `person`'s held call `id`: allowed, the same call passes once; denied, it's dropped.
+    /// `None` when there's no such call for this person (someone else's id included).
+    pub(crate) fn confirm(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<Held> {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        if st.held.get(id).is_none_or(|h| h.person != person) {
+            return None;
+        }
+        let held = st.held.remove(id)?;
+        if allow {
+            st.approved.insert(held.fingerprint.clone(), now + PENDING_TTL);
+        }
+        Some(held)
+    }
+}
+
+fn random(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).expect("system randomness");
+    buf
+}
+
+fn rfc3339_now() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    now.replace_nanosecond(0).unwrap_or(now).format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
+}
+
+/// One gated call: what the person is shown, and what identifies it exactly.
+#[derive(Clone, Debug)]
+pub(crate) struct Call {
+    pub tool: String,
+    pub summary: String,
+    pub fingerprint: String,
+}
+
+impl Call {
+    /// `tool` with `args` in `session`. The fingerprint is sha256 over the session, the tool and
+    /// the arguments as canonical JSON (keys sorted), so key order doesn't make another call.
+    pub(crate) fn new(session: &str, tool: &str, args: &Value) -> Call {
+        let canonical = canonical(args);
+        let mut h = Sha256::new();
+        for part in [session, tool, &canonical] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        let summary = match args {
+            Value::String(s) => one_line(s),
+            _ => one_line(&canonical),
+        };
+        Call { tool: one_line(tool), summary, fingerprint: hex::encode(h.finalize()) }
+    }
+
+    fn message(&self) -> String {
+        format!("{CONFIRM}: {} {}", self.tool, self.summary)
+    }
+}
+
+/// Compact JSON with object keys sorted, at every depth.
+fn canonical(v: &Value) -> String {
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    write(&m[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            scalar => out.push_str(&scalar.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(v, &mut out);
+    out
+}
+
+/// No line breaks or other control characters, and at most [`SUMMARY_CHARS`] characters.
+fn one_line(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(SUMMARY_CHARS).collect()
+}
+
+/// A JSON value that refuses duplicate object keys: different parsers keep different duplicates
+/// (`{"name":"get_issue","name":"save_issue"}`), so a body with any is unreadable.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(v).map(Value::Number).ok_or_else(|| E::custom("not a JSON number"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Strict(v)) = seq.next_element()? {
+            out.push(v);
+        }
+        Ok(Value::Array(out))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let Strict(v) = map.next_value()?;
+            if out.contains_key(&k) {
+                return Err(de::Error::custom("duplicate key"));
+            }
+            out.insert(k, v);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// The gated `tools/call`s in a JSON-RPC body (one message or a batch), as (tool, arguments).
+/// `Err` when the body can't be read with certainty; an empty body has none.
+fn gated_calls(body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    let Strict(v) = serde_json::from_slice(body).map_err(|_| ())?;
+    let messages = match v {
+        Value::Array(a) => a,
+        m @ Value::Object(_) => vec![m],
+        _ => return Err(()),
+    };
+    let mut out = Vec::new();
+    for m in messages {
+        let Value::Object(mut m) = m else { return Err(()) };
+        if m.get("method").and_then(Value::as_str) != Some("tools/call") {
+            continue;
+        }
+        let Some(Value::Object(mut params)) = m.remove("params") else { return Err(()) };
+        let Some(Value::String(name)) = params.remove("name") else { return Err(()) };
+        if GATED_TOOLS.contains(&name.as_str()) {
+            out.push((name, params.remove("arguments").unwrap_or(Value::Null)));
+        }
+    }
+    Ok(out)
+}
+
+/// A held call's name for the log: the tool, or for git ops only the kind (`git-push`,
+/// `pull-request`), so the repository stays out of it.
+pub(crate) fn log_name(tool: &str) -> &str {
+    if tool.starts_with("git push ") {
+        "git-push"
+    } else if tool.starts_with("pull request ") {
+        "pull-request"
+    } else {
+        tool
+    }
+}
+
+fn audit(session: &str, person: &str, tool: &str, decision: &str) {
+    log::info!("audit session={session} person={person} tool={tool} decision={decision}");
+}
+
+/// Whether `session` is tainted: known here, or in the store (and then remembered: a taint is
+/// never lifted while the session lives).
+async fn is_tainted<S: LinkStore>(b: &Broker<S>, session: &str) -> anyhow::Result<bool> {
+    if b.taints.tainted.lock().unwrap().contains(session) {
+        return Ok(true);
+    }
+    let tainted = b.store().is_tainted(session).await?;
+    if tainted {
+        b.taints.tainted.lock().unwrap().insert(session.to_string());
+    }
+    Ok(tainted)
+}
+
+/// The internal taint API (`:8083`): `delegate-mcp` and `git-broker` only.
+pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
+    Router::new()
+        .route("/taint", post(taint::<S>))
+        .route("/taint/check", post(check::<S>))
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .with_state(broker)
+}
+
+#[derive(Deserialize)]
+struct TaintBody {
+    session: String,
+}
+
+async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
+    let session = match serde_json::from_slice::<TaintBody>(&body) {
+        Ok(t) if !t.session.trim().is_empty() && t.session.len() <= 256 => t.session,
+        _ => return error_json(StatusCode::BAD_REQUEST, "expected {\"session\": \"<session id>\"}"),
+    };
+    if let Err(e) = b.store().taint(&session).await {
+        log::error!("audit session={} decision=taint-failed error={e:#}", session.escape_default());
+        return error_json(StatusCode::BAD_GATEWAY, "couldn't record the taint");
+    }
+    b.taints.tainted.lock().unwrap().insert(session.clone());
+    log::info!("audit session={} decision=tainted", session.escape_default());
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct CheckBody {
+    actor_token: String,
+    op: String,
+    #[serde(default)]
+    summary: String,
+}
+
+/// git-broker's check: `{allow, message?}`.
+async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<CheckBody>(&body) else {
+        return error_json(StatusCode::BAD_REQUEST, "expected {\"actor_token\", \"op\", \"summary\"}");
+    };
+    let allow = || axum::Json(json!({ "allow": true })).into_response();
+    let deny = |m: &str| axum::Json(json!({ "allow": false, "message": m })).into_response();
+    if !GATED_OPS.iter().any(|p| req.op.starts_with(p)) {
+        return allow();
+    }
+    let kind = log_name(&req.op);
+    let owner = match owner(&b, &req.actor_token).await {
+        Ok(o) => o,
+        Err(r) => {
+            return match r {
+                OwnerError::Down(m) => error_json(StatusCode::BAD_GATEWAY, &m),
+                OwnerError::Refused(_, m) => deny(&m),
+            };
+        }
+    };
+    match is_tainted(&b, &owner.session).await {
+        Ok(false) => {
+            audit(&owner.session, &owner.creator, kind, "allow-untainted");
+            allow()
+        }
+        Ok(true) => {
+            let call = Call::new(&owner.session, &req.op, &Value::String(req.summary));
+            let calls = [call];
+            let now = Instant::now();
+            if b.taints.take_approvals(&calls, now).is_empty() {
+                audit(&owner.session, &owner.creator, kind, "allow-confirmed");
+                return allow();
+            }
+            b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+            audit(&owner.session, &owner.creator, kind, "held");
+            deny(&calls[0].message())
+        }
+        Err(e) => {
+            log::error!("audit session={} person={} decision=error-store error={e:#}", owner.session, owner.creator);
+            error_json(StatusCode::BAD_GATEWAY, "the broker couldn't read the session's taint: try again shortly")
+        }
+    }
+}
+
+enum OwnerError {
+    /// A denial: its status and message.
+    Refused(StatusCode, String),
+    /// kagent couldn't be reached.
+    Down(String),
+}
+
+async fn owner<S: LinkStore>(b: &Broker<S>, actor: &str) -> Result<Owner, OwnerError> {
+    match b.identity.owner(actor).await {
+        Ok(o) => Ok(o),
+        Err(e @ (IdentityError::NoActor | IdentityError::Rejected(_))) => {
+            log::info!("audit decision=deny-no-actor detail={}", e.to_string().escape_default());
+            Err(OwnerError::Refused(StatusCode::UNAUTHORIZED, NO_ACTOR.into()))
+        }
+        Err(IdentityError::NotAPerson(m)) => {
+            log::info!("audit decision=deny-not-a-person detail={}", m.escape_default());
+            Err(OwnerError::Refused(
+                StatusCode::FORBIDDEN,
+                format!("{m}: this tool is used only in a session a person started in Botabot"),
+            ))
+        }
+        Err(IdentityError::Unreachable(m)) => {
+            log::warn!("audit decision=error-kagent detail={}", m.escape_default());
+            Err(OwnerError::Down("the broker couldn't reach kagent: try again shortly".into()))
+        }
+    }
+}
+
+/// The tools gateway's ext_authz (`:8084`): every method and path; the body is the original
+/// request's.
+pub fn tools_authz_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
+    Router::new().fallback(tools_check::<S>).with_state(broker)
+}
+
+async fn tools_check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap, body: Bytes) -> Response {
+    let calls = gated_calls(&body);
+    if matches!(calls, Ok(ref c) if c.is_empty()) {
+        // Housekeeping and ungated tools: nothing to decide.
+        return StatusCode::OK.into_response();
+    }
+    let owner = match owner(&b, bearer(&headers).unwrap_or("")).await {
+        Ok(o) => o,
+        Err(OwnerError::Refused(status, m)) => return error_json(status, &m),
+        Err(OwnerError::Down(m)) => return error_json(StatusCode::BAD_GATEWAY, &m),
+    };
+    let (session, person) = (owner.session.as_str(), owner.creator.as_str());
+    let tools = match &calls {
+        Ok(c) => c.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(","),
+        Err(()) => "-".into(),
+    };
+    match is_tainted(&b, session).await {
+        Ok(false) => {
+            audit(session, person, &tools, "allow-untainted");
+            return StatusCode::OK.into_response();
+        }
+        Ok(true) => {}
+        Err(e) => {
+            log::error!("audit session={session} person={person} decision=error-store error={e:#}");
+            return error_json(
+                StatusCode::BAD_GATEWAY,
+                "the broker couldn't read the session's taint: try again shortly",
+            );
+        }
+    }
+    let Ok(calls) = calls else {
+        audit(session, person, "-", "deny-unreadable");
+        return error_json(StatusCode::FORBIDDEN, &format!("{CONFIRM}: unreadable request"));
+    };
+    let calls: Vec<Call> = calls.iter().map(|(tool, args)| Call::new(session, tool, args)).collect();
+    let now = Instant::now();
+    let missing = b.taints.take_approvals(&calls, now);
+    let Some(first) = missing.first() else {
+        audit(session, person, &tools, "allow-confirmed");
+        return StatusCode::OK.into_response();
+    };
+    for c in &missing {
+        b.taints.hold(session, person, c, now);
+        audit(session, person, log_name(&c.tool), "held");
+    }
+    error_json(StatusCode::FORBIDDEN, &first.message())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: Value) -> Call {
+        Call::new("s", "web_search_exa", &args)
+    }
+
+    #[test]
+    fn held_calls_and_approvals_expire_after_a_day() {
+        let t = Taints::default();
+        let now = Instant::now();
+        t.hold("s", "oid-a", &call(json!({"q": 1})), now);
+        assert_eq!(t.held_for("oid-a", now + PENDING_TTL - Duration::from_secs(1)).len(), 1);
+        assert!(t.held_for("oid-a", now + PENDING_TTL).is_empty());
+
+        t.hold("s", "oid-a", &call(json!({"q": 2})), now);
+        let id = t.held_for("oid-a", now)[0].id.clone();
+        assert!(t.confirm("oid-a", &id, true, now).is_some());
+        let calls = [call(json!({"q": 2}))];
+        assert_eq!(t.take_approvals(&calls, now + PENDING_TTL).len(), 1, "a day-old approval was used");
+    }
+
+    #[test]
+    fn fingerprint_separates_its_parts() {
+        let a = Call::new("ab", "c", &json!(null));
+        let b = Call::new("a", "bc", &json!(null));
+        assert_ne!(a.fingerprint, b.fingerprint);
+        assert_eq!(
+            Call::new("s", "t", &json!({"a": 1, "b": [{"y": 1, "x": 2}]})).fingerprint,
+            Call::new("s", "t", &json!({"b": [{"x": 2, "y": 1}], "a": 1})).fingerprint
+        );
+    }
+
+    #[test]
+    fn gated_calls_reads_batches_and_refuses_the_odd() {
+        let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "save_issue"}}]);
+        let got = gated_calls(body.to_string().as_bytes()).unwrap();
+        assert_eq!(got, vec![("save_issue".to_string(), Value::Null)]);
+        assert!(gated_calls(b"  \n").unwrap().is_empty());
+        for bad in [&b"nope"[..], b"null", b"[null]", br#"{"a":1,"a":2}"#, br#"{"method":"tools/call","params":[]}"#] {
+            assert!(gated_calls(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+}

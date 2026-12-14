@@ -8,6 +8,9 @@
 //! and the PKCE verifier, verifies the access token it gets (audience: the mail app; role
 //! `Botabot.Mail`), and stores the refresh token only if the account that signed in is the account
 //! that started the link.
+//!
+//! D1's confirmations are here too: `GET /link/taint/pending` lists the caller's calls held for
+//! confirmation, `POST /link/taint/confirm {id, allow}` settles one of them (see [`crate::taint`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +36,8 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/mail/callback", get(callback::<S>))
         .route("/mail/status", get(status::<S>))
         .route("/mail/unlink", post(unlink::<S>))
+        .route("/link/taint/pending", get(taint_pending::<S>))
+        .route("/link/taint/confirm", post(taint_confirm::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -256,5 +261,45 @@ async fn unlink<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMa
     *cached = None;
     drop(cached);
     log::info!("audit person={} decision=unlinked", who.oid);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn taint_pending<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {
+    let who = match person(&b, &headers).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    axum::Json(b.taints.held_for(&who.oid, Instant::now())).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConfirmBody {
+    id: String,
+    allow: bool,
+}
+
+async fn taint_confirm<S: LinkStore>(
+    State(b): State<Arc<Broker<S>>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let who = match person(&b, &headers).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let Ok(req) = serde_json::from_slice::<ConfirmBody>(&body) else {
+        return error_json(StatusCode::BAD_REQUEST, "expected {\"id\": \"...\", \"allow\": true|false}");
+    };
+    // Someone else's id is the same 404 as an unknown one.
+    let Some(held) = b.taints.confirm(&who.oid, &req.id, req.allow, Instant::now()) else {
+        return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
+    };
+    let decision = if req.allow { "confirmed" } else { "declined" };
+    log::info!(
+        "audit session={} person={} tool={} decision={decision}",
+        held.session,
+        who.oid,
+        crate::taint::log_name(&held.tool)
+    );
     StatusCode::NO_CONTENT.into_response()
 }

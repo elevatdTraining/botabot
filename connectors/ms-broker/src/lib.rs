@@ -7,6 +7,8 @@
 //! - **Each tool call** (`:8081`, ext_authz, reached only by the `mail` gateway): the session's
 //!   actor token -> kagent -> the person who created the session -> their refresh token -> an
 //!   access token for the mail app, handed back in `x-user-assertion` for the gateway's OBO.
+//! - **Taint and confirmations** (D1, [`taint`]): `:8083` for `delegate-mcp` and `git-broker`,
+//!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
 //!
 //! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
 //! unlinked people get nothing; one audit line per decision, never a token.
@@ -17,6 +19,7 @@ pub mod entra;
 pub mod identity;
 pub mod link;
 pub mod store;
+pub mod taint;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,7 @@ pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
 pub use link::link_router;
 pub use store::{KubeStore, Link, LinkStore, MemoryStore};
+pub use taint::{taint_router, tools_authz_router};
 
 /// The role the mail app's tokens must carry: only people given it may link mail.
 pub const MAIL_ROLE: &str = "Botabot.Mail";
@@ -174,6 +178,8 @@ pub struct Broker<S: LinkStore> {
     slots: Mutex<HashMap<String, Slot>>,
     /// Entra Agent ID: the agents' identities, the blueprint's credential, the token caches.
     pub(crate) agents: Option<agentid::Agents>,
+    /// D1: tainted sessions seen, calls held for confirmation, approvals.
+    pub(crate) taints: taint::Taints,
 }
 
 impl<S: LinkStore> Broker<S> {
@@ -207,6 +213,7 @@ impl<S: LinkStore> Broker<S> {
             pending: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             agents,
+            taints: taint::Taints::default(),
         }))
     }
 

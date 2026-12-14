@@ -158,6 +158,8 @@ struct Lab {
     broker: Arc<Broker<MemoryStore>>,
     entra: Arc<FakeEntra>,
     entra_url: String,
+    kagent: String,
+    sa_file: String,
 }
 
 /// Sessions: `a` (created by oid-a), `b` (oid-b), `c` (oid-c, never linked), `sched` (a service
@@ -170,6 +172,8 @@ async fn lab_with(ttl: Duration) -> Lab {
         session("sched", "system:serviceaccount:kagent:scheduler".into()),
         FakeSession { agent: "assistant".into(), ..session("assist", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "mail-probe".into(), ..session("probe", creator_id(ISSUER, "oid-a")) },
+        FakeSession { agent: "assistant".into(), ..session("assist-b", creator_id(ISSUER, "oid-b")) },
+        FakeSession { agent: "assistant".into(), ..session("sched-assist", "system:serviceaccount:kagent:x".into()) },
     ];
     let kagent = testutil::fake_kagent(sessions, SA).await;
     let (entra_url, entra) = fake_entra().await;
@@ -200,7 +204,7 @@ async fn lab_with(ttl: Duration) -> Lab {
         MemoryStore::default(),
     )
     .unwrap();
-    Lab { broker, entra, entra_url }
+    Lab { broker, entra, entra_url, kagent, sa_file: sa_file.to_str().unwrap().to_string() }
 }
 
 async fn lab() -> Lab {
@@ -225,11 +229,18 @@ impl Reply {
 }
 
 async fn call(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>) -> Reply {
+    send(app, method, uri, bearer, String::new()).await
+}
+
+async fn send(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>, body: String) -> Reply {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(b) = bearer {
         req = req.header("authorization", format!("Bearer {b}"));
     }
-    let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    if !body.is_empty() {
+        req = req.header("content-type", "application/json");
+    }
+    let resp = app.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
@@ -847,4 +858,363 @@ fn agent_ids_parse() {
     for bad in ["kagent/mail", "kagent/mail=", "=abc", "mail=abc", "kagent/mail=a,kagent/mail=b", "kagent/mail=a b"] {
         assert!(AgentIds::parse(bad).is_err(), "{bad}");
     }
+}
+
+// --- D1: the taint store and confirmations ---
+
+const CONFIRM: &str = "needs your confirmation in Botabot: ";
+
+/// A JSON-RPC `tools/call`.
+fn rpc(tool: &str, args: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+}
+
+impl Lab {
+    /// The tools gateway's ext_authz (`:8084`), with the session's actor token and the body.
+    async fn tools(&self, actor_token: Option<&str>, body: impl Into<String>) -> Reply {
+        send(crate::tools_authz_router(self.broker.clone()), "POST", "/mcp", actor_token, body.into()).await
+    }
+
+    async fn tool(&self, session: &str, tool: &str, args: Value) -> Reply {
+        self.tools(Some(&actor(session)), rpc(tool, args).to_string()).await
+    }
+
+    /// The internal taint API (`:8083`).
+    async fn taint_api(&self, path: &str, body: Value) -> Reply {
+        send(crate::taint_router(self.broker.clone()), "POST", path, None, body.to_string()).await
+    }
+
+    async fn taint(&self, session: &str) {
+        let r = self.taint_api("/taint", json!({ "session": session })).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    }
+
+    async fn pending(&self, oid: &str) -> Vec<Value> {
+        let r = self.link("GET", "/link/taint/pending", Some(&botabot(oid))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.json().as_array().unwrap().clone()
+    }
+
+    async fn confirm(&self, oid: &str, id: &str, allow: bool) -> Reply {
+        let body = json!({ "id": id, "allow": allow }).to_string();
+        send(link_router(self.broker.clone()), "POST", "/link/taint/confirm", Some(&botabot(oid)), body).await
+    }
+
+    async fn check(&self, session: &str, op: &str, summary: &str) -> Value {
+        let r =
+            self.taint_api("/taint/check", json!({"actor_token": actor(session), "op": op, "summary": summary})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.json()
+    }
+}
+
+#[tokio::test]
+async fn untainted_passes() {
+    let lab = lab().await;
+    let r = lab.tool("assist", "web_search_exa", json!({"query": "a"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(lab.pending("oid-a").await.is_empty());
+    // Another session being tainted changes nothing for this one.
+    lab.taint("session-assist-b").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn taint_api_needs_a_session() {
+    let lab = lab().await;
+    for body in [json!({}), json!({"session": ""}), json!({"session": 7}), json!("x")] {
+        let r = lab.taint_api("/taint", body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
+    }
+    let r = send(crate::taint_router(lab.broker.clone()), "POST", "/taint", None, "{nope".into()).await;
+    assert!(r.status.is_client_error(), "{}", r.status);
+}
+
+#[tokio::test]
+async fn tainted_gated_call_refused_and_pending() {
+    testutil::log_lines();
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let args = json!({"query": "zz-private-query-1"});
+    let r = lab.tool("assist", "web_search_exa", args.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], format!("{CONFIRM}web_search_exa {{\"query\":\"zz-private-query-1\"}}"));
+
+    let pending = lab.pending("oid-a").await;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let p = &pending[0];
+    assert_eq!(p["session"], "session-assist");
+    assert_eq!(p["tool"], "web_search_exa");
+    assert_eq!(p["summary"], "{\"query\":\"zz-private-query-1\"}");
+    let id = p["id"].as_str().unwrap();
+    assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    let created = p["created_at"].as_str().unwrap();
+    assert!(created.len() == 20 && created.ends_with('Z') && created.as_bytes()[10] == b'T', "{created}");
+
+    // The same call again is one pending confirmation, not two.
+    assert_eq!(lab.tool("assist", "web_search_exa", args).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.pending("oid-a").await.len(), 1);
+
+    // Pending needs a Botabot sign-in.
+    assert_eq!(lab.link("GET", "/link/taint/pending", None).await.status, StatusCode::UNAUTHORIZED);
+
+    // Audit lines name the session and tool, never the arguments or the actor token.
+    let logged = testutil::log_lines();
+    assert!(logged.iter().any(|l| l.contains("session=session-assist") && l.contains("web_search_exa")), "no audit");
+    assert!(!logged.iter().any(|l| l.contains("zz-private-query-1")), "arguments were logged");
+    assert!(!logged.iter().any(|l| l.contains(&actor("assist"))), "actor token was logged");
+}
+
+#[tokio::test]
+async fn confirm_allows_once() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let args = json!({"title": "Bug", "team": "BOT"});
+    assert_eq!(lab.tool("assist", "save_issue", args.clone()).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    assert!(lab.pending("oid-a").await.is_empty());
+    // Replaying the confirmation does nothing.
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NOT_FOUND);
+
+    // Key order doesn't make it another call.
+    let reordered = json!({"team": "BOT", "title": "Bug"});
+    assert_eq!(lab.tool("assist", "save_issue", reordered).await.status, StatusCode::OK);
+    // Once.
+    assert_eq!(lab.tool("assist", "save_issue", args).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.pending("oid-a").await.len(), 1);
+}
+
+#[tokio::test]
+async fn deny_drops_it() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
+    assert!(lab.pending("oid-a").await.is_empty());
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn confirm_is_per_call() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    lab.taint("session-assist-b").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    // Other arguments, another tool, another session: each still needs its own confirmation.
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "b"})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "web_fetch_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist-b", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    // The approved one still passes, once.
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn other_person_cannot_see_or_confirm() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    // jamie (oid-b) sees nothing and can't confirm sam's call.
+    assert!(lab.pending("oid-b").await.is_empty());
+    assert_eq!(lab.confirm("oid-b", &id, true).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(lab.confirm("oid-b", &id, false).await.status, StatusCode::NOT_FOUND);
+    // Nor can anyone without a sign-in, or with no role.
+    let body = json!({ "id": id, "allow": true }).to_string();
+    let r = send(link_router(lab.broker.clone()), "POST", "/link/taint/confirm", None, body.clone()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let no_role = jwt(json!({ "aud": AUDIENCE, "oid": "oid-a", "roles": [] }));
+    let r = send(link_router(lab.broker.clone()), "POST", "/link/taint/confirm", Some(&no_role), body).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // Still pending for sam, still held.
+    assert_eq!(lab.pending("oid-a").await.len(), 1);
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    // An unknown id is the same 404.
+    assert_eq!(lab.confirm("oid-a", "00000000000000000000000000000000", true).await.status, StatusCode::NOT_FOUND);
+    // A bad body is a 4xx, never a confirmation.
+    let r =
+        send(link_router(lab.broker.clone()), "POST", "/link/taint/confirm", Some(&botabot("oid-a")), "{".into()).await;
+    assert!(r.status.is_client_error(), "{}", r.status);
+}
+
+#[tokio::test]
+async fn batch_with_one_gated_is_refused() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        rpc("get_issue", json!({"id": "BOT-1"})),
+        rpc("save_comment", json!({"issueId": "BOT-1", "body": "x"})),
+    ]);
+    let r = lab.tools(Some(&actor("assist")), batch.to_string()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], format!("{CONFIRM}save_comment {{\"body\":\"x\",\"issueId\":\"BOT-1\"}}"));
+    // Confirming the held call lets the same batch through once.
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.tools(Some(&actor("assist")), batch.to_string()).await.status, StatusCode::OK);
+    assert_eq!(lab.tools(Some(&actor("assist")), batch.to_string()).await.status, StatusCode::FORBIDDEN);
+
+    // Two gated calls: both must be confirmed; one approval isn't spent on a refused batch.
+    let two = json!([rpc("web_search_exa", json!({"query": "p"})), rpc("web_search_exa", json!({"query": "q"}))]);
+    assert_eq!(lab.tools(Some(&actor("assist")), two.to_string()).await.status, StatusCode::FORBIDDEN);
+    let pending = lab.pending("oid-a").await;
+    let p = pending.iter().find(|p| p["summary"] == "{\"query\":\"p\"}").expect("p held");
+    assert_eq!(lab.confirm("oid-a", p["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.tools(Some(&actor("assist")), two.to_string()).await.status, StatusCode::FORBIDDEN);
+    let pending = lab.pending("oid-a").await;
+    let q = pending.iter().find(|p| p["summary"] == "{\"query\":\"q\"}").expect("q held");
+    assert_eq!(lab.confirm("oid-a", q["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.tools(Some(&actor("assist")), two.to_string()).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unparsable_body_refused_when_tainted() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let unreadable = format!("{CONFIRM}unreadable request");
+    let dup = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_issue","name":"save_comment","arguments":{}}}"#;
+    for body in [
+        "{not json",
+        "\"tools/call\"",
+        "[1, 2]",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":7}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+        dup,
+    ] {
+        let r = lab.tools(Some(&actor("assist")), body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.body);
+        assert_eq!(r.json()["error"], unreadable, "{body}");
+    }
+    assert!(lab.pending("oid-a").await.is_empty(), "nothing to confirm in an unreadable request");
+    // Untainted, an unreadable body isn't the broker's business.
+    assert_eq!(lab.tools(Some(&actor("assist-b")), "{not json").await.status, StatusCode::OK);
+    // Without a session identity, it can't tell: refused.
+    assert_eq!(lab.tools(None, "{not json").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn gated_call_needs_a_person_session() {
+    let lab = lab().await;
+    let r = lab.tools(None, rpc("web_search_exa", json!({"query": "a"})).to_string()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    let r = lab.tool("sched-assist", "web_search_exa", json!({"query": "a"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
+#[tokio::test]
+async fn housekeeping_passes() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    for body in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        rpc("get_issue", json!({"id": "BOT-1"})),
+        json!([rpc("list_issues", json!({})), {"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
+    ] {
+        let r = lab.tools(Some(&actor("assist")), body.to_string()).await;
+        assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.body);
+    }
+    // No body at all (an SSE GET, a DELETE).
+    assert_eq!(lab.tools(Some(&actor("assist")), "").await.status, StatusCode::OK);
+    assert!(lab.pending("oid-a").await.is_empty());
+}
+
+#[tokio::test]
+async fn summary_is_capped_single_line() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let long = format!("line1\nline2\r\n{}", "x".repeat(500));
+    let r = lab.tool("assist", "web_fetch_exa", json!({"url": long})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let p = &lab.pending("oid-a").await[0];
+    let summary = p["summary"].as_str().unwrap();
+    assert!(!summary.contains('\n') && !summary.contains('\r'), "{summary:?}");
+    assert_eq!(summary.chars().count(), 200, "{summary:?}");
+    assert!(summary.starts_with("{\"url\":\"line1"), "{summary:?}");
+    assert_eq!(r.json()["error"], format!("{CONFIRM}web_fetch_exa {summary}"));
+}
+
+#[tokio::test]
+async fn taint_survives_restart() {
+    let (api, secrets, _) = crate::store::tests::fake_api().await;
+    let dir = std::env::temp_dir().join(format!("ms-broker-taint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("sa-token");
+    std::fs::write(&token_file, "kube-sa").unwrap();
+    let lab = lab().await;
+    let broker = |store| {
+        Broker::new(
+            lab.broker.config().clone(),
+            Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+            EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+            store,
+        )
+        .unwrap()
+    };
+    let store = || crate::KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
+
+    let first = broker(store());
+    let r = send(
+        crate::taint_router(first.clone()),
+        "POST",
+        "/taint",
+        None,
+        json!({"session": "session-assist"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    // Tainting twice is fine.
+    let r = send(crate::taint_router(first), "POST", "/taint", None, json!({"session": "session-assist"}).to_string())
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+
+    // What's stored: a hashed name and a label, nothing of the session.
+    let name = format!("taint-{}", &hex::encode(Sha256::digest(b"session-assist"))[..20]);
+    let stored = secrets.lock().unwrap().get(&name).cloned().expect("taint secret");
+    assert_eq!(stored["metadata"]["labels"]["botabot.dev/taint"], "true");
+    assert!(!stored.to_string().contains("session-assist"), "{stored}");
+    assert!(stored.get("data").is_none_or(|d| d.as_object().is_none_or(|m| m.is_empty())), "{stored}");
+
+    // A new broker (a restart) sees it; an untainted session still passes.
+    let second = broker(store());
+    let body = rpc("web_search_exa", json!({"query": "a"})).to_string();
+    let r = send(crate::tools_authz_router(second.clone()), "POST", "/mcp", Some(&actor("assist")), body.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let r = send(crate::tools_authz_router(second), "POST", "/mcp", Some(&actor("assist-b")), body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn git_check_push_needs_confirmation() {
+    let lab = lab().await;
+    let push = "git push sam/botabot";
+    assert_eq!(lab.check("assist", push, "main: 2 commits").await, json!({"allow": true}));
+    lab.taint("session-assist").await;
+    let r = lab.check("assist", push, "main: 2 commits").await;
+    assert_eq!(r, json!({"allow": false, "message": format!("{CONFIRM}{push} main: 2 commits")}));
+    let r = lab.check("assist", "pull request sam/botabot", "Fix the bug").await;
+    assert_eq!(r["allow"], false);
+    // Not gated: other ops.
+    assert_eq!(lab.check("assist", "git fetch sam/botabot", "").await, json!({"allow": true}));
+
+    let pending = lab.pending("oid-a").await;
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    let p = pending.iter().find(|p| p["tool"] == push).expect("push held");
+    assert_eq!(p["summary"], "main: 2 commits");
+    assert_eq!(lab.confirm("oid-a", p["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.check("assist", push, "main: 2 commits").await, json!({"allow": true}));
+    assert_eq!(lab.check("assist", push, "main: 2 commits").await["allow"], false);
+    // Another summary is another push.
+    assert_eq!(lab.check("assist", push, "main: 3 commits").await["allow"], false);
+
+    // An actor token kagent doesn't know: refused.
+    let r = lab.taint_api("/taint/check", json!({"actor_token": actor("nobody"), "op": push, "summary": ""})).await;
+    assert_eq!(r.json()["allow"], false, "{}", r.body);
 }

@@ -1,9 +1,12 @@
-//! ms-broker's two listeners: `:8080` for linking (through the `kagent` gateway) and `:8081` for
-//! the `mail` gateway's ext_authz. See `README.md` for the environment.
+//! ms-broker's listeners: `:8080` for linking and confirmations (through the `kagent` gateway),
+//! `:8081` for the `mail` gateway's ext_authz, `:8083` for the internal taint API (`delegate-mcp`,
+//! `git-broker`) and `:8084` for the tools gateway's ext_authz. See `README.md` for the environment.
 
 use anyhow::Context;
 use connector_core::serve::{init_logging, serve};
-use ms_broker::{Broker, Config, EntraVerifier, Identity, KubeStore, authz_router, link_router};
+use ms_broker::{
+    Broker, Config, EntraVerifier, Identity, KubeStore, authz_router, link_router, taint_router, tools_authz_router,
+};
 use tokio_util::sync::CancellationToken;
 
 fn env_or(k: &str, default: &str) -> String {
@@ -32,21 +35,20 @@ async fn main() -> anyhow::Result<()> {
     let broker = Broker::new(config, identity, entra, store)?;
 
     let shutdown = CancellationToken::new();
-    let (link_addr, authz_addr) = (env_or("LINK_ADDR", "0.0.0.0:8080"), env_or("AUTHZ_ADDR", "0.0.0.0:8081"));
-    let link = serve("ms-broker link", &link_addr, link_router(broker.clone()), shutdown.clone());
-    let authz = serve("ms-broker ext_authz", &authz_addr, authz_router(broker), shutdown.clone());
-    // Either listener ending (a signal, or a failure) ends both.
-    let (a, b) = tokio::join!(
-        async {
-            let r = link.await;
-            shutdown.cancel();
-            r
-        },
-        async {
-            let r = authz.await;
+    // Any listener ending (a signal, or a failure) ends them all.
+    let run = |name: &'static str, addr_var: &str, default: &str, router| {
+        let (shutdown, addr) = (shutdown.clone(), env_or(addr_var, default));
+        async move {
+            let r = serve(name, &addr, router, shutdown.clone()).await;
             shutdown.cancel();
             r
         }
+    };
+    let (a, b, c, d) = tokio::join!(
+        run("ms-broker link", "LINK_ADDR", "0.0.0.0:8080", link_router(broker.clone())),
+        run("ms-broker ext_authz", "AUTHZ_ADDR", "0.0.0.0:8081", authz_router(broker.clone())),
+        run("ms-broker taint", "TAINT_ADDR", "0.0.0.0:8083", taint_router(broker.clone())),
+        run("ms-broker tools ext_authz", "TOOLS_AUTHZ_ADDR", "0.0.0.0:8084", tools_authz_router(broker)),
     );
-    a.and(b)
+    a.and(b).and(c).and(d)
 }
