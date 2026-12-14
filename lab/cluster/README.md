@@ -6,7 +6,8 @@ agentgateway v1.8:
 | File | What it adds |
 |---|---|
 | `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a Kubernetes service-account token for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
-| `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here and hold only a placeholder key. |
+| `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here with `actorJwt`, so each call carries the agent session's token, never a key. |
+| `llm-actors.yaml` | Only agent sessions may call `llm`: every request must carry a Substrate-signed session token (audience `llm-gateway`) in `x-api-key`, checked against Substrate's JWKS. Any other pod gets 401. Copy Substrate's CA first (head comment). |
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
 | `coder.yaml` | The coding agent on `claude-locked` (label `botabot.dev/kind=coding`), with whoami and Exa; `coder-worker`, the same instructions (ConfigMap `coder-prompt`) with no MCP tools, for the assistant's subagent. |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |

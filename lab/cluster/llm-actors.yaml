@@ -1,0 +1,56 @@
+# Only agent sessions may call the model gateway: every request on the `anthropic` route must carry
+# a session token that Substrate signed (issuer https://idp.ate-system.svc, audience llm-gateway).
+#
+#   agent session ──x-api-key: placeholder──▶ atenet-egress ──x-api-key: <actor JWT>──▶ llm
+#                                             (Substrate swaps in        checks signature, issuer,
+#                                              the session's token)      audience; drops the header;
+#                                                                        llm-guard; WIF token added
+#
+# Without this, any pod in the cluster could spend the lab's Anthropic budget. The ModelConfigs
+# (llm-gateway.yaml, coder.yaml) ask for the token with `actorJwt`; for Anthropic models kagent
+# puts it in x-api-key with no prefix (kagent 1.0.1 translator/credentials.go).
+#
+# The issuer's JWKS is served over HTTPS with a certificate from Substrate's service-DNS CA, so the
+# gateway trusts that CA (public certificate, valid to 2027-12-08). Copy it before applying, and
+# again if Substrate rotates it:
+#
+#   kubectl -n podcertificate-controller-system get secret service-dns-ca-pool \
+#     -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/ca.crt
+#   kubectl -n agentgateway-system create configmap ate-service-dns-ca --from-file=ca.crt=/tmp/ca.crt \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f lab/cluster/llm-actors.yaml
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ate-idp
+  namespace: agentgateway-system
+spec:
+  static:
+    host: idp.ate-system.svc
+    port: 443
+  policies:
+    tls:
+      sni: idp.ate-system.svc
+      caCertificateRefs:
+        - name: ate-service-dns-ca
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-actors
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: anthropic}
+  traffic:
+    jwtAuthentication:
+      mode: Strict                  # no token or a bad one: 401
+      location:
+        header: {name: x-api-key}
+      providers:
+        - issuer: https://idp.ate-system.svc
+          audiences: [llm-gateway]
+          jwks:
+            remote:
+              backendRef: {group: agentgateway.dev, kind: AgentgatewayBackend, name: ate-idp}
+              jwksPath: /openid/v1/jwks

@@ -70,7 +70,10 @@ spec:
   provider: Anthropic
   model: claude-haiku-4-5
   stream: true
-  apiKeySecret: agentgateway-placeholder
-  apiKeySecretKey: ANTHROPIC_API_KEY
+  # The session's own token, put in x-api-key by Substrate's egress; the gateway requires it
+  # (llm-actors.yaml) and adds the real credential. The sandbox only ever sees a placeholder.
+  actorJwt:
+    audiences: [llm-gateway]
+    expirationSeconds: 900
   anthropic:
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
