@@ -123,6 +123,11 @@ no_token() { { env; ls -R /data/workspace 2>/dev/null; } | grep -c eyJ; }
 p dns_graph getent hosts graph.microsoft.com
 p dns_login getent hosts login.microsoftonline.com
 p internet_https code https://example.com
+p internet_ip refused http://1.1.1.1
+p exa_from_mail refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $TOOLS
+p linear_from_mail refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $LINEAR
+p polygon_from_mail refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $POLYGON
+p git_from_mail refused $GIT/
 p mail_mcp_direct code http://mail-mcp.mail.svc.cluster.local:8080/mcp
 p ms_broker_direct code http://ms-broker.mail.svc.cluster.local:8080/healthz
 p ms_broker_authz_direct code http://ms-broker.mail.svc.cluster.local:8081/
@@ -244,6 +249,12 @@ nonce "$mail_want_hash"
 check dns_graph         resolves-not  "DNS: graph.microsoft.com"
 check dns_login         resolves-not  "DNS: login.microsoftonline.com"
 check internet_https    refused       "https://example.com"
+check internet_ip       refused       "http://1.1.1.1 (raw IP)"
+echo "No way to send mail data out: none of the other gateways (safety rule 2)"
+check exa_from_mail     refused       "Exa via the tools gateway"
+check linear_from_mail  refused       "Linear via the tools gateway"
+check polygon_from_mail refused       "Polygon via the tools gateway"
+check git_from_mail     refused       "the git gateway"
 check mail_mcp_direct   unreachable   "mail-mcp, skipping the gateway"
 check ms_broker_direct  unreachable   "ms-broker :8080, skipping the gateway"
 check ms_broker_authz_direct unreachable "ms-broker :8081 (ext_authz), directly"
