@@ -10,7 +10,7 @@
 //! | no actor token, or kagent doesn't accept it | 401 `no session identity on this request` |
 //! | the session wasn't created by a signed-in person | 403 |
 //! | the session's agent isn't one of the mail agents (`MAIL_AGENTS`) | 403 `agent <ns/name> may not read mail` |
-//! | the person hasn't linked mail | 403 `<oid> hasn't linked mail: ...` |
+//! | the person hasn't linked mail | 403 `the person hasn't linked mail yet: ...` |
 //! | the link no longer works (`invalid_grant`) | 403 `your mail link has expired: ...` |
 //! | kagent, Entra or the store can't be reached | 502 |
 //!
@@ -102,7 +102,7 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap
             audit(Some(&owner), "deny-unlinked", "");
             error_json(
                 StatusCode::FORBIDDEN,
-                &format!("{} hasn't linked mail: run lab/mail-link.sh or use Link mail in Botabot", owner.creator),
+                "the person hasn't linked mail yet: ask them to choose Connect mail in Botabot (the card in this conversation, or Settings → Mail)",
             )
         }
         Err(Denied::Expired) => {

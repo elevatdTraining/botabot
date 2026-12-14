@@ -21,6 +21,8 @@ use crate::{auth, store, theme};
 mod schedules_view;
 #[path = "github_view.rs"]
 mod github_view;
+#[path = "mail_view.rs"]
+mod mail_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
 
@@ -99,6 +101,7 @@ pub struct Fleet {
     scheduling: bool,
     board: schedules_view::Board,
     github: github_view::Links,
+    mail: mail_view::MailLink,
     _past_task: Option<Task<()>>,
     _agents_task: Option<Task<()>>,
     kagent_past: KagentPast,
@@ -243,6 +246,7 @@ impl Fleet {
             scheduling: false,
             board,
             github: github_view::Links::default(),
+            mail: mail_view::MailLink::default(),
             _past_task: None,
             _agents_task: None,
             kagent_past: KagentPast::Idle,
@@ -422,7 +426,12 @@ impl Fleet {
             let _ = this.update(cx, |this, cx| {
                 this.signing_in = false;
                 match result {
-                    Ok(acct) => this.account = Some(acct),
+                    Ok(acct) => {
+                        this.account = Some(acct);
+                        // A different person may have signed in: their mailbox, not the last one's.
+                        this.mail = Default::default();
+                        this.refresh_mail(cx);
+                    }
                     Err(e) => this.auth_error = Some(format!("{e:#}")),
                 }
                 cx.notify();
@@ -434,6 +443,7 @@ impl Fleet {
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         auth::sign_out();
         self.account = None;
+        self.mail = Default::default();
         cx.notify();
     }
 
@@ -1729,6 +1739,7 @@ impl Fleet {
         });
         // An agent here tried to use GitHub before you linked it: offer to link, right here.
         let (resume, agent) = (s.config.resume.clone(), s.config.kagent_agent.clone());
+        let mail = self.render_mail_prompt(&agent, cx);
         let github = self.render_github_prompt(resume, agent, cx);
 
         let composer = div()
@@ -1754,6 +1765,7 @@ impl Fleet {
             .children(permission)
             .children(hint_list)
             .children(github)
+            .children(mail)
             .child(composer)
     }
 }

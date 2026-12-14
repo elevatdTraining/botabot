@@ -164,7 +164,7 @@ out=$assistant_out
 fails=0 waits=0
 ok()   { printf '  \033[32mok\033[0m   %-18s %-34s %s\n' "$1" "$2" "$3"; }
 fail() { printf '  \033[31mFAIL\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
-wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: run lab/mail-link.sh"; waits=$((waits + 1)); }
+wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect mail in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
 
 # nonce <want>: the run's output carries the hash of its own nonce.
 nonce() {

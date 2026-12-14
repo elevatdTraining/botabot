@@ -73,6 +73,18 @@ enum Tab {
     General,
     Server,
     GitHub,
+    Mail,
+}
+
+/// Your mailbox connection on the lab's ms-broker (see mail_view.rs: a conversation with the mail
+/// agent offers to connect it too).
+enum MailConn {
+    Idle,
+    Loading,
+    Loaded(crate::backend::mail_link::Status),
+    /// Waiting for the Microsoft sign-in in the browser.
+    Connecting,
+    Failed(String),
 }
 
 /// Your GitHub links on the lab's git-broker (see github_view.rs: you're asked to link the first
@@ -94,6 +106,8 @@ enum ServerStatus {
 pub struct SettingsView {
     tab: Tab,
     github: GitHubLinks,
+    mail: MailConn,
+    _mail_task: Option<gpui::Task<()>>,
     server_url: Entity<InputState>,
     status: ServerStatus,
     claude_code_mode: bool,
@@ -111,7 +125,7 @@ impl SettingsView {
             }
             input
         });
-        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, server_url, status: ServerStatus::NotSignedIn, claude_code_mode };
+        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, mail: MailConn::Idle, _mail_task: None, server_url, status: ServerStatus::NotSignedIn, claude_code_mode };
         if let (Some(url), Some(_)) = (saved, auth::account()) {
             this.refresh(url, cx);
         }
@@ -157,6 +171,122 @@ impl SettingsView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn refresh_mail(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = Self::kagent_url() else {
+            self.mail = MailConn::Failed("No kagent sessions yet, so there's no mail to connect.".into());
+            return;
+        };
+        self.mail = MailConn::Loading;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::backend::mail_link::status(&url) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.mail = match result {
+                    Ok(s) => MailConn::Loaded(s),
+                    Err(e) => MailConn::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect_mail(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = Self::kagent_url() else { return };
+        let before = match &self.mail {
+            MailConn::Loaded(s) => s.linked_at.clone(),
+            _ => None,
+        };
+        self.mail = MailConn::Connecting;
+        self._mail_task = Some(cx.spawn(async move |this, cx| {
+            let u = url.clone();
+            let page = match cx.background_executor().spawn(async move { crate::backend::mail_link::start(&u) }).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mail = MailConn::Failed(format!("{e:#}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |_, cx| cx.open_url(&page));
+            for _ in 0..100 {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let u = url.clone();
+                let Ok(s) = cx.background_executor().spawn(async move { crate::backend::mail_link::status(&u) }).await else { continue };
+                if s.linked && s.linked_at != before {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mail = MailConn::Loaded(s);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.mail = MailConn::Failed("Mail wasn't connected. Sign in with the same account you use for Botabot, then try again.".into());
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn disconnect_mail(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = Self::kagent_url() else { return };
+        self.mail = MailConn::Loading;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::backend::mail_link::unlink(&url) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.refresh_mail(cx),
+                    Err(e) => this.mail = MailConn::Failed(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_mail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |t: String| div().text_xs().text_color(theme::text_muted()).child(t);
+        let connect = |label: &'static str| {
+            button("mail-connect", label, Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.connect_mail(cx)))
+        };
+        let body: AnyElement = match &self.mail {
+            MailConn::Idle | MailConn::Loading => note("Checking…".into()).into_any_element(),
+            MailConn::Connecting => note("Finish signing in with Microsoft in your browser…".into()).into_any_element(),
+            MailConn::Failed(e) => div().flex().flex_col().gap_2().child(note(e.clone())).child(connect("Connect mail")).into_any_element(),
+            MailConn::Loaded(s) if s.linked => div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().text_color(theme::green()).child(format!("Connected as {}", s.upn.clone().unwrap_or_default())))
+                .child(chip("mail-reconnect", "Reconnect", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.connect_mail(cx))))
+                .child(chip("mail-disconnect", "Disconnect", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect_mail(cx))))
+                .into_any_element(),
+            MailConn::Loaded(_) => div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().text_color(theme::text_muted()).child("Not connected"))
+                .child(connect("Connect mail"))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(560.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Mail"))
+            .child(note(
+                "The mail agent reads your Outlook mail as you, read-only: it can't send, move or delete anything, \
+                 and it can't see anyone else's mail. Connecting is a Microsoft sign-in in your browser; the \
+                 permission stays in the cluster, never on this Mac or with an agent. Disconnect revokes it."
+                    .into(),
+            ))
+            .child(div().pt_2().child(body))
     }
 
     fn render_github(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -372,12 +502,15 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = [(Tab::General, "General"), (Tab::Server, "Server"), (Tab::GitHub, "GitHub")].into_iter().map(|(tab, label)| {
+        let tabs = [(Tab::General, "General"), (Tab::Server, "Server"), (Tab::GitHub, "GitHub"), (Tab::Mail, "Mail")].into_iter().map(|(tab, label)| {
             chip(SharedString::from(format!("tab-{label}")), label, self.tab == tab).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.tab = tab;
                     if tab == Tab::GitHub {
                         this.refresh_github(cx);
+                    }
+                    if tab == Tab::Mail {
+                        this.refresh_mail(cx);
                     }
                     cx.notify();
                 },
@@ -387,6 +520,7 @@ impl Render for SettingsView {
             Tab::General => self.render_general(cx).into_any_element(),
             Tab::Server => self.render_server(cx).into_any_element(),
             Tab::GitHub => self.render_github(cx).into_any_element(),
+            Tab::Mail => self.render_mail(cx).into_any_element(),
         };
         div()
             .size_full()

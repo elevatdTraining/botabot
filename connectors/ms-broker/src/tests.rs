@@ -418,7 +418,7 @@ async fn authz_unlinked_is_403() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(
         r.json(),
-        json!({"error": "oid-c hasn't linked mail: run lab/mail-link.sh or use Link mail in Botabot"})
+        json!({"error": "the person hasn't linked mail yet: ask them to choose Connect mail in Botabot (the card in this conversation, or Settings → Mail)"})
     );
     assert!(r.headers.get("x-user-assertion").is_none());
 
