@@ -15,6 +15,7 @@
 //! | the session's agent isn't one of the purpose's callers | 403 `<agent> may not use <purpose>` |
 //! | the person hasn't connected Microsoft 365 | 403 [`UNLINKED`] |
 //! | the link no longer works (`invalid_grant`) | 403 [`EXPIRED`] |
+//! | the agent's exchange got a grant error other than a missing grant | 403 [`AGENT_REFUSED`] |
 //! | the agent has no identity or no permission grant (AADSTS65001) | 403 [`NOT_SET_UP`] |
 //! | kagent, Entra, IMDS or the store can't be reached | 502 |
 //!
@@ -44,6 +45,8 @@ pub const UNLINKED: &str =
 pub const EXPIRED: &str =
     "the person's Microsoft 365 connection has expired: ask them to choose Connect Microsoft 365 in Botabot again";
 pub const NOT_SET_UP: &str = "this agent isn't set up for Microsoft 365 yet; tell the lab's admin";
+/// The agent's exchange got a grant error (not a consent gap): connecting again may fix it, or not.
+pub const AGENT_REFUSED: &str = "Microsoft 365 refused this agent for the person: try Connect Microsoft 365 again; if that doesn't help, tell the lab's admin";
 
 /// The ext_authz listener's routes for `purpose`: every method and path.
 pub fn authz_router<S: LinkStore>(broker: Arc<Broker<S>>, purpose: Purpose) -> Router {
@@ -53,8 +56,11 @@ pub fn authz_router<S: LinkStore>(broker: Arc<Broker<S>>, purpose: Purpose) -> R
 /// Why a request gets no token.
 enum Denied {
     Unlinked,
-    Expired,
+    /// The person's refresh grant is dead; Entra's error code.
+    Expired(String),
     NotSetUp,
+    /// The agent's OBO got a grant error; Entra's error code.
+    AgentRefused(String),
     Down(String),
 }
 
@@ -108,9 +114,13 @@ async fn check<S: LinkStore>(State((b, purpose)): State<(Arc<Broker<S>>, Purpose
             audit(purpose, Some(&owner), "deny-unlinked", "");
             return error_json(StatusCode::FORBIDDEN, UNLINKED);
         }
-        Err(Denied::Expired) => {
-            audit(purpose, Some(&owner), "deny-expired", "");
+        Err(Denied::Expired(code)) => {
+            audit(purpose, Some(&owner), "deny-expired", &code);
             return error_json(StatusCode::FORBIDDEN, EXPIRED);
+        }
+        Err(Denied::AgentRefused(code)) => {
+            audit(purpose, Some(&owner), "deny-agent-refused", &code);
+            return error_json(StatusCode::FORBIDDEN, AGENT_REFUSED);
         }
         Err(Denied::NotSetUp) => {
             audit(purpose, Some(&owner), "deny-not-set-up", "");
@@ -155,7 +165,7 @@ async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, owner: &Owner, purpose: Pur
         let person = person_token(&b, &oid).await?;
         b.agent_token(&agent, &person, purpose).await.map_err(|e| match e {
             TokenError::NotSetUp(_) => Denied::NotSetUp,
-            TokenError::Grant(_) | TokenError::Consent(_) => Denied::Expired,
+            TokenError::Grant(code) | TokenError::Consent(code) => Denied::AgentRefused(code),
             TokenError::Refused(code) => Denied::Down(format!("Entra refused the agent token: {code}")),
             TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
         })
@@ -192,11 +202,23 @@ async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonTo
         .map_err(|e| match e {
             TokenError::Grant(code) | TokenError::Consent(code) => {
                 log::info!("the Microsoft 365 link for {oid} no longer works: Entra said {code}");
-                Denied::Expired
+                Denied::Expired(code)
             }
             TokenError::NotSetUp(m) | TokenError::Refused(m) => Denied::Down(format!("Entra refused the refresh: {m}")),
             TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
         })?;
+    // Entra rotates the refresh token (and may stop honouring the old one): save the new one
+    // first, before the slot is released and whatever the access token turns out to be. It
+    // continues the grant stored under this oid, so it belongs here even if the access token
+    // can't be verified right now (say, the tenant's keys are mid-rotation).
+    if let Some(rt) = &reply.refresh_token
+        && *rt != link.refresh_token
+    {
+        let rotated = Link { refresh_token: rt.clone(), ..link.clone() };
+        if let Err(e) = b.store().put(&rotated).await {
+            log::warn!("saving {oid}'s rotated refresh token failed (the old one is kept): {e:#}");
+        }
+    }
     let claims = b
         .verify_person_token(reply.access_token.expose_secret())
         .await
@@ -204,16 +226,6 @@ async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonTo
     if claims.oid != oid {
         log::error!("Entra returned a token for {} when refreshing {oid}'s link: refused", claims.oid);
         return Err(Denied::Down("Entra's token names someone else".into()));
-    }
-    // Entra rotates the refresh token (and may stop honouring the old one): save the new one
-    // before releasing the slot.
-    if let Some(rt) = reply.refresh_token
-        && rt != link.refresh_token
-    {
-        let rotated = Link { refresh_token: rt, ..link.clone() };
-        if let Err(e) = b.store().put(&rotated).await {
-            log::warn!("saving {oid}'s rotated refresh token failed (the old one is kept): {e:#}");
-        }
     }
     let person = PersonToken { oid: claims.oid, token: reply.access_token };
     *cached = Some(Cached {

@@ -137,6 +137,18 @@ fn plain_id(v: &str) -> bool {
     v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
+/// `api://<appId or name>/<scope name>`: one scope on one API, nothing else (no spaces, no
+/// `.default`, no second scope).
+fn api_scope(v: &str) -> bool {
+    let Some((api, name)) = v.strip_prefix("api://").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    !api.is_empty()
+        && plain_id(api)
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 impl Config {
     /// From the process environment; see [`Config::from_lookup`].
     pub fn from_env() -> anyhow::Result<Config> {
@@ -194,7 +206,13 @@ impl Config {
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
             delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
-            server_scope: var("SERVER_SCOPE")?,
+            server_scope: {
+                let scope = var("SERVER_SCOPE")?;
+                if !api_scope(&scope) {
+                    bail!("SERVER_SCOPE must be api://<server appId>/<scope>, like api://<id>/access_as_user");
+                }
+                scope
+            },
             agent_ids,
             uami_client_id: var("UAMI_CLIENT_ID")?,
             imds_url: url_setting("IMDS_URL", DEFAULT_IMDS_URL)?,

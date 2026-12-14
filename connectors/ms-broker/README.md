@@ -77,12 +77,14 @@ On `:8081` and `:8082`, any method and path (the gateway forwards only `Authoriz
 | the session's agent isn't one of the purpose's callers | 403 `{"error":"<ns/agent> may not use <mail\|delegate>"}`; checked before any token is minted |
 | the person hasn't linked | 403 `{"error":"the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot"}` (the app matches this) |
 | the refresh token stopped working (`invalid_grant`, `interaction_required`, `consent_required`) | 403 `{"error":"the person's Microsoft 365 connection has expired: ask them to choose Connect Microsoft 365 in Botabot again"}` |
+| the agent's OBO got a grant error (`invalid_grant`, `interaction_required`, `consent_required`; not AADSTS65001) | 403 `{"error":"Microsoft 365 refused this agent for the person: try Connect Microsoft 365 again; if that doesn't help, tell the lab's admin"}`; the audit line names Entra's code |
 | the agent has no identity in `AGENT_IDS`, or its identity has no permission grant (AADSTS65001) | 403 `{"error":"this agent isn't set up for Microsoft 365 yet; tell the lab's admin"}` |
 | kagent, Entra, IMDS or the API server can't be reached (IMDS 410 and 429 count as unreachable) | 502 |
 
 The person's token for the blueprint is cached per person until 5 minutes before it expires. A
 refresh runs under that person's lock, so concurrent calls make one refresh, and the rotated
-refresh token is saved before the lock is released. The refreshed token must name the same oid,
+refresh token is saved before the lock is released (straight after Entra answers, before the
+access token is verified: it continues the grant stored under that oid). The refreshed token must name the same oid,
 or it is refused; the oid and the token then travel together into the exchange. A refresh in
 flight finishes even when the gateway gives up on the call. Link, unlink and refresh for one
 person are serialized the same way, so an unlink can't be undone by a refresh in flight. T1 is
@@ -108,7 +110,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `AGENT_IDS` | `namespace/name=<agent identity appId>`, comma-separated: each kagent agent's identity (required, at least one) |
 | `UAMI_CLIENT_ID` | the VM's user-assigned managed identity: its IMDS token is the credential of the blueprint and of the link app (required) |
 | `LINK_APP_ID` | the link app (`botabot-lab-link`), the authorization-code client (required) |
-| `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required) |
+| `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required; must be `api://<appId>/<scope name>`, one scope, no spaces) |
 | `CALLBACK_URL` | `https://<vm>/link/m365/callback`, the link app's redirect URI (required, https) |
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |

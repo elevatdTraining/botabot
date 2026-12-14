@@ -209,6 +209,10 @@ pub struct FakeEntra {
     pub users: Mutex<HashMap<String, String>>,
     /// OBO token -> (agent identity, oid, scope).
     pub obos: Mutex<HashMap<String, (String, String, String)>>,
+    /// When set, a refresh returns a token with this audience (one the broker won't verify).
+    pub refresh_aud: Mutex<Option<String>>,
+    /// Agent identities whose OBO fails with `invalid_grant` (AADSTS50173, not a consent gap).
+    pub obo_grant_error: Mutex<HashSet<String>>,
     /// The token endpoint answers 503.
     pub down: AtomicBool,
     /// Everything secret that passed through: tokens, codes, refresh tokens, verifiers.
@@ -329,7 +333,8 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
                 return bad("invalid_grant", 9002313);
             };
             // Entra rotates the refresh token.
-            let (access, new_rt) = fake.mint(&oid, BLUEPRINT);
+            let aud = fake.refresh_aud.lock().unwrap().clone().unwrap_or_else(|| BLUEPRINT.into());
+            let (access, new_rt) = fake.mint(&oid, &aud);
             ok(&access, Some(&new_rt))
         }
         "client_credentials" => {
@@ -366,6 +371,9 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
             };
             if fake.no_consent.lock().unwrap().contains(agent) {
                 return bad("invalid_grant", 65001);
+            }
+            if fake.obo_grant_error.lock().unwrap().contains(agent) {
+                return bad("invalid_grant", 50173);
             }
             let t = fake.issue(&format!("obo-{agent}-user-{oid}"));
             fake.obos.lock().unwrap().insert(t.clone(), (agent.to_string(), oid, get("scope").to_string()));

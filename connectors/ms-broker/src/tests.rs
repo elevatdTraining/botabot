@@ -557,6 +557,66 @@ async fn refreshed_token_for_someone_else_is_refused() {
     assert_eq!(lab.count(OBO), 0, "no agent token for anyone");
 }
 
+/// The rotated refresh token continues the grant stored under this oid whatever the access token
+/// says: it is saved even when the access token then fails to verify (say, the JWKS is mid-rotation).
+#[tokio::test]
+async fn rotated_refresh_token_saved_even_if_verification_fails() {
+    let lab = lab().await;
+    let old_rt = lab.linked("oid-a").await;
+    *lab.entra.refresh_aud.lock().unwrap() = Some("not-the-blueprint".into());
+    let r = lab.authz(Some(&actor("a"))).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    assert!(r.headers.get("authorization").is_none());
+    assert_eq!(lab.count(OBO), 0, "the unverified token was not used");
+    let stored = lab.broker.store().get("oid-a").await.unwrap().unwrap();
+    assert_ne!(stored.refresh_token.expose_secret(), old_rt, "rotated refresh token lost");
+    assert!(lab.entra.refresh.lock().unwrap().contains_key(stored.refresh_token.expose_secret()));
+    // The next call uses the saved one and works.
+    *lab.entra.refresh_aud.lock().unwrap() = None;
+    assert_eq!(lab.authz(Some(&actor("a"))).await.status, StatusCode::OK);
+    assert_eq!(lab.entra.used.lock().unwrap().last().unwrap(), stored.refresh_token.expose_secret());
+}
+
+/// An OBO grant error (not a consent gap) isn't "your link expired": connecting again may not fix
+/// it, so the message says to try and then tell the admin, and the audit line names Entra's code.
+#[tokio::test]
+async fn agent_grant_error_has_its_own_message() {
+    testutil::log_lines();
+    let lab = lab().await;
+    lab.linked("oid-b").await;
+    lab.entra.obo_grant_error.lock().unwrap().insert(ASSIST_ID.into());
+    let r = lab.delegate(Some(&actor("assist-b"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!({"error": "Microsoft 365 refused this agent for the person: try Connect Microsoft 365 again; if that doesn't help, tell the lab's admin"})
+    );
+    assert!(r.headers.get("authorization").is_none());
+    let lines = testutil::log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("person=oid-b")
+            && l.contains("decision=deny-agent-refused")
+            && l.contains("invalid_grant")),
+        "no audit line with Entra's code"
+    );
+}
+
+#[tokio::test]
+async fn expired_audit_names_entras_code() {
+    testutil::log_lines();
+    let lab = lab().await;
+    let rt = lab.linked("oid-c").await;
+    lab.entra.revoked.lock().unwrap().insert(rt);
+    assert_eq!(lab.authz(Some(&actor("c"))).await.json(), json!({"error": crate::authz::EXPIRED}));
+    let lines = testutil::log_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("person=oid-c") && l.contains("decision=deny-expired") && l.contains("invalid_grant")),
+        "deny-expired carries no code"
+    );
+}
+
 #[tokio::test]
 async fn agent_without_consent_is_a_setup_gap() {
     let lab = lab().await;
@@ -807,6 +867,14 @@ fn from_env_agent_id_settings_all_or_none_refused() {
         ("BLUEPRINT_APP_ID", "bp/../x"),
         ("AGENT_IDS", "kagent/mail"),
         ("IMDS_URL", "file:///etc/passwd"),
+        ("SERVER_SCOPE", "https://graph.microsoft.com/.default"),
+        ("SERVER_SCOPE", "api://botabot-server"),
+        ("SERVER_SCOPE", "api://botabot server/access_as_user"),
+        ("SERVER_SCOPE", "api://botabot-server/access_as_user extra"),
+        ("SERVER_SCOPE", "api:///access_as_user"),
+        ("SERVER_SCOPE", "api://botabot-server/"),
+        ("SERVER_SCOPE", "api://botabot-server/a/b"),
+        ("SERVER_SCOPE", "api://bot/abot/access_as_user"),
     ] {
         assert!(Config::from_lookup(env(&[(k, Some(v))])).is_err(), "{k}={v} accepted");
     }
