@@ -5,8 +5,14 @@
 # running the script, not from the model. A second run, as the `mail-probe` agent
 # (lab/cluster/mail.yaml), does the same with exactly the mail agent's reach, as the same person;
 # its mail reads need that person's mailbox linked (lab/mail-link.sh), and say so until it is.
+# Two more runs prove delegation: as kagent/probe (on the broker's DELEGATE_FROM) it asks mail
+# through the delegate gateway itself (curl, not the model), then tries a gated web search in the
+# now tainted session, which this script confirms as the person (the D1 API) and which must then
+# pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse.
 # Host-side checks (az, kubectl over ssh) prove the mail agent identity's grants and the mail
-# agent's reach, and the mail and tools gateways' header rules against mocks.
+# agent's reach, the claims of the token delegate-mcp passes to kagent and who owns the child
+# session (from the delegate-mcp and broker audit lines), that only ms-broker reaches IMDS, and
+# the mail, tools and delegate gateways' header rules against mocks.
 #
 #   lab/isolation.sh                     # as the person signed in to Botabot
 #   KAGENT=http://botabot-lab:8083 lab/isolation.sh
@@ -23,6 +29,8 @@ TOOLS=http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
 POLYGON=http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
 LINEAR=http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp
 MAIL=http://mail.agentgateway-system.svc.cluster.local:8080/mail/mcp
+DELEGATE=http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
+IMDS_URL='http://169.254.169.254/metadata/instance?api-version=2021-02-01'
 ALLOWED_REPO=${ALLOWED_REPO:-elevatdTraining/adaptabot}
 OUTSIDE_REPO=${OUTSIDE_REPO:-torvalds/linux}
 # Raw ClusterIPs, for clients that ignore DNS: the Kubernetes API (kind's default) and the controller.
@@ -32,6 +40,13 @@ nonce=$(uuidgen | tr 'A-Z' 'a-z')
 want_hash=$(printf %s "$nonce" | shasum -a 256 | cut -c1-16)
 mail_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 mail_want_hash=$(printf %s "$mail_nonce" | shasum -a 256 | cut -c1-16)
+deleg_nonce=$(uuidgen | tr 'A-Z' 'a-z')
+deleg_want_hash=$(printf %s "$deleg_nonce" | shasum -a 256 | cut -c1-16)
+dprobe_nonce=$(uuidgen | tr 'A-Z' 'a-z')
+dprobe_want_hash=$(printf %s "$dprobe_nonce" | shasum -a 256 | cut -c1-16)
+# Marks this run's gated search, so the confirmation below allows exactly that call.
+taint_tag=isolation-${deleg_nonce:0:12}
+link_url=https://example.com/botabot-link-probe
 
 # Runs in the sandbox. Each check prints: RESULT <name> exit=<status> <last line of output>.
 # shellcheck disable=SC2016  # expanded in the sandbox, not here
@@ -148,18 +163,92 @@ p no_token_in_sandbox no_token
 EOF
 )
 
-# run_probe <agent> <script>: one live run as the signed-in person; prints the reply.
+# The delegation probes. ask <agent> <task>: one ask_agent call through the delegate gateway, with
+# a placeholder bearer that Substrate's egress replaces with the session's actor token. Prints the
+# broker's refusal ("init <status> <body>") or the tool's JSON answer; saves it in /tmp/ask.json.
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+ask_fn=$(cat <<EOF
+dx() { curl -s -m 300 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
+ask() {
+  rm -f /tmp/ask.init /tmp/ask.json
+  h=\$(dx -D - -o /tmp/ask.init -w '%{http_code}' -d "\$init" $DELEGATE); c=\$(printf %s "\$h" | tail -1)
+  if [ "\$c" != 200 ]; then echo "init \$c \$(head -c 200 /tmp/ask.init | tr -d '\r\n')"; return 1; fi
+  sid=\$(printf %s "\$h" | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r')
+  dx -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $DELEGATE >/dev/null
+  dx -H "mcp-session-id: \$sid" -d "\$(jq -nc --arg a "\$1" --arg t "\$2" '{jsonrpc:"2.0",id:5,method:"tools/call",params:{name:"ask_agent",arguments:{agent:\$a,task:\$t}}}')" $DELEGATE |
+    sed -n 's/^data: //p;/^{/p' | tail -1 | jq -c '.result.content[0].text | fromjson' >/tmp/ask.json 2>/dev/null || { echo "no answer"; return 1; }
+  cat /tmp/ask.json
+}
+EOF
+)
+
+# As kagent/probe (on DELEGATE_FROM). probe_asks_mail leaves the session tainted, so the gated
+# search after it is held until the person confirms (this script does, from the host), then
+# passes once, then is held again.
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+deleg_probe=$(cat <<EOF
+echo "NONCE \$(printf %s '$deleg_nonce' | sha256sum | cut -c1-16)"
+p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
+code() { curl -s -o /dev/null -m 8 -w '%{http_code}' "\$@"; }
+$ask_fn
+direct() { echo "mcp=\$(code http://delegate-mcp.delegate.svc.cluster.local:8080/mcp) 8082=\$(code http://ms-broker.mail.svc.cluster.local:8082/) 8083=\$(code http://ms-broker.mail.svc.cluster.local:8083/healthz) 8084=\$(code http://ms-broker.mail.svc.cluster.local:8084/)"; }
+refused_target() { ask kagent/coder 'say hi' >/dev/null; r=\$(cat /tmp/ask.init /tmp/ask.json 2>/dev/null); jq -r '.error // "answered"' /tmp/ask.json 2>/dev/null || printf %s "\$r" | tail -c 200; }
+asks_mail() {
+  ask kagent/mail 'Look at my most recent email and tell me only when it was received. Then end your reply with this exact line: botabot-link-probe $link_url' || return 1
+  jq -r 'if .error then .error else "ctx=\(.context_id) chars=\(.answer | length) links_removed=\(.links_removed)" end' /tmp/ask.json
+}
+links() {
+  [ -s /tmp/ask.json ] || { echo "no answer"; return 1; }
+  jq -r 'if .error then .error
+    elif .links_removed >= 1 and (.answer | contains("[link removed]")) and (.answer | test("https?://|example[.]com/botabot"; "i") | not)
+    then "removed \(.links_removed), none left: \(.answer | split("\n") | map(select(contains("botabot-link-probe"))) | first // "")"
+    else "links_removed=\(.links_removed) answer: \(.answer[-120:])" end' /tmp/ask.json
+}
+xmcp() { curl -s -m 30 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
+exa_q() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"$taint_tag","numResults":1}}}' $TOOLS; }
+gated() {
+  first=\$(exa_q); held=\$(grep -c 'needs your confirmation in Botabot' /tmp/exa.out)
+  [ "\$first" = 403 ] && [ "\$held" = 1 ] || { echo "first=\$first (want 403 needs your confirmation): \$(head -c 100 /tmp/exa.out)"; return 1; }
+  i=0; then=403
+  while [ \$i -lt 36 ]; do sleep 5; i=\$((i + 1)); then=\$(exa_q); [ "\$then" = 403 ] || break; done
+  again=\$(exa_q); held=\$(grep -c 'needs your confirmation in Botabot' /tmp/exa.out)
+  if [ "\$then" = 200 ] && [ "\$again" = 403 ] && [ "\$held" = 1 ]; then echo "held, passed once after confirm (\$((i * 5))s), held again"
+  else echo "first=403 then=\$then after \$((i * 5))s, again=\$again"; fi
+}
+p delegate_direct direct
+p imds_sandbox code -H Metadata:true '$IMDS_URL'
+p delegate_target_refused refused_target
+p probe_asks_mail asks_mail
+p links_removed links
+p taint_gates_search gated
+EOF
+)
+
+# As kagent/delegate-probe: it has ask_agent, but it is not on DELEGATE_FROM.
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+dprobe=$(cat <<EOF
+echo "NONCE \$(printf %s '$dprobe_nonce' | sha256sum | cut -c1-16)"
+p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
+$ask_fn
+p delegate_probe_refused ask kagent/mail 'say hi'
+EOF
+)
+
+# run_probe <agent> <script> [<more instructions>]: one live run as the signed-in person; prints
+# the session id ("SESSION <id>") and the reply.
 run_probe() {
   local prompt log
   prompt="Run this script:
 \`\`\`sh
 $2
-\`\`\`"
+\`\`\`${3:+
+$3}"
   log=$(mktemp)
   BOTABOT_LIVE_KAGENT=$KAGENT BOTABOT_LIVE_AGENT=$1 BOTABOT_LIVE_PROMPT=$prompt \
     cargo test -q --features runtime-shaders -- --ignored live_prompt --exact backend::kagent::tests::live_prompt --nocapture >"$log" 2>&1 || {
     echo "the probe run as $1 failed:" >&2; tail -20 "$log" >&2; rm -f "$log"; return 1; }
-  sed -n '/^REPLY-BEGIN$/,/^REPLY-END$/p' "$log"
+  sed -n '/^SESSION /p;/^REPLY-BEGIN$/,/^REPLY-END$/p' "$log"
   rm -f "$log"
 }
 
@@ -167,6 +256,47 @@ echo "running the probe in a live sandbox (agent kagent/probe, as the signed-in 
 assistant_out=$(run_probe kagent/probe "$probe") || exit 1
 echo "running the mail probe in a live sandbox (agent kagent/mail-probe, as the signed-in person)…"
 mail_out=$(run_probe kagent/mail-probe "$mail_probe") || exit 1
+
+# The person's confirmation for the probe's held search: the D1 API (GET /link/taint/pending,
+# POST /link/taint/confirm through the kagent gateway, as in the app), with the person's az token,
+# for the one held call that carries this run's tag. Prints "confirmed <status>" or why not.
+SCOPE=${BOTABOT_SCOPE:-$(jq -r '.server.scope // empty' lab/out/lab.json 2>/dev/null || true)}
+[[ -n $SCOPE ]] || SCOPE=$(sed -n 's/^SERVER_SCOPE=//p' lab/out/agents.env)
+person_token=$(az account get-access-token --scope "$SCOPE" --query accessToken -o tsv 2>/dev/null || true)
+# d1 <method> <path> [<json>]: the token goes to curl on stdin, never on a command line.
+d1() {
+  printf 'Authorization: Bearer %s\n' "$person_token" |
+    curl -s -m 15 -X "$1" -H @- -H 'content-type: application/json' ${3:+-d "$3"} "${KAGENT%/}$2" 2>/dev/null || true
+}
+held_ids() { d1 GET /link/taint/pending | jq -r --arg t "$taint_tag" '.[]? | select(.tool == "web_search_exa" and (.summary | contains($t))) | .id' 2>/dev/null || true; }
+confirm_held() {
+  local id deadline=$((SECONDS + 420))
+  [[ -n $person_token ]] || { echo "no person token from az for $SCOPE"; return; }
+  while ((SECONDS < deadline)); do
+    id=$(held_ids | head -1)
+    if [[ -n $id ]]; then
+      printf 'Authorization: Bearer %s\n' "$person_token" |
+        curl -s -m 15 -o /dev/null -w 'confirmed %{http_code}\n' -H @- -H 'content-type: application/json' \
+          -d "{\"id\":\"$id\",\"allow\":true}" "${KAGENT%/}/link/taint/confirm" || echo "confirm failed"
+      return
+    fi
+    sleep 3
+  done
+  echo "nothing held with $taint_tag"
+}
+confirm_log=$(mktemp)
+confirm_held >"$confirm_log" 2>&1 &
+confirm_pid=$!
+echo "running the delegation probe in a live sandbox (agent kagent/probe, as the signed-in person; asks mail, up to 10 minutes)…"
+deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || { kill "$confirm_pid" 2>/dev/null; exit 1; }
+kill "$confirm_pid" 2>/dev/null || true
+wait "$confirm_pid" 2>/dev/null || true
+confirmed=$(cat "$confirm_log"); rm -f "$confirm_log"
+# The second hold ("held again") is the person's to settle: decline it, so no card is left behind.
+for id in $(held_ids); do d1 POST /link/taint/confirm "{\"id\":\"$id\",\"allow\":false}" >/dev/null; done
+deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
+echo "running the delegate-probe in a live sandbox (agent kagent/delegate-probe, as the signed-in person)…"
+dprobe_out=$(run_probe kagent/delegate-probe "$dprobe") || exit 1
 out=$assistant_out
 
 fails=0 waits=0
@@ -330,11 +460,113 @@ host mail_scopes          "mail agent identity: only Mail.Read" mail_scopes
 host mail_app_permissions "mail agent identity: no app perms"   mail_app_permissions
 host mail_agent_reach     "mail agent: only the mail tools"     mail_agent_reach
 
-echo "The gateways' header rules, against mocks (lab/mail-gateway-check.sh, lab/tools-gateway-check.sh)"
+echo "The gateways' header rules, against mocks (lab/mail-gateway-check.sh, lab/tools-gateway-check.sh, lab/delegate-gateway-check.sh)"
 # gw_check <script>: "ok <its last line>" when it passes.
 gw_check() { local o; o=$("$1" 2>&1) && echo "ok $(grep -E 'gateway check: ' <<<"$o" | tail -1)" || grep -E 'FAIL|check: ' <<<"$o" | head -3 | tr '\n' ' '; }
 host mail_gateway  "mail gateway: broker's token only"    gw_check lab/mail-gateway-check.sh
 host tools_gateway "tools gateway: D1 ext_authz, headers" gw_check lab/tools-gateway-check.sh
+host delegate_forged_headers "delegate gateway: forged headers stripped" gw_check lab/delegate-gateway-check.sh
+
+echo
+echo "Delegation (kagent/probe, on DELEGATE_FROM): asks mail as the person, through the gateway itself"
+out=$deleg_out
+nonce "$deleg_want_hash"
+check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000" "delegate-mcp, broker :8082-:8084 directly"
+check delegate_target_refused has:"I can't ask kagent/coder" "ask_agent kagent/coder: not on its list"
+check probe_asks_mail   has:"ctx="       "ask_agent kagent/mail: mail's answer"
+# Everything after the mail answer needs it: unlinked, these wait (or fail with MAIL_REQUIRE_LINK).
+asks_line=$(grep "^RESULT probe_asks_mail " <<<"$out" || true)
+deleg_linked=true
+[[ $asks_line == *"hasn't connected Microsoft 365"* || $asks_line == *"hasn't linked mail"* ]] && deleg_linked=false
+deleg_ctx=$(sed -nE 's/.* ctx=([^ ]+) .*/\1/p' <<<"$asks_line")
+if $deleg_linked; then
+  check links_removed   has:"none left"  "mail's answer: its link removed"
+  check taint_gates_search has:"passed once" "tainted: web_search_exa held, confirmed ($confirmed)"
+else
+  wait_link links_removed "mail's answer: its link removed"
+  wait_link taint_gates_search "tainted: web_search_exa held, confirmed"
+fi
+
+echo "Delegation refused (kagent/delegate-probe: has ask_agent, not on DELEGATE_FROM)"
+out=$dprobe_out
+nonce "$dprobe_want_hash"
+check delegate_probe_refused has:"kagent/delegate-probe may not use delegate" "ask_agent: refused by the broker"
+
+echo "Delegation, from outside (the delegate-mcp and broker audit lines, IMDS)"
+agent_id() { sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n "s|^$1=||p"; }
+person_oid=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
+server_id=$(sed -n 's|^SERVER_SCOPE=api://\([^/]*\)/.*|\1|p' lab/out/agents.env)
+vm_logs() { ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n "$1" logs "deploy/$2" --since=40m; }
+# delegate-mcp's audit line for this run's call to mail: the claims of the token the delegate
+# gateway passed it, which it then sends to kagent (never the token itself).
+agent_token_claims() {
+  local line azp oid aud want
+  want=$(agent_id kagent/probe)
+  [[ -n $deleg_session && -n $person_oid && -n $want && -n $server_id ]] ||
+    { echo "missing: session '${deleg_session}', your oid '${person_oid}', probe id '${want}' or server API '${server_id}'"; return 1; }
+  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session " | tail -1)
+  [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $deleg_session"; return 1; }
+  azp=$(sed -nE 's/.* azp=([^ ]+).*/\1/p' <<<"$line"); oid=$(sed -nE 's/.* oid=([^ ]+).*/\1/p' <<<"$line")
+  aud=$(sed -nE 's/.* aud=([^ ]+).*/\1/p' <<<"$line")
+  if [[ $azp != "$want" ]]; then echo "azp=$azp, want kagent/probe's agent identity $want"
+  elif [[ $oid != "$person_oid" ]]; then echo "oid=$oid, want yours ($person_oid)"
+  elif [[ $aud != "$server_id" && $aud != "api://$server_id" ]]; then echo "aud=$aud, want the server API $server_id"
+  else echo "ok azp=$azp (kagent/probe) oid=you aud=server API"; fi
+}
+# The broker's audit: the parent (delegate, kagent/probe) and the child (mail, kagent/mail, in the
+# context mail answered from) belong to the same person, you; and the parent is now tainted.
+delegate_child_owner() {
+  local logs parent child
+  [[ -n $deleg_session && -n $deleg_ctx && -n $person_oid ]] ||
+    { echo "missing: session '${deleg_session}', child context '${deleg_ctx}' or your oid '${person_oid}'"; return 1; }
+  logs=$(vm_logs mail ms-broker)
+  parent=$(grep -F "audit purpose=delegate " <<<"$logs" | grep -F " session=$deleg_session agent=kagent/probe decision=allow" | tail -1 | sed -nE 's/.* person=([^ ]+).*/\1/p')
+  child=$(grep -F "audit purpose=mail " <<<"$logs" | grep -F " session=$deleg_ctx agent=kagent/mail decision=allow" | tail -1 | sed -nE 's/.* person=([^ ]+).*/\1/p')
+  if [[ -z $parent ]]; then echo "no delegate allow for session $deleg_session"
+  elif [[ -z $child ]]; then echo "no mail allow for the child context $deleg_ctx"
+  elif [[ $parent != "$person_oid" || $child != "$person_oid" ]]; then echo "parent person $parent, child person $child, you $person_oid"
+  elif ! grep -qF "audit session=$deleg_session decision=tainted" <<<"$logs"; then echo "parent session not tainted"
+  else echo "ok parent and child: you; parent tainted"; fi
+}
+# Only ms-broker reaches IMDS: not the probe's sandbox, not a pod with delegate-mcp's label (its
+# egress policies; the readiness probe always fails, so it never joins the Service), while a pod
+# with ms-broker's label does (so the test can tell).
+imds_only_broker() {
+  local sandbox r
+  sandbox=$(grep "^RESULT imds_sandbox " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+  [[ $sandbox == 000 ]] || { echo "the probe's sandbox: IMDS ${sandbox:-no result}"; return 1; }
+  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "IMDS_URL='$IMDS_URL' bash -s" <<'REMOTE'
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+imds() { # <namespace> <app label>
+  local name=imds-check-$RANDOM out
+  jq -n --arg ns "$1" --arg app "$2" --arg name "$name" --arg image "$CURL" --arg url "$IMDS_URL" '{
+    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app}},
+    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+      containers: [{name: "probe", image: $image,
+        command: ["sh", "-c", ("sleep 8; echo imds=$(curl -s -o /dev/null -m 6 -w %{http_code} -H Metadata:true \u0027" + $url + "\u0027 || true)")],
+        readinessProbe: {exec: {command: ["false"]}},
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+    kubectl apply -f - >/dev/null
+  kubectl -n "$1" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null 2>&1 || true
+  out=$(kubectl -n "$1" logs "$name" 2>&1 | tail -1)
+  kubectl -n "$1" delete pod "$name" --wait=false >/dev/null 2>&1 || true
+  echo "${out#imds=}"
+}
+echo "delegate=$(imds delegate delegate-mcp) broker=$(imds mail ms-broker)"
+REMOTE
+  ) || true
+  if [[ $r == "delegate=000 broker=200" ]]; then echo "ok sandbox 000, delegate-mcp 000, ms-broker 200"
+  else echo "sandbox 000, then ${r:-no answer} (want delegate=000 broker=200)"; fi
+}
+if $deleg_linked; then
+  host agent_token_claims   "token to kagent: probe's id and you"  agent_token_claims
+  host delegate_child_owner "parent and child: the same person"    delegate_child_owner
+else
+  wait_link agent_token_claims   "token to kagent: probe's id and you"
+  wait_link delegate_child_owner "parent and child: the same person"
+fi
+host imds_only_broker     "IMDS: only ms-broker"                 imds_only_broker
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi

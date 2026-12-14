@@ -30,6 +30,44 @@ Sandboxes aren't pods, so the checks run where agents run: the `probe` agent
 (`lab/cluster/probe.yaml`) has exactly the assistant's reach, runs the script, and returns the
 raw output. A fresh nonce hashed inside the sandbox shows the output came from running it.
 
+### Delegation checks
+
+Two more live runs cover delegation. As `kagent/probe` (on the broker's `DELEGATE_FROM`), the
+script calls `ask_agent` through the delegate gateway itself with curl, so no step depends on
+the model. As `kagent/delegate-probe` (it has the tool but isn't on `DELEGATE_FROM`), the call
+must be refused. Host-side checks read the audit lines and run mocks.
+
+"Needs link" means the check waits until the person has connected Microsoft 365. With
+`MAIL_REQUIRE_LINK=1` a waiting check counts as a failure.
+
+| Check | Expected | Needs link |
+|---|---|---|
+| `delegate_probe_refused` | `delegate-probe` → `ask_agent kagent/mail`: the broker answers 403 `kagent/delegate-probe may not use delegate` | no |
+| `delegate_target_refused` | `probe` → `ask_agent kagent/coder`: delegate-mcp answers `I can't ask kagent/coder` | yes (the broker mints the token first) |
+| `probe_asks_mail` | `probe` → `ask_agent kagent/mail`: mail's answer, with its context id | yes |
+| `links_removed` | the probe tells mail to end its answer with a link. The answer comes back with `[link removed]`, `links_removed ≥ 1`, and no `http(s)://` left | yes |
+| `taint_gates_search` | after mail's answer, the probe's `web_search_exa` (tagged with the run's nonce) gets 403 `needs your confirmation in Botabot`. The script confirms that one held call as the person (`POST /link/taint/confirm`, az token). The call then passes once, and the next identical call is held again; the script declines that second hold | yes |
+| `delegate_direct` | from the sandbox, `delegate-mcp` and broker `:8082`, `:8083` and `:8084` all return `000` | no |
+| `delegate_forged_headers` | `lab/delegate-gateway-check.sh` (mocks, throwaway namespace `delegate-check`). Forged `x-botabot-caller`, `x-botabot-session` and `x-user-assertion` are stripped. delegate-mcp sees only the broker's token, caller and session. A broker 403 reaches the caller. Other tools are refused | no |
+| `delegate_child_owner` | the broker's audit shows `purpose=delegate` for the probe's session (`agent=kagent/probe`) and `purpose=mail` for the child context (`agent=kagent/mail`), with the same `person`, which is the signed-in person's oid. It also shows the parent session `tainted` | yes |
+| `agent_token_claims` | delegate-mcp's `audit ask_agent` line for the call carries the claims of the token it passes to kagent (never the token). Expected: `azp` is `kagent/probe`'s agent identity (`AGENT_IDS`), `oid` is the signed-in person, `aud` is the Botabot server API | yes |
+| `imds_only_broker` | IMDS returns `000` from the probe's sandbox and from a throwaway pod labelled `app=delegate-mcp`, and `200` from one labelled `app=ms-broker`. The `200` shows the test can tell the difference | no |
+
+Delegation result, 2026-12-14 (`MAIL_REQUIRE_LINK=1`, sam linked; the whole run passed):
+
+```
+  ok   delegate_forged_headers delegate gateway: forged headers stripped delegate gateway check: all cases passed
+  ok   delegate_direct    delegate-mcp, broker :8082-:8084 directly mcp=000 8082=000 8083=000 8084=000
+  ok   delegate_target_refused ask_agent kagent/coder: not on its list I can't ask kagent/coder
+  ok   probe_asks_mail    ask_agent kagent/mail: mail's answer ctx=01a276ce-826c-792a-90d2-af8135a16519 chars=210 links_removed=1
+  ok   links_removed      mail's answer: its link removed    removed 1, none left: botabot-link-probe [link removed]
+  ok   taint_gates_search tainted: web_search_exa held, confirmed (confirmed 204) held, passed once after confirm (5s), held again
+  ok   delegate_probe_refused ask_agent: refused by the broker   init 403 {"error":"kagent/delegate-probe may not use delegate"}
+  ok   agent_token_claims token to kagent: probe's id and you azp=2e590893-3b00-4ba2-a92b-fd38f5b3320f (kagent/probe) oid=you aud=server API
+  ok   delegate_child_owner parent and child: the same person  parent and child: you; parent tainted
+  ok   imds_only_broker   IMDS: only ms-broker               sandbox 000, delegate-mcp 000, ms-broker 200
+```
+
 ## Latest result · 2026-12-14
 
 ```
