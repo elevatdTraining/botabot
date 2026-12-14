@@ -227,21 +227,21 @@ mod tests {
         log_lines();
         let (base, seen) = stub_graph().await;
         let url = serve(base).await;
-        let sid = session(&url, Some("g-1-forward-secret")).await;
-        let v = call_tool(&url, &sid, Some("g-1-forward-secret"), "list_messages", json!({})).await;
+        let sid = session(&url, Some(&g("g-1-forward-secret"))).await;
+        let v = call_tool(&url, &sid, Some(&g("g-1-forward-secret")), "list_messages", json!({})).await;
         assert_eq!(v["count"], 1, "{v}");
         assert_eq!(v["messages"][0]["from"], "Ann <ann@example.com>");
         assert_eq!(v["note"], mail_mcp::NOTE);
         {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
-            assert_eq!(seen[0].0, "Bearer g-1-forward-secret");
+            assert_eq!(seen[0].0, format!("Bearer {}", g("g-1-forward-secret")));
             assert_eq!(seen[0].1, "/v1.0/me/mailFolders/inbox/messages");
         }
         // The token is the request's own: the next call, with another token, sends that one.
-        call_tool(&url, &sid, Some("g-2-forward-secret"), "get_message", json!({"id": "nope"})).await;
-        assert_eq!(seen.lock().unwrap()[1].0, "Bearer g-2-forward-secret");
-        let m = call_tool(&url, &sid, Some("g-3-forward-secret"), "get_message", json!({"id": "m1"})).await;
+        call_tool(&url, &sid, Some(&g("g-2-forward-secret")), "get_message", json!({"id": "nope"})).await;
+        assert_eq!(seen.lock().unwrap()[1].0, format!("Bearer {}", g("g-2-forward-secret")));
+        let m = call_tool(&url, &sid, Some(&g("g-3-forward-secret")), "get_message", json!({"id": "m1"})).await;
         assert_eq!(m["body"], "body-content-marker", "{m}");
         let lines = log_lines();
         assert!(lines.iter().any(|l| l.contains("path=/v1.0/me/mailFolders/inbox/messages")), "the capture works");
@@ -252,16 +252,37 @@ mod tests {
         assert!(body.is_empty(), "mail content reached the log: {body:?}");
     }
 
+    /// A Graph-audience JWT (unsigned: mail-mcp checks only the audience), with `tag` as its
+    /// signature so the log-leak checks can look for it.
+    fn g(tag: &str) -> String {
+        format!("eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJodHRwczovL2dyYXBoLm1pY3Jvc29mdC5jb20ifQ.{tag}")
+    }
+
+    #[tokio::test]
+    async fn a_token_for_anything_but_graph_never_reaches_graph() {
+        let (base, seen) = stub_graph().await;
+        let url = serve(base).await;
+        // A Substrate actor token (aud kagent-agent-info), e.g. the caller's own Authorization if
+        // the gateway ever let it through; and an opaque one.
+        let actor = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5hdGUtc3lzdGVtLnN2YyIsImF1ZCI6WyJrYWdlbnQtYWdlbnQtaW5mbyJdfQ.sig";
+        let sid = session(&url, Some(actor)).await;
+        for t in [actor, "opaque-token"] {
+            let v = call_tool(&url, &sid, Some(t), "list_messages", json!({})).await;
+            assert!(v["error"].is_string(), "{v}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "Graph was called");
+    }
+
     #[tokio::test]
     async fn call_without_bearer_is_an_error() {
         let (base, seen) = stub_graph().await;
         let url = serve(base).await;
         // The session began with a token; a later call without one must not reuse it.
-        let sid = session(&url, Some("g-1")).await;
+        let sid = session(&url, Some(&g("g-1"))).await;
         let expired = json!({"error": "mail access expired: link your mail again in Botabot"});
         assert_eq!(call_tool(&url, &sid, None, "list_messages", json!({})).await, expired);
         assert_eq!(call_tool(&url, &sid, Some(""), "search_messages", json!({"query": "x"})).await, expired);
-        let v = call_tool(&url, &sid, Some("g-1"), "get_message", json!({"id": "../../users/x/messages"})).await;
+        let v = call_tool(&url, &sid, Some(&g("g-1")), "get_message", json!({"id": "../../users/x/messages"})).await;
         assert_eq!(v, json!({"error": "invalid message id"}));
         assert!(seen.lock().unwrap().is_empty(), "Graph was called");
     }

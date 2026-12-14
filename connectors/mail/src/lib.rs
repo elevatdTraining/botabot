@@ -309,6 +309,53 @@ pub struct Mail {
     upstream: Upstream,
 }
 
+/// Graph's audiences: its app id (v1 tokens) or its URL.
+const GRAPH_AUDIENCES: [&str; 3] =
+    ["00000003-0000-0000-c000-000000000000", "https://graph.microsoft.com", "https://graph.microsoft.com/"];
+
+/// Whether `token` is a JWT whose `aud` is Microsoft Graph. The signature isn't checked (Graph
+/// tokens can't be verified by their audience, and Graph checks them anyway): this only keeps
+/// any other credential from being sent to graph.microsoft.com.
+pub fn is_graph_token(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(_), Some(payload), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some(bytes) = base64url(payload) else { return false };
+    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    match claims.get("aud") {
+        Some(Value::String(a)) => GRAPH_AUDIENCES.contains(&a.as_str()),
+        Some(Value::Array(a)) => {
+            !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|v| GRAPH_AUDIENCES.contains(&v)))
+        }
+        _ => false,
+    }
+}
+
+/// Unpadded base64url (a JWT segment); `None` on any other character.
+fn base64url(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 impl Mail {
     pub fn new(upstream: Upstream) -> Mail {
         Mail { upstream }
@@ -328,6 +375,12 @@ impl Mail {
         if bearer.is_empty() {
             return Err(ConnectorError::Unauthorized("no bearer token on the request".into()));
         }
+        // Only a Graph token goes to Graph. Anything else on the request (say a session's actor
+        // token, if the gateway ever passed the caller's own Authorization through) stays here.
+        if !is_graph_token(bearer.expose_secret()) {
+            log::warn!("refused: the bearer token is not a Microsoft Graph token");
+            return Err(ConnectorError::Unauthorized("not a Microsoft Graph token".into()));
+        }
         self.upstream.get_json(&req.path, &req.query, &req.headers, &UpstreamAuth::Bearer(bearer)).await
     }
 }
@@ -335,6 +388,37 @@ impl Mail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn jwt(claims: &Value) -> String {
+        fn enc(b: &[u8]) -> String {
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in b.chunks(3) {
+                let n = chunk.iter().enumerate().fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
+                for i in 0..=chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                }
+            }
+            out
+        }
+        format!("{}.{}.sig", enc(br#"{"alg":"RS256"}"#), enc(claims.to_string().as_bytes()))
+    }
+
+    #[test]
+    fn graph_tokens_only() {
+        assert!(is_graph_token(&jwt(&json!({"aud": "00000003-0000-0000-c000-000000000000"}))));
+        assert!(is_graph_token(&jwt(&json!({"aud": "https://graph.microsoft.com"}))));
+        assert!(is_graph_token(&jwt(&json!({"aud": ["https://graph.microsoft.com/"]}))));
+        // A Substrate actor token (aud kagent-agent-info), another API, or no aud: refused.
+        assert!(!is_graph_token(&jwt(&json!({"iss": "https://idp.ate-system.svc", "aud": ["kagent-agent-info"]}))));
+        assert!(!is_graph_token(&jwt(&json!({"aud": ["https://graph.microsoft.com", "kagent-agent-info"]}))));
+        assert!(!is_graph_token(&jwt(&json!({"aud": "api://botabot"}))));
+        assert!(!is_graph_token(&jwt(&json!({"sub": "x"}))));
+        assert!(!is_graph_token("opaque-token"));
+        assert!(!is_graph_token("a.b"));
+        assert!(!is_graph_token("a.!!.c"));
+        assert!(!is_graph_token(&format!("{}.extra", jwt(&json!({"aud": "https://graph.microsoft.com"})))));
+    }
     use serde_json::{Value, json};
     use time::macros::datetime;
 
