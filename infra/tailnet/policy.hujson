@@ -84,10 +84,9 @@
 
 	"nodeAttrs": [
 		{
-			// Funnel policy, which lets tailnet members control Funnel
-			// for their own devices.
+			// Funnel (publishing a device to the public internet): the owner only.
 			// Learn more at https://tailscale.com/kb/1223/tailscale-funnel/
-			"target": ["autogroup:member"],
+			"target": ["samilton@github"],
 
 			"attr": ["funnel"],
 		},
@@ -127,8 +126,8 @@
 	"tagOwners": {
 		"tag:git":          ["autogroup:admin"],
 		"tag:tofu":         ["autogroup:admin"],
-		"tag:k8s-node":     ["samilton@gmail.com", "tag:tofu"],
-		"tag:k8s-operator": ["samilton@gmail.com", "tag:tofu"],
+		"tag:k8s-node":     ["samilton@github", "tag:tofu"],
+		"tag:k8s-operator": ["samilton@github", "tag:tofu"],
 		"tag:k8s":          ["tag:k8s-operator"],
 		// botabot lab proxies (kagent / agentgateway UIs): owner-only, see grants.
 		"tag:botabot-lab":  ["tag:k8s-operator", "tag:tofu"],
