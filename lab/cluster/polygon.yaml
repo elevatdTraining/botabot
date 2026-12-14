@@ -136,3 +136,22 @@ spec:
   description: Polygon.io US market data, through agentgateway.
   protocol: STREAMABLE_HTTP
   url: http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
+---
+# Only the tools gateway reaches the server, so its allow-list is the only way in: without this
+# any pod could call polygon-mcp directly, with every tool (polygon_market_status included).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: polygon-mcp-tools-gateway-only
+  namespace: polygon
+spec:
+  podSelector: {matchLabels: {app: polygon-mcp}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: tools}
+      ports:
+        - {port: 8080, protocol: TCP}

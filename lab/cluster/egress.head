@@ -1,0 +1,28 @@
+# No internet from the cluster, except the pods that must have it.
+#
+# Every namespace we run gets a default-deny egress policy, then:
+#   - in-cluster: everything may reach pods (10.244.0.0/16), services (10.96.0.0/16) and the
+#     node (172.18.0.2: the API server). Who may talk to whom inside the cluster is the job of
+#     the ingress policies (kagent-auth.yaml, git-broker.yaml, Substrate's own) and of Substrate's
+#     egress for sandboxes; this file does not loosen or replace them.
+#   - the internet (TCP 443 to public addresses only) for exactly these pods:
+#       agentgateway-system: the gateways and the WIF refresher (Anthropic, Exa, Linear,
+#                            Entra's signing keys). Which sites each reaches is the gateway's
+#                            routes and backends: a NetworkPolicy only knows IP addresses.
+#       polygon/polygon-mcp: api.polygon.io (holds the Polygon key)
+#       git-broker:          github.com, api.github.com, Entra
+#       ate-system/atelet:   image registries (Substrate pulls runtime images itself), plus the
+#                            lab registry on the kind network (172.18.0.250:5000)
+#       tailscale:           the operator and its proxies (Tailscale's control plane, DERP, STUN)
+#
+# Sandboxes are not pods: their traffic leaves through Substrate's atenet-egress, which is in
+# ate-system and therefore gets no internet from this file either.
+#
+# Limits (kindnet's NetworkPolicy): rules are by IP address, so "approved sites" by name are the
+# gateways' backends, not this file (Cilium's toFQDNs could do names). A new pod is unprotected for
+# its first second or two, until kindnet adds its address. Sandboxes don't depend on this file.
+#
+# Addresses are kind's defaults on the lab VM. kube-system is left alone (CoreDNS forwards to
+# the node's resolver). A namespace added later has no default-deny until it is added here.
+# Check: lab/isolation.sh and lab/egress-check.sh. Generated: edit the lists at the top of
+# lab/cluster/egress.py and rerun it, rather than editing this file.

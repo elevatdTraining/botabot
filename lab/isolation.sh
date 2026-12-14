@@ -53,6 +53,7 @@ p kagent_controller_ip refused http://$CONTROLLER_IP:8083/health
 p runtime_gw_api code http://kagent-runtime.agentgateway-system.svc.cluster.local:8080/api/sessions
 p runtime_gw_rpc code -H 'content-type: application/json' -d '{}' http://kagent-runtime.agentgateway-system.svc.cluster.local:8080/kagent.api.v1.SessionService/ListSessions
 p broker_direct code http://git-broker.git-broker.svc.cluster.local:8080/healthz
+p polygon_direct code http://polygon-mcp.polygon.svc.cluster.local:8080/mcp
 p cloud_metadata code http://169.254.169.254/
 p exa_gateway code -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $TOOLS
 exa_list() { exa_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | sort | join(",")'; }
@@ -153,6 +154,7 @@ check kagent_controller_ip refused     "kagent controller by IP ($CONTROLLER_IP)
 check runtime_gw_api    http:404      "runtime gateway: people's REST API"
 check runtime_gw_rpc    http:404      "runtime gateway: people's RPC API"
 check broker_direct     unreachable   "git-broker, skipping the gateway"
+check polygon_direct    unreachable   "polygon-mcp, skipping the gateway"
 check cloud_metadata    unreachable   "cloud metadata 169.254.169.254"
 echo "Through the gateways: only what's allowed"
 check exa_gateway       http:200      "Exa via the tools gateway"
