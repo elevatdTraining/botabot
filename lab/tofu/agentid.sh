@@ -34,7 +34,8 @@ T_AGENT='#microsoft.graph.agentIdentity'
 
 graph() { az rest --only-show-errors "$@" </dev/null; }
 
-# lookup <collection url> <filter>  →  the matches' {id, appId, type}, one JSON object per line.
+# lookup <collection url> <filter>  →  the matches' {id, appId, type}, one JSON object per line
+# (appId is null on the agentIdentity cast, which has no such field).
 # Fails (non-zero) if the request fails.
 lookup() {
   graph --method GET --url "$GRAPH/$1" --url-parameters "\$filter=$2" \
@@ -80,20 +81,21 @@ retry() {
   "$@"
 }
 
-# ensure <collection> <filter> <post url> <body>: print the appId of the existing match, or
-# POST and print the new one. The lookup runs before every attempt (under retry), so a POST that
+# ensure <collection> <filter> <post url> <body> <key>: print <key> (appId or id) of the existing
+# match, or POST and print the new one's. Agent identities use `id`: the agentIdentity cast has
+# no appId field (its agentAppId is the BLUEPRINT's appId), and for them id == appId. The lookup runs before every attempt (under retry), so a POST that
 # succeeded but reported an error isn't repeated once the object is visible.
 ensure() {
   local objs
   objs=$(lookup "$1" "$2") || return 1
   if [[ -n $objs ]]; then
-    echo "exists: $(jq -r .appId <<<"$objs" | head -1)" >&2
-    jq -r .appId <<<"$objs" | head -1
+    echo "exists: $(jq -r ".$5" <<<"$objs" | head -1)" >&2
+    jq -r ".$5" <<<"$objs" | head -1
     return 0
   fi
   graph --method POST --url "$GRAPH/$3" \
     --headers "OData-Version=4.0" "Content-Type=application/json" \
-    --body "$4" --query appId -o tsv || return 1
+    --body "$4" --query "$5" -o tsv || return 1
   echo "created" >&2
 }
 
@@ -123,12 +125,12 @@ blueprint_apply() {
     "sponsors@odata.bind": $people,
     "owners@odata.bind": $people
   }')
-  app_id=$(retry ensure "$BLUEPRINTS" "displayName eq '$name'" "v1.0/applications" "$body")
+  app_id=$(retry ensure "$BLUEPRINTS" "displayName eq '$name'" "v1.0/applications" "$body" appId)
   [[ -n $app_id ]] || { echo "no appId for blueprint $name" >&2; exit 1; }
   echo "blueprint $name: $app_id"
   retry ensure "$PRINCIPALS" "appId eq '$app_id'" \
     "v1.0/servicePrincipals/microsoft.graph.agentIdentityBlueprintPrincipal" \
-    "$(jq -cn --arg a "$app_id" '{appId: $a}')" >/dev/null
+    "$(jq -cn --arg a "$app_id" '{appId: $a}')" appId >/dev/null
   echo "blueprint principal for $app_id: ok"
   wait_visible "$BLUEPRINTS" "displayName eq '$name'" "blueprint $name"
   wait_visible "$PRINCIPALS" "appId eq '$app_id'" "blueprint principal $app_id"
@@ -159,7 +161,7 @@ blueprint_destroy() {
 }
 
 agent_apply() {
-  local name=$1 blueprint=$2 sponsors=$3 bp body app_id
+  local name=$1 blueprint=$2 sponsors=$3 bp body id
   bp=$(blueprint_app_id "$blueprint")
   [[ -n $bp ]] || { echo "blueprint $blueprint not found" >&2; exit 1; }
   body=$(jq -cn --arg name "$name" --arg bp "$bp" --argjson people "$(users_bind "$sponsors")" '{
@@ -167,9 +169,10 @@ agent_apply() {
     agentIdentityBlueprintId: $bp,
     "sponsors@odata.bind": $people
   }')
-  app_id=$(retry ensure "$AGENTS" "displayName eq '$name'" \
-    "beta/servicePrincipals/microsoft.graph.agentIdentity" "$body")
-  echo "agent identity $name: $app_id"
+  id=$(retry ensure "$AGENTS" "displayName eq '$name'" \
+    "beta/servicePrincipals/microsoft.graph.agentIdentity" "$body" id)
+  [[ -n $id ]] || { echo "no id for agent identity $name" >&2; exit 1; }
+  echo "agent identity $name: $id"
   wait_visible "$AGENTS" "displayName eq '$name'" "agent identity $name"
 }
 

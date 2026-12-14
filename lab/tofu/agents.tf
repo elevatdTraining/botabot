@@ -198,16 +198,17 @@ data "msgraph_resource" "agent" {
     "$filter" = ["displayName eq '${var.prefix}-${each.key}'"]
   }
   response_export_values = {
-    id     = "value[0].id"
-    app_id = "value[0].appId"
+    id = "value[0].id"
   }
   depends_on = [terraform_data.agent]
 }
 
 locals {
-  # For agent identities id == appId (spike), but each is used where it belongs: appId in
-  # AGENT_IDS (the token requests' client_id), the object id in the grants.
-  agent_app_ids    = { for k, d in data.msgraph_resource.agent : k => d.output.app_id }
+  # The agentIdentity cast has NO appId field, and its agentAppId is the BLUEPRINT's appId (the
+  # same for all five), so never use it. For an agent identity id == appId (checked live: v1.0
+  # servicePrincipals/{id}?$select=appId,id), so AGENT_IDS (the token requests' client_id) is
+  # the object id.
+  agent_app_ids    = { for k, d in data.msgraph_resource.agent : k => d.output.id }
   agent_object_ids = { for k, d in data.msgraph_resource.agent : k => d.output.id }
 }
 
