@@ -79,6 +79,33 @@ pub struct Session {
     pub scroll: ScrollHandle,
     commands: Option<async_channel::Sender<SessionCommand>>,
     _pump: Option<Task<()>>,
+    /// Prompts sent whose turn hasn't finished yet.
+    inflight: u32,
+    /// A message Botabot sent on its own (after Allow), whose refusal isn't shown.
+    auto: Option<AutoPrompt>,
+    _retry: Option<Task<()>>,
+}
+
+/// Botabot's own message to the agent ("Confirmed: go ahead"). If kagent refuses it because a
+/// turn is still running there (A2A -32004), that's logged, not shown, and it's sent once more
+/// when the turn ends.
+struct AutoPrompt {
+    text: String,
+    /// Already sent a second time.
+    retried: bool,
+    /// The refusal was seen: its turn's (failed) end isn't shown either.
+    swallow_finish: bool,
+    /// Send again when the next turn ends.
+    retry_at_turn_end: bool,
+}
+
+/// How long to wait before sending an auto message again when kagent was busy with a turn this
+/// app didn't start.
+const AUTO_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// kagent's A2A refusal of a message while the session's turn is still running.
+pub fn is_conflict(text: &str) -> bool {
+    text.contains("-32004")
 }
 
 impl EventEmitter<ConfigChanged> for Session {}
@@ -99,6 +126,9 @@ impl Session {
             scroll: ScrollHandle::new(),
             commands: None,
             _pump: None,
+            inflight: 0,
+            auto: None,
+            _retry: None,
         }
     }
 
@@ -203,7 +233,29 @@ impl Session {
         let Some(tx) = &self.commands else { return };
         if tx.try_send(SessionCommand::Prompt(sent)).is_ok() {
             self.status = Status::Working;
+            self.inflight += 1;
             self.push(Entry::User(shown), cx);
+        }
+    }
+
+    /// Sends Botabot's own message (shown like the person's): a refusal because a turn is still
+    /// running is logged, not shown, and the message goes once more when that turn ends.
+    pub fn send_auto(&mut self, text: String, cx: &mut Context<Self>) {
+        self.auto = Some(AutoPrompt { text: text.clone(), retried: false, swallow_finish: false, retry_at_turn_end: false });
+        self.send_prompt(text, cx);
+    }
+
+    /// Sends the auto message again, without showing it a second time.
+    fn resend_auto(&mut self, cx: &mut Context<Self>) {
+        let Some(auto) = self.auto.as_mut() else { return };
+        auto.retried = true;
+        auto.retry_at_turn_end = false;
+        let text = auto.text.clone();
+        let Some(tx) = &self.commands else { return };
+        if tx.try_send(SessionCommand::Prompt(text)).is_ok() {
+            self.status = Status::Working;
+            self.inflight += 1;
+            cx.notify();
         }
     }
 
@@ -298,6 +350,12 @@ impl Session {
                 cx.notify();
             }
             SessionEvent::Notice(text) => self.push(Entry::Notice(text), cx),
+            SessionEvent::Stderr(text) if self.auto.is_some() && is_conflict(&text) => {
+                log::debug!("[{}] auto message refused while a turn runs: {text}", self.config.name);
+                if let Some(auto) = self.auto.as_mut() {
+                    auto.swallow_finish = true;
+                }
+            }
             SessionEvent::Stderr(text) => {
                 log::debug!("[{}] {text}", self.config.name);
                 // CLI stderr is mostly noise; surface only things that look like problems.
@@ -306,7 +364,35 @@ impl Session {
                     self.push(Entry::Error(text), cx);
                 }
             }
+            SessionEvent::TurnFinished { is_error: true, .. } if self.auto.as_ref().is_some_and(|a| a.swallow_finish) => {
+                // The refused auto message's own end: nothing to show, the other turn goes on.
+                self.inflight = self.inflight.saturating_sub(1);
+                self.status = if self.inflight > 0 { Status::Working } else { Status::Idle };
+                let auto = self.auto.as_mut().expect("checked above");
+                auto.swallow_finish = false;
+                if auto.retried {
+                    self.auto = None;
+                } else if self.inflight > 0 {
+                    auto.retry_at_turn_end = true;
+                } else {
+                    // The running turn isn't one this app streams: try again shortly.
+                    self._retry = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(AUTO_RETRY).await;
+                        let _ = this.update(cx, |s, cx| s.resend_auto(cx));
+                    }));
+                }
+                cx.notify();
+            }
             SessionEvent::TurnFinished { is_error, cost_usd, duration_ms } => {
+                self.inflight = self.inflight.saturating_sub(1);
+                let resend = match self.auto.as_ref().map(|a| a.retry_at_turn_end) {
+                    Some(true) => true,
+                    Some(false) if self.inflight == 0 => {
+                        self.auto = None;
+                        false
+                    }
+                    _ => false,
+                };
                 // The CLI reports cumulative cost for the process, the bridge too.
                 if let Some(c) = cost_usd {
                     self.cost_usd = self.cost_usd.max(c);
@@ -315,6 +401,10 @@ impl Session {
                 self.pending.clear();
                 self.status = if is_error { Status::Error } else { Status::Idle };
                 self.push(Entry::TurnEnd { is_error, cost_usd, duration_ms }, cx);
+                if resend {
+                    // The turn that refused Botabot's message is over: send it again.
+                    self.resend_auto(cx);
+                }
             }
             SessionEvent::Exited(code) => {
                 self.commands = None;
@@ -483,5 +573,12 @@ mod tests {
         assert_eq!(tool_display("search_messages", &json!({})).0, "Searching your email");
         assert_eq!(tool_display("polygon_daily_bars", &json!({})).0, "Looking up market data");
         assert_eq!(tool_display("some_new_tool", &json!({})).0, "some_new_tool");
+    }
+
+    #[test]
+    fn a2a_resource_conflict_is_recognized() {
+        assert!(is_conflict(r#"A2A error: {"code":-32004,"message":"resource conflict","data":{"reason":"UNSUPPORTED_OPERATION"}}"#));
+        assert!(!is_conflict("A2A error: {\"code\":-32603,\"message\":\"internal\"}"));
+        assert!(!is_conflict("could not load the agent card"));
     }
 }

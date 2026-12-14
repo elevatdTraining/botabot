@@ -16,7 +16,8 @@ use gpui::{ClickEvent, Context, FontWeight, SharedString, Task, div, prelude::*}
 
 use super::{Fleet, Kind, button};
 use crate::backend::BackendKind;
-use crate::backend::confirm::{self, CONFIRMED, Pending};
+use crate::backend::confirm::{self, CONFIRMED, Nudges, Pending};
+use crate::session::{Session, Status as Turn};
 use crate::backend::m365_link::{self, Status};
 use crate::theme;
 
@@ -51,6 +52,8 @@ pub struct Confirmations {
     answering: HashSet<String>,
     /// A failed answer: (id, why).
     error: Option<(String, String)>,
+    /// When to send "Confirmed: go ahead".
+    nudges: Nudges,
     /// Bumped on every sign-in and sign-out: a poll fetched for an earlier account is dropped.
     generation: u64,
 }
@@ -82,13 +85,25 @@ impl Fleet {
     /// Microsoft 365 needs to know whether you've connected it (asked once, and again when one of
     /// its turns ends, in case the link expired or was disconnected). A turn's end is also when a
     /// confirmation is most likely to have just been asked for.
-    pub(super) fn watch_m365(&mut self, agent: &str, turn_ended: bool, cx: &mut Context<Self>) {
+    pub(super) fn watch_m365(&mut self, agent: &str, context: Option<&str>, turn_ended: bool, cx: &mut Context<Self>) {
         if m365_link::uses_m365(agent) && (self.m365.status.is_none() || turn_ended) {
             self.refresh_m365(cx);
         }
         if turn_ended {
+            // Allowed while this turn ran: tell it now that it's over.
+            if let Some(ctx) = context
+                && self.confirm.nudges.turn_ended(ctx)
+                && let Some(s) = self.session_for_context(ctx, cx)
+            {
+                s.update(cx, |s, cx| s.send_auto(CONFIRMED.to_owned(), cx));
+            }
             self.poll_confirmations(cx);
         }
+    }
+
+    /// The session whose kagent context id is `ctx`.
+    fn session_for_context(&self, ctx: &str, cx: &gpui::App) -> Option<gpui::Entity<Session>> {
+        self.sessions.iter().find(|s| s.read(cx).config.resume.as_deref() == Some(ctx)).cloned()
     }
 
     fn connect_m365(&mut self, cx: &mut Context<Self>) {
@@ -261,12 +276,15 @@ impl Fleet {
                     Ok(()) => {
                         this.confirm.answered.insert(p.id.clone());
                         this.confirm.pending.retain(|q| q.id != p.id);
-                        if allow {
-                            // Tell the agent that asked, so it goes on.
-                            let asker = this.sessions.iter().find(|s| s.read(cx).config.resume.as_deref() == Some(p.session.as_str())).cloned();
-                            if let Some(s) = asker {
-                                s.update(cx, |s, cx| s.send_prompt(CONFIRMED.to_owned(), cx));
-                            }
+                        // Tell the agent that asked, so it goes on: once for the whole batch, after
+                        // its last step is answered, and not into a turn that's still running.
+                        let others = this.confirm.pending.iter().filter(|q| q.session == p.session).count();
+                        let asker = this.session_for_context(&p.session, cx);
+                        let running = asker.as_ref().is_some_and(|s| s.read(cx).status == Turn::Working);
+                        if this.confirm.nudges.answered(&p.session, allow, others, running)
+                            && let Some(s) = asker
+                        {
+                            s.update(cx, |s, cx| s.send_auto(CONFIRMED.to_owned(), cx));
                         }
                     }
                     Err(e) => this.confirm.error = Some((p.id.clone(), format!("{e:#}"))),

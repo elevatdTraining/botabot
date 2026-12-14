@@ -39,13 +39,14 @@ impl Fleet {
         let s = session.read(cx);
         let (status, kagent) = (s.status, s.config.backend == BackendKind::Kagent);
         let agent = s.config.kagent_agent.clone();
+        let context = s.config.resume.clone();
         let before = self.github.last.insert(session.entity_id(), status);
         let turn_ended = before == Some(Status::Working) && status != Status::Working;
         if kagent && self.account.is_some() && turn_ended {
             self.refresh_github(cx);
         }
         if kagent {
-            self.watch_m365(&agent, turn_ended, cx);
+            self.watch_m365(&agent, context.as_deref(), turn_ended, cx);
         }
     }
 

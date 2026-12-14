@@ -2,6 +2,8 @@
 //! mail, say), an outbound step it then wants to take (a push, a pull request) waits for you to
 //! say yes. The app polls the pending list and shows each in its conversation, with Allow and Deny.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
 
@@ -32,6 +34,38 @@ impl Pending {
         let mut cut: String = line.chars().take(PROMPT_MAX).collect();
         cut.push('…');
         cut
+    }
+}
+
+/// When to tell a session "Confirmed: go ahead": once per batch of held steps, after the last of
+/// them is answered, and never into a running turn. All Denies: nothing.
+#[derive(Default)]
+pub struct Nudges {
+    /// Sessions with at least one Allow in the batch being answered.
+    allowed: HashSet<String>,
+    /// Sessions to tell when their running turn ends.
+    deferred: HashSet<String>,
+}
+
+impl Nudges {
+    /// A step of `session` was answered; `others` of its steps still wait. True: send now.
+    pub fn answered(&mut self, session: &str, allow: bool, others: usize, turn_running: bool) -> bool {
+        if allow {
+            self.allowed.insert(session.to_owned());
+        }
+        if others > 0 || !self.allowed.remove(session) {
+            return false;
+        }
+        if turn_running {
+            self.deferred.insert(session.to_owned());
+            return false;
+        }
+        true
+    }
+
+    /// `session`'s turn ended. True: send now.
+    pub fn turn_ended(&mut self, session: &str) -> bool {
+        self.deferred.remove(session)
     }
 }
 
@@ -156,6 +190,36 @@ mod tests {
         let (first, more) = first_for(&list, &["none".to_owned()]);
         assert!(first.is_none());
         assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn a_batch_of_allows_sends_one_confirmation_after_the_running_turn() {
+        // Three held calls in one turn, all allowed while the agent's turn is still running.
+        let mut n = Nudges::default();
+        assert!(!n.answered("s", true, 2, true));
+        assert!(!n.answered("s", true, 1, true));
+        assert!(!n.answered("s", true, 0, true));
+        assert!(!n.turn_ended("other"));
+        assert!(n.turn_ended("s"));
+        assert!(!n.turn_ended("s"), "sent once");
+    }
+
+    #[test]
+    fn the_last_answer_sends_now_when_the_session_is_idle() {
+        let mut n = Nudges::default();
+        assert!(!n.answered("s", true, 1, false));
+        assert!(n.answered("s", false, 0, false), "one Allow in the batch is enough");
+        assert!(!n.turn_ended("s"));
+        // A new batch starts fresh.
+        assert!(n.answered("s", true, 0, false));
+    }
+
+    #[test]
+    fn a_batch_of_denies_sends_nothing() {
+        let mut n = Nudges::default();
+        assert!(!n.answered("s", false, 1, false));
+        assert!(!n.answered("s", false, 0, true));
+        assert!(!n.turn_ended("s"));
     }
 
     #[test]
