@@ -92,6 +92,15 @@ impl ServerHandler for Polygon {
     }
 }
 
+/// Sessions close after 30 minutes idle, as with the Python server (mcp's
+/// `StreamableHTTPSessionManager` default), not rmcp's 5 minutes, which would drop an agent's
+/// session during an ordinary pause between Polygon calls.
+fn session_manager() -> LocalSessionManager {
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(Duration::from_secs(1800));
+    manager
+}
+
 /// The axum app serving MCP at `/mcp`. Any Host is accepted (the gateway calls with the cluster
 /// service name; the gateway and Substrate egress are the real controls, as in `server.py`).
 /// Cancelling `shutdown` ends every open SSE stream, so graceful shutdown doesn't wait on them.
@@ -100,7 +109,7 @@ pub fn router(polygon: Polygon, shutdown: CancellationToken) -> axum::Router {
         .disable_allowed_hosts()
         .with_legacy_session_mode(true)
         .with_cancellation_token(shutdown);
-    let service = StreamableHttpService::new(move || Ok(polygon.clone()), Arc::new(LocalSessionManager::default()), config);
+    let service = StreamableHttpService::new(move || Ok(polygon.clone()), Arc::new(session_manager()), config);
     axum::Router::new().route_service("/mcp", service)
 }
 
@@ -195,6 +204,13 @@ mod tests {
 
     fn golden() -> Value {
         serde_json::from_str(include_str!("../parity/python.json")).unwrap()
+    }
+
+    #[test]
+    fn idle_sessions_last_as_long_as_pythons() {
+        // mcp 2.3.0's StreamableHTTPSessionManager closes a stateful session after 1800 s idle;
+        // rmcp's default is 300 s, which would drop an agent's session during a normal pause.
+        assert_eq!(session_manager().session_config.keep_alive, Some(Duration::from_secs(1800)));
     }
 
     #[tokio::test]
