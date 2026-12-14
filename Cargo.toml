@@ -1,6 +1,6 @@
 [workspace]
 # The desktop app (this package) and the Botabot server.
-members = [".", "server"]
+members = [".", "server", "connectors/polygon"]
 
 [package]
 name = "botabot"
