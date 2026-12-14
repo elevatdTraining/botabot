@@ -82,6 +82,10 @@ resource "azuread_user" "outsider" {
   display_name          = "Botabot lab outsider"
   password              = random_password.outsider[0].result
   force_password_change = false
+  # Microsoft 365 setup moved it to the tenant's custom domain; keep whatever it has now.
+  lifecycle {
+    ignore_changes = [user_principal_name]
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -324,6 +328,15 @@ resource "azuread_application" "botabot" {
     resource_app_id = azuread_application.server.client_id
     resource_access {
       id   = random_uuid.server_scope.result
+      type = "Scope"
+    }
+  }
+
+  # The mail app (mail.tf): a token for it is what you give the broker when you link mail.
+  required_resource_access {
+    resource_app_id = azuread_application.mail.client_id
+    resource_access {
+      id   = random_uuid.mail_scope.result
       type = "Scope"
     }
   }
