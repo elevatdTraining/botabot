@@ -1,0 +1,8 @@
+# Allowlist: only what the polygon-mcp build needs. The VM's build context also holds
+# lab/out/polygon.env (the live key), which must never reach the build daemon.
+*
+!Cargo.toml
+!Cargo.lock
+!server/Cargo.toml
+!connectors/polygon
+connectors/polygon/target
