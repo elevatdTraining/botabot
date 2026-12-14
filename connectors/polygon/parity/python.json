@@ -1,0 +1,264 @@
+{
+  "tools": [
+    {
+      "name": "polygon_daily_bars",
+      "description": "Daily open/high/low/close/volume bars for a US stock over a date range (dates as YYYY-MM-DD). Data is delayed / end-of-day.",
+      "input": {
+        "type": "object",
+        "required": [
+          "from_date",
+          "ticker",
+          "to_date"
+        ],
+        "properties": {
+          "ticker": {
+            "type": "string",
+            "default": null
+          },
+          "from_date": {
+            "type": "string",
+            "default": null
+          },
+          "to_date": {
+            "type": "string",
+            "default": null
+          }
+        }
+      },
+      "output": null
+    },
+    {
+      "name": "polygon_market_status",
+      "description": "Whether US stock markets are currently open.",
+      "input": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "output": null
+    },
+    {
+      "name": "polygon_previous_close",
+      "description": "The previous trading day's open/high/low/close and volume for a US stock.",
+      "input": {
+        "type": "object",
+        "required": [
+          "ticker"
+        ],
+        "properties": {
+          "ticker": {
+            "type": "string",
+            "default": null
+          }
+        }
+      },
+      "output": null
+    },
+    {
+      "name": "polygon_ticker_details",
+      "description": "Reference details for a US stock ticker: company name, exchange, description, employees.",
+      "input": {
+        "type": "object",
+        "required": [
+          "ticker"
+        ],
+        "properties": {
+          "ticker": {
+            "type": "string",
+            "default": null
+          }
+        }
+      },
+      "output": null
+    },
+    {
+      "name": "polygon_ticker_news",
+      "description": "Recent news articles about a US stock ticker (default 5).",
+      "input": {
+        "type": "object",
+        "required": [
+          "ticker"
+        ],
+        "properties": {
+          "ticker": {
+            "type": "string",
+            "default": null
+          },
+          "limit": {
+            "type": "integer",
+            "default": 5
+          }
+        }
+      },
+      "output": null
+    }
+  ],
+  "prev_aapl": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "ticker": "AAPL",
+      "date": "2026-12-08",
+      "open": 350.63,
+      "high": 354.7,
+      "low": 348.16,
+      "close": 354.05,
+      "volume": 38083153.0
+    }
+  },
+  "prev_aapl_raw": "{\n  \"ticker\": \"AAPL\",\n  \"date\": \"2026-12-08\",\n  \"open\": 350.63,\n  \"high\": 354.7,\n  \"low\": 348.16,\n  \"close\": 354.05,\n  \"volume\": 38083153.0\n}",
+  "prev_typo": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "error": "no data for APPL"
+    }
+  },
+  "prev_429": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "error": "polygon returned 429: exceeded the request limit"
+    }
+  },
+  "prev_html": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "error": "polygon returned 502: <html>bad gateway</html>"
+    }
+  },
+  "bars": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "bars": [
+        {
+          "date": "2026-12-01",
+          "open": 1,
+          "high": 2,
+          "low": 0.5,
+          "close": 1.5,
+          "volume": 100
+        },
+        {
+          "date": "2026-12-02",
+          "open": null,
+          "high": null,
+          "low": null,
+          "close": null,
+          "volume": null
+        }
+      ]
+    }
+  },
+  "details": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "ticker": "AAPL",
+      "name": "Apple Inc.",
+      "market": "stocks",
+      "exchange": "XNAS",
+      "currency": "usd",
+      "description": "Café ünïcode",
+      "homepage": "https://www.apple.com",
+      "employees": 161000
+    }
+  },
+  "news_2": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "news": [
+        {
+          "title": "Apple — up 1",
+          "url": "https://n/1",
+          "published": "2026-12-01T00:00:00Z",
+          "publisher": "Wire"
+        },
+        {
+          "title": "Apple — up 2",
+          "url": "https://n/2",
+          "published": "2026-12-02T00:00:00Z",
+          "publisher": null
+        }
+      ]
+    }
+  },
+  "news_default": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "news": [
+        {
+          "title": "Apple — up 1",
+          "url": "https://n/1",
+          "published": "2026-12-01T00:00:00Z",
+          "publisher": "Wire"
+        },
+        {
+          "title": "Apple — up 2",
+          "url": "https://n/2",
+          "published": "2026-12-02T00:00:00Z",
+          "publisher": null
+        },
+        {
+          "title": "Apple — up 3",
+          "url": "https://n/3",
+          "published": "2026-12-03T00:00:00Z",
+          "publisher": "Wire"
+        },
+        {
+          "title": "Apple — up 4",
+          "url": "https://n/4",
+          "published": "2026-12-04T00:00:00Z",
+          "publisher": "Wire"
+        },
+        {
+          "title": "Apple — up 5",
+          "url": "https://n/5",
+          "published": "2026-12-05T00:00:00Z",
+          "publisher": "Wire"
+        }
+      ]
+    }
+  },
+  "news_str": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "news": [
+        {
+          "title": "Apple — up 1",
+          "url": "https://n/1",
+          "published": "2026-12-01T00:00:00Z",
+          "publisher": "Wire"
+        },
+        {
+          "title": "Apple — up 2",
+          "url": "https://n/2",
+          "published": "2026-12-02T00:00:00Z",
+          "publisher": null
+        },
+        {
+          "title": "Apple — up 3",
+          "url": "https://n/3",
+          "published": "2026-12-03T00:00:00Z",
+          "publisher": "Wire"
+        }
+      ]
+    }
+  },
+  "market_status": {
+    "isError": false,
+    "structured": null,
+    "value": {
+      "market": "closed",
+      "server_time": "2026-12-14T10:00:00-05:00"
+    }
+  },
+  "missing_arg": {
+    "failed": true
+  }
+}
