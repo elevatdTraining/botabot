@@ -2,20 +2,26 @@
 # Check how ms-broker links a person to the Agent ID blueprint (BOT-16, task 2).
 #
 #   lab/agentid-link-check.sh            # full check: you sign in once in the browser
-#   lab/agentid-link-check.sh preflight  # no sign-in: IMDS token, T1 for kagent/mail, callback route
+#   lab/agentid-link-check.sh preflight  # no sign-in: IMDS token, T1 for kagent/mail, the link
+#                                        # app's credential, callback route
+#
+# The link client is botabot-lab-link (lab/tofu/link.tf, LINK_APP_ID): the blueprint itself can't be
+# an authorization-code client (AADSTS82018, the first run of this check on 2026-12-14).
 #
 # Run it from the repo root on your Mac. It copies itself to the lab VM and runs there, because only
 # the VM host reaches the managed identity's metadata service (IMDS), the blueprint's credential.
 #
 # Full check, on the VM:
-#   1. IMDS token for api://AzureADTokenExchange (the blueprint's federated credential).
+#   1. IMDS token for api://AzureADTokenExchange (the federated credential of both the blueprint
+#      and the link app).
 #   2. A one-shot listener on 127.0.0.1, published at CALLBACK_URL's path by a TEMPORARY
 #      `tailscale serve` mapping (refused if that path is already mapped).
-#   3. Prints the authorize URL (the blueprint as the authorization-code client, PKCE S256, state).
+#   3. Prints the authorize URL (the link app as the authorization-code client, PKCE S256, state,
+#      scope api://<blueprint>/access_as_user offline_access openid).
 #      Open it, sign in as the person to link; waits up to 5 minutes for the redirect.
 #   4. Checks state, redeems the code with the IMDS token as client_assertion: does a refresh token
 #      come back for api://<blueprint>/access_as_user?
-#   5. Refresh grant → the person's token for the blueprint; then the three-step exchange for
+#   5. Refresh grant (as the link app) → the person's token, aud = blueprint; then the three-step exchange for
 #      kagent/mail (T1 via fmi_path, then OBO as the mail agent identity) → Graph
 #      GET /v1.0/me/messages?$top=1&$select=subject.
 #   6. Always (trap): deletes every token, code and verifier (kept only in a 0700 dir in /dev/shm),
@@ -36,9 +42,10 @@ if [[ -z ${AGENTID_REMOTE:-} ]]; then
   [[ -f $env_file ]] || { echo "no $env_file: apply lab/tofu first" >&2; exit 1; }
   # Only the non-secret keys this check needs.
   vars=()
-  for k in BLUEPRINT_APP_ID TENANT_ID UAMI_CLIENT_ID AGENT_IDS CALLBACK_URL; do
-    v=$(grep -E "^$k=" "$env_file" | head -1 | cut -d= -f2-)
-    [[ -n $v ]] || { echo "$k missing from $env_file" >&2; exit 1; }
+  for k in BLUEPRINT_APP_ID TENANT_ID UAMI_CLIENT_ID AGENT_IDS CALLBACK_URL LINK_APP_ID; do
+    v=$(grep -E "^$k=" "$env_file" | head -1 | cut -d= -f2- || true)
+    if [[ -z $v && $k == LINK_APP_ID && $MODE == preflight ]]; then continue; fi
+    [[ -n $v ]] || { echo "$k missing from $env_file (tofu apply in lab/tofu)" >&2; exit 1; }
     vars+=("$k=$(printf %q "$v")")
   done
   scp -q "$0" "$VM:agentid-link-check.sh"
@@ -54,6 +61,7 @@ WAIT=${AGENTID_WAIT:-300}
 LOGIN=https://login.microsoftonline.com/$TENANT_ID/oauth2/v2.0
 BP_SCOPE="api://$BLUEPRINT_APP_ID/access_as_user"
 JWT_BEARER=urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+[[ $MODE == preflight ]] || : "${LINK_APP_ID:?}"
 CB_PATH=/${CALLBACK_URL#https://*/}
 MAIL_ID=$(tr , '\n' <<<"$AGENT_IDS" | sed -n 's|^kagent/mail=||p')
 [[ -n $MAIL_ID ]] || { echo "no kagent/mail in AGENT_IDS" >&2; exit 1; }
@@ -188,6 +196,20 @@ step "T1 for kagent/mail ($MAIL_ID): blueprint client_credentials + fmi_path, IM
 t1_for "$MAIL_ID" || exit 1
 claims "$D/t1"
 
+if [[ -n ${LINK_APP_ID:-} ]]; then
+  step "link app $LINK_APP_ID: its federated credential (client_credentials for Graph, IMDS token as assertion)"
+  post linkcc "$LOGIN/token" \
+    --data-urlencode "client_id=$LINK_APP_ID" \
+    --data-urlencode "grant_type=client_credentials" \
+    --data-urlencode "scope=https://graph.microsoft.com/.default" \
+    --data-urlencode "client_assertion_type=$JWT_BEARER" \
+    --data-urlencode "client_assertion@$D/assertion" || exit 1
+  field linkcc access_token linkcc && claims "$D/linkcc"
+  rm -f "$D/linkcc" "$D/linkcc.json"
+elif [[ $MODE == preflight ]]; then
+  say ""; say "(no LINK_APP_ID in agents.env yet: skipping the link app's credential)"
+fi
+
 if [[ $MODE == preflight ]]; then
   step "callback route: temporary serve mapping + one-shot listener, self-test from the VM"
   start_listener && map_callback || exit 1
@@ -204,13 +226,13 @@ if [[ $MODE == preflight ]]; then
 fi
 
 # ---------------------------------------------------------------- full check
-step "Step 1: the blueprint as the authorization-code client"
+step "Step 1: the link app ($LINK_APP_ID) as the authorization-code client"
 python3 -c 'import secrets; print(secrets.token_urlsafe(64), end="")' >"$D/verifier"
 challenge=$(openssl dgst -sha256 -binary "$D/verifier" | basenc --base64url | tr -d '=\n')
 state=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
 start_listener && map_callback || exit 1
 
-authorize=$(python3 - "$LOGIN/authorize" "$BLUEPRINT_APP_ID" "$CALLBACK_URL" "$BP_SCOPE offline_access openid" "$state" "$challenge" <<'PY'
+authorize=$(python3 - "$LOGIN/authorize" "$LINK_APP_ID" "$CALLBACK_URL" "$BP_SCOPE offline_access openid" "$state" "$challenge" <<'PY'
 import sys, urllib.parse
 base, cid, redirect, scope, state, challenge = sys.argv[1:]
 print(base + "?" + urllib.parse.urlencode({
@@ -233,10 +255,10 @@ fi
 [[ $(jq -r .state "$D/cb") == "$state" ]] && say "   state matches: true" || { say "   state matches: false"; exit 1; }
 jq -j .code "$D/cb" >"$D/code"; rm -f "$D/cb"
 
-step "Step 1: redeem the code (client_id=blueprint, client_assertion=IMDS token)"
+step "Step 1: redeem the code (client_id=link app, client_assertion=IMDS token)"
 imds_assertion >/dev/null || { say "   no IMDS token"; exit 1; }
 post redeem "$LOGIN/token" \
-  --data-urlencode "client_id=$BLUEPRINT_APP_ID" \
+  --data-urlencode "client_id=$LINK_APP_ID" \
   --data-urlencode "grant_type=authorization_code" \
   --data-urlencode "code@$D/code" \
   --data-urlencode "redirect_uri=$CALLBACK_URL" \
@@ -250,11 +272,11 @@ field redeem refresh_token rt && say "   refresh token: true" || { say "   refre
 say "   scope returned: $(jq -r '.scope // "?"' "$D/redeem.json")"
 claims "$D/user_at"
 rm -f "$D/redeem.json"
-say "   RESULT step1: blueprint redemption returned a refresh token"
+say "   RESULT step1: link app redemption returned a refresh token"
 
-step "Step 2: refresh grant (same client assertion) → the person's token for the blueprint"
+step "Step 2: refresh grant (link app, same client assertion) → the person's token for the blueprint"
 post refresh "$LOGIN/token" \
-  --data-urlencode "client_id=$BLUEPRINT_APP_ID" \
+  --data-urlencode "client_id=$LINK_APP_ID" \
   --data-urlencode "grant_type=refresh_token" \
   --data-urlencode "refresh_token@$D/rt" \
   --data-urlencode "scope=$BP_SCOPE offline_access" \
@@ -264,6 +286,12 @@ field refresh access_token user_at && say "   access token: true"
 field refresh refresh_token rt2 && say "   new refresh token (rotated): true" || say "   new refresh token (rotated): false"
 rm -f "$D/rt" "$D/rt2" "$D/refresh.json"
 claims "$D/user_at"
+aud=$(python3 -c 'import base64,json,sys; p=open(sys.argv[1]).read().split(".")[1]; print(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4))).get("aud",""))' "$D/user_at")
+if [[ $aud == "$BLUEPRINT_APP_ID" || $aud == "api://$BLUEPRINT_APP_ID" ]]; then
+  say "   aud is the blueprint: true"
+else
+  say "   aud is the blueprint: false"; say "   RESULT step2: the person's token isn't for the blueprint"; exit 1
+fi
 
 step "Step 2: T1 for kagent/mail"
 t1_for "$MAIL_ID" || exit 1
@@ -286,4 +314,4 @@ code=$({ printf 'Authorization: Bearer '; cat "$D/graph"; printf '\n'; } |
 say "   HTTP $code"
 [[ $code == 200 ]] || { say "   RESULT step2: Graph call failed"; exit 1; }
 say "   RESULT step2: refresh → three-step exchange → Graph 200"
-step "LINK_CLIENT=blueprint works"
+step "LINK_CLIENT=link-app works"

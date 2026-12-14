@@ -13,13 +13,13 @@
 
 # The VM's tailnet name: the broker's link callback is served there (tailscale serve, lab/vm.sh).
 variable "vm_tailnet_host" {
-  description = "Tailnet DNS name of the lab VM; the broker's link callbacks are https://<this>/link/m365/callback (blueprint) and /mail/callback (this app, until it's retired)."
+  description = "Tailnet DNS name of the lab VM; the broker's link callbacks are https://<this>/link/m365/callback (link client, link.tf) and /mail/callback (this app, until it's retired)."
   type        = string
   default     = "botabot-lab.snowy-geological.ts.net"
 }
 
 locals {
-  # The link redirect moves to the Agent ID blueprint (agents.tf): people link once, to the
+  # The link redirect moves to the link client (link.tf): people link once, to the Agent ID
   # blueprint, at /link/m365/callback. This app keeps /mail/callback only so today's mail link
   # keeps working until the broker moves over and this app is retired.
   mail_callback_url = "https://${var.vm_tailnet_host}/mail/callback"

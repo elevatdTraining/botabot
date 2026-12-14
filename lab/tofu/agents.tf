@@ -116,8 +116,8 @@ locals {
 }
 
 # ---------------------------------------------------------------------------
-# The blueprint as an API: people link to api://<blueprint>/access_as_user once, and the broker
-# redeems the link's code at the callback. Botabot and Azure CLI may ask for it without consent.
+# The blueprint as an API: people link to api://<blueprint>/access_as_user once, through the link
+# client (link.tf). Botabot and Azure CLI may ask for it without consent.
 # ---------------------------------------------------------------------------
 
 resource "random_uuid" "blueprint_scope" {}
@@ -147,8 +147,11 @@ resource "msgraph_update_resource" "blueprint_api" {
       requestedAccessTokenVersion = 2
       oauth2PermissionScopes      = local.blueprint_scopes
     }
+    # No redirect: the blueprint can't be an authorization-code client (AADSTS82018). People
+    # link through botabot-lab-link (link.tf), which owns the callback. An explicit empty list,
+    # because leaving `web` out of the PATCH would keep the redirect registered earlier.
     web = {
-      redirectUris = [local.link_callback_url]
+      redirectUris = []
     }
   }
 }
@@ -290,6 +293,7 @@ resource "local_sensitive_file" "agents_env" {
     "AGENT_IDS=${local.agent_ids_setting}",
     "SERVER_SCOPE=${local.server_scope}",
     "CALLBACK_URL=${local.link_callback_url}",
+    "LINK_APP_ID=${azuread_application.link.client_id}",
     "",
   ])
 }
