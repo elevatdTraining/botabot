@@ -173,6 +173,11 @@ resource "msgraph_update_resource" "blueprint_preauth" {
     }
   }
   depends_on = [msgraph_update_resource.blueprint_api]
+  # A change to blueprint_api re-PATCHes api{} and can drop the preauthorized apps: re-apply
+  # these after it every time (Task 2 review).
+  lifecycle {
+    replace_triggered_by = [msgraph_update_resource.blueprint_api]
+  }
 }
 
 # ---------------------------------------------------------------------------

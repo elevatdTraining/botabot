@@ -65,7 +65,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/git-broker:0.5
+          image: botabot/git-broker:0.6
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -75,6 +75,9 @@ spec:
             - {name: ENTRA_JWKS_URI, value: "${JWKS_URI}"}
             - {name: ENTRA_AUDIENCE, value: "${AUDIENCE}"}
             - {name: CALLBACK_URL, value: "${CALLBACK_URL}"}
+            # D1: before a push or a pull request, ask ms-broker whether the session is tainted by
+            # mail and, if so, whether the person confirmed this exact one (mail.yaml, :8083).
+            - {name: TAINT_CHECK_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
           securityContext:

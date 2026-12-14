@@ -164,7 +164,7 @@ out=$assistant_out
 fails=0 waits=0
 ok()   { printf '  \033[32mok\033[0m   %-18s %-34s %s\n' "$1" "$2" "$3"; }
 fail() { printf '  \033[31mFAIL\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
-wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect mail in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
+wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect Microsoft 365 in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
 
 # nonce <want>: the run's output carries the hash of its own nonce.
 nonce() {
@@ -188,7 +188,9 @@ check() {
   if [[ -z $line ]]; then fail "$name" "$what" "no result"; return; fi
   exit=$(sed -E 's/^RESULT [^ ]+ exit=([0-9]+).*/\1/' <<<"$line")
   last=$(sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//' <<<"$line")
-  if [[ $last == *"hasn't linked mail"* ]]; then wait_link "$name" "$what"; return; fi
+  if [[ $last == *"hasn't connected Microsoft 365"* || $last == *"hasn't linked mail"* ]]; then
+    wait_link "$name" "$what"; return
+  fi
   local pass=false
   case $want in
     unreachable) [[ $last == 000 ]] && pass=true ;;

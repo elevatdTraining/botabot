@@ -5,27 +5,26 @@
 # them into a throwaway namespace `mail-check`, points them at mocks, runs the cases, and deletes
 # the namespace. Nothing in agentgateway-system or any other real namespace is touched.
 #
-#   mocks pod (python:3.13-alpine, one process, four ports)
+#   mocks pod (python:3.13-alpine, one process, three ports)
 #     :8080 echo   an MCP server offering list_messages, get_message, search_messages and
 #                  list_folders; tools/call answers with the headers it was called with
-#     :8081 authz  the broker's ext_authz: "Bearer case-a" → 200 + x-user-assertion: a,
-#                  case-b → 200 and no header, case-d → 200 + x-user-assertion: d,
-#                  case-e → 403 "hasn't linked mail", anything else → 401
-#     :8082 token  Entra's token endpoint: checks the OBO (jwt-bearer) form, answers
-#                  access_token "exchanged-<assertion>"
+#     :8081 authz  the broker's ext_authz: "Bearer case-a" → 200 + authorization: Bearer agent-a,
+#                  case-d → 200 + authorization: Bearer agent-d, case-e → 403 "hasn't connected
+#                  Microsoft 365", anything else → 401
 #     :8090        what each mock received, for the checks
 #
-# Cases (plan Task 7):
-#   (a) broker sends x-user-assertion: a, the client forges x-user-assertion: forged
-#       → the token endpoint receives assertion=a, never "forged"
-#   (b) broker answers 200 without the header, the client forges one
-#       → the caller gets 400 and the token endpoint receives nothing
+# Cases (mail on Agent ID: the broker returns the finished agent token; the gateway exchanges
+# nothing):
+#   (a) the client sends its actor token plus forged x-user-assertion, x-botabot-caller and
+#       x-botabot-session → echo receives exactly one authorization, the broker's, and none of
+#       the forged headers; the broker itself never sees them either
 #   (c) tools/call list_folders → refused by the gateway ("unknown resource"), never reaches echo
-#   (d) tools/call list_messages → echo receives "authorization: Bearer exchanged-d" and no
-#       x-user-assertion (nor the actor token, nor the forged value, on any request)
+#   (d) tools/call list_messages → echo receives "authorization: Bearer agent-d" and nothing of
+#       the caller's (no actor token, no forged value, on any request)
 #   (e) broker 403 → the caller gets 403 with the broker's body
-#   (f) the allow-list and the OBO policies both take effect on the one MCP backend (c and d in
-#       one session, and tools/list shows only the three allowed tools)
+#   (f) the allow-list and ext_authz both take effect on the one MCP backend (c and d in one
+#       session, and tools/list shows only the three allowed tools)
+#   (g) no gateway token exchange is left (no oauthTokenExchange in mail.yaml's gateway objects)
 #
 # Run from your Mac with the VM up:  lab/mail-gateway-check.sh
 set -euo pipefail
@@ -49,19 +48,18 @@ gateway=$(awk '
   END { flush() }' "$manifest" |
   sed -e 's/namespace: agentgateway-system$/namespace: mail-check/' \
       -e 's|host: mail-mcp\.mail\.svc\.cluster\.local$|host: echo.mail-check.svc.cluster.local|' \
-      -e 's|url: https://login\.microsoftonline\.com/|url: http://token.mail-check.svc.cluster.local:8082/|' \
-      -e 's|name: ms-broker, namespace: mail, port: 8081|name: authz, namespace: mail-check, port: 8081|' \
-      -e 's/\${TENANT}/check-tenant/g' -e 's/\${MAIL_CLIENT_ID}/check-client/g')
+      -e 's|name: ms-broker, namespace: mail, port: 8081|name: authz, namespace: mail-check, port: 8081|')
 
 # Every rewrite must have happened, or the check would be testing something other than mail.yaml.
 for want in 'kind: Gateway' 'kind: HTTPRoute' 'kind: AgentgatewayBackend' 'name: mail-strip' \
-            'name: mail-tools' 'name: mail-obo' 'name: mail-extauth' \
+            'name: mail-tools' 'name: mail-extauth' \
             'host: echo.mail-check.svc.cluster.local' \
-            'url: http://token.mail-check.svc.cluster.local:8082/check-tenant/oauth2/v2.0/token' \
-            'name: authz, namespace: mail-check, port: 8081' 'clientId: check-client'; do
+            'name: authz, namespace: mail-check, port: 8081' 'allowedResponseHeaders: [authorization]'; do
   grep -qF "$want" <<<"$gateway" || { echo "mail-gateway-check: '$want' missing after rewriting $manifest" >&2; exit 1; }
 done
-for never in agentgateway-system login.microsoftonline.com ms-broker 'mail.svc' '${'; do
+# (g) the gateway exchanges nothing: the broker's token is used as is.
+for never in agentgateway-system login.microsoftonline.com ms-broker 'mail.svc' '${' \
+             oauthTokenExchange 'name: mail-obo'; do
   if grep -qF "$never" <<<"$gateway"; then
     echo "mail-gateway-check: '$never' left after rewriting $manifest" >&2; exit 1
   fi
@@ -87,16 +85,11 @@ cat >"$dir/mocks.py" <<'PY'
 import json, threading, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-LOG = {"authz": [], "token": [], "echo": []}
+LOG = {"authz": [], "echo": []}
 LOCK = threading.Lock()
 TOOLS = ["list_messages", "get_message", "search_messages", "list_folders"]
-UNLINKED = {"error": "jamie@example.test hasn't linked mail: run lab/mail-link.sh or use Link mail in Botabot"}
-OBO = {
-    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-    "requested_token_use": "on_behalf_of",
-    "client_id": "check-client",
-    "client_secret": "check-secret",
-}
+FORGED = ("x-user-assertion", "x-botabot-caller", "x-botabot-session")
+UNCONNECTED = {"error": "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot"}
 
 class Mock(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -133,7 +126,8 @@ class Mock(BaseHTTPRequestHandler):
 
     def handle_any(self):
         rec = {"method": self.command, "path": self.path, "body": self.body(),
-               "headers": {k.lower(): v for k, v in self.headers.items()}}
+               "headers": {k.lower(): v for k, v in self.headers.items()},
+               "authorizations": self.headers.get_all("authorization") or []}
         if self.kind in LOG:
             with LOCK:
                 LOG[self.kind].append(rec)
@@ -149,24 +143,11 @@ class Mock(BaseHTTPRequestHandler):
         auth = rec["headers"].get("authorization", "")
         case = auth[len("Bearer case-"):] if auth.startswith("Bearer case-") else None
         if case in ("a", "d"):
-            self.send(200, extra=[("x-user-assertion", case)])
-        elif case == "b":
-            self.send(200)
+            self.send(200, extra=[("authorization", "Bearer agent-" + case)])
         elif case == "e":
-            self.send(403, UNLINKED)
+            self.send(403, UNCONNECTED)
         else:
             self.send(401, {"error": "no session identity on this request"})
-
-    def on_token(self, rec):
-        form = dict(urllib.parse.parse_qsl(rec["body"]))
-        ok = (rec["path"] == "/check-tenant/oauth2/v2.0/token"
-              and all(form.get(k) == v for k, v in OBO.items())
-              and "https://graph.microsoft.com/Mail.Read" in form.get("scope", "").split()
-              and form.get("assertion"))
-        if not ok:
-            return self.send(400, {"error": "invalid_request"})
-        self.send(200, {"access_token": "exchanged-" + form["assertion"],
-                        "token_type": "Bearer", "expires_in": 3600})
 
     def on_echo(self, rec):
         if self.command == "GET":
@@ -192,8 +173,8 @@ class Mock(BaseHTTPRequestHandler):
             name = (msg.get("params") or {}).get("name")
             rec["tool"] = name
             h = rec["headers"]
-            text = json.dumps({"tool": name, "authorization": h.get("authorization"),
-                               "x_user_assertion": h.get("x-user-assertion")})
+            text = json.dumps({"tool": name, "authorizations": rec["authorizations"],
+                               "forged": sorted(k for k in h if k in FORGED)})
             return self.send(200, {"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [{"type": "text", "text": text}]}})
         if method == "ping":
@@ -202,7 +183,7 @@ class Mock(BaseHTTPRequestHandler):
                         "error": {"code": -32601, "message": "method not found"}})
 
 servers = [ThreadingHTTPServer(("0.0.0.0", port), type(kind, (Mock,), {"kind": kind}))
-           for kind, port in (("echo", 8080), ("authz", 8081), ("token", 8082), ("logs", 8090))]
+           for kind, port in (("echo", 8080), ("authz", 8081), ("logs", 8090))]
 for s in servers[1:]:
     threading.Thread(target=s.serve_forever, daemon=True).start()
 servers[0].serve_forever()
@@ -225,9 +206,6 @@ def report(ok, name, detail):
 
 def logs(kind):
     return json.load(urllib.request.urlopen(LOGS, timeout=10))[kind]
-
-def form(rec):
-    return dict(urllib.parse.parse_qsl(rec["body"]))
 
 def parse(body):
     try:
@@ -255,7 +233,8 @@ def rpc(case, method, params=None, mid=1, session=None, forged=True):
     h = {"content-type": "application/json", "accept": "application/json, text/event-stream",
          "authorization": f"Bearer case-{case}"}
     if forged:
-        h["x-user-assertion"] = "forged"
+        h.update({"x-user-assertion": "forged", "x-botabot-caller": "kagent/forged",
+                  "x-botabot-session": "forged"})
     if session:
         h["mcp-session-id"] = session
     req = urllib.request.Request(GW, data=json.dumps(msg).encode(), headers=h, method="POST")
@@ -292,39 +271,27 @@ while True:
     time.sleep(3)
 time.sleep(5)  # let the backend policies land too
 
-# (a) the broker's assertion wins over a forged one
-n = len(logs("token"))
-status, sid, msg, raw = open_session("a")
-if status == 200:
-    rpc("a", "tools/list", {}, mid=2, session=sid)
-new = logs("token")[n:]
-seen = [form(r).get("assertion") for r in new]
-report(status == 200 and seen and all(a == "a" for a in seen),
-       "(a) forged x-user-assertion is replaced by the broker's",
-       f"caller {status}, token endpoint got assertions {seen}")
-if new:
-    f, r = form(new[0]), new[0]
-    shape = {"path": r["path"], "grant_type": f.get("grant_type"),
-             "requested_token_use": f.get("requested_token_use"), "scope": f.get("scope"),
-             "client_id": f.get("client_id"), "client_secret_sent": "client_secret" in f}
-    report(r["path"] == "/check-tenant/oauth2/v2.0/token"
-           and f.get("grant_type") == "urn:ietf:params:oauth:grant-type:jwt-bearer"
-           and f.get("requested_token_use") == "on_behalf_of"
-           and f.get("scope", "").split() == ["https://graph.microsoft.com/Mail.Read"]
-           and f.get("client_id") == "check-client" and f.get("client_secret") == "check-secret",
-           "    OBO request is jwt-bearer, on_behalf_of, Mail.Read, ClientSecretPost", json.dumps(shape))
+FORGED = ("x-user-assertion", "x-botabot-caller", "x-botabot-session")
 
-# (b) no assertion from the broker: a forged one must not be exchanged
-n = len(logs("token"))
-status, _, _, raw = rpc("b", "initialize", INIT)
-after = logs("token")[n:]
-report(status == 400 and not after, "(b) broker gives no assertion, forged one is not exchanged",
-       f"caller {status}, token endpoint got {len(after)} request(s)"
-       + (f" with assertions {[form(r).get('assertion') for r in after]}" if after else ""))
+# (a) the broker's token replaces the caller's; forged headers reach neither the broker nor echo
+n_echo, n_authz = len(logs("echo")), len(logs("authz"))
+status, sid, msg, raw = open_session("a")
+_, _, msg, _ = rpc("a", "tools/call", {"name": "get_message", "arguments": {"id": "x"}}, mid=2, session=sid)
+got = text_of(msg)
+authz_saw = sorted({k for r in logs("authz")[n_authz:] for k in r["headers"] if k in FORGED})
+echo_new = logs("echo")[n_echo:]
+echo_auth = sorted({a for r in echo_new for a in r["authorizations"]})
+multi = [r["authorizations"] for r in echo_new if len(r["authorizations"]) != 1]
+echo_forged = sorted({k for r in echo_new for k in r["headers"] if k in FORGED})
+report(status == 200 and got is not None and got.get("authorizations") == ["Bearer agent-a"]
+       and echo_auth == ["Bearer agent-a"] and not multi and not echo_forged and not authz_saw,
+       "(a) the broker's authorization replaces the caller's; forged x- headers are stripped",
+       f"caller {status}; echo saw authorization {echo_auth} ({len(multi)} request(s) without exactly one), "
+       f"forged {echo_forged}; the broker saw forged {authz_saw}")
 
 # (e) the broker's refusal reaches the caller as it is
 status, _, _, raw = rpc("e", "initialize", INIT)
-report(status == 403 and "hasn't linked mail" in raw, "(e) broker 403 reaches the caller",
+report(status == 403 and "hasn't connected Microsoft 365" in raw, "(e) broker 403 reaches the caller",
        f"caller {status}, body {raw[:160]!r}")
 
 # (c), (d), (f): one session, both backend policies
@@ -345,19 +312,17 @@ report(c_ok, "(c) list_folders is refused at the gateway",
 _, _, msg, raw = rpc("d", "tools/call", {"name": "list_messages", "arguments": {}}, mid=4, session=sid)
 got = text_of(msg)
 d_call = got is not None and got.get("tool") == "list_messages" \
-    and got.get("authorization") == "Bearer exchanged-d" and got.get("x_user_assertion") is None
+    and got.get("authorizations") == ["Bearer agent-d"] and not got.get("forged")
 echo = logs("echo")
-leaked = [r["headers"].get("x-user-assertion") for r in echo if "x-user-assertion" in r["headers"]]
-bad_auth = [r["headers"].get("authorization", "") for r in echo
-            if "case-" in r["headers"].get("authorization", "")
-            or "forged" in r["headers"].get("authorization", "")
-            or not r["headers"].get("authorization", "").startswith("Bearer exchanged-")]
+leaked = [k for r in echo for k in r["headers"] if k in FORGED]
+bad_auth = [a for r in echo for a in r["authorizations"] if not a.startswith("Bearer agent-")]
+bad_auth += [r["authorizations"] for r in echo if len(r["authorizations"]) != 1]
 d_ok = d_call and not leaked and not bad_auth
-report(d_ok, "(d) list_messages reaches echo with only the exchanged token",
-       f"echo saw {got}; across {len(echo)} echo requests: {len(leaked)} with x-user-assertion, "
-       f"{len(bad_auth)} without an exchanged bearer")
+report(d_ok, "(d) list_messages reaches echo with only the broker's token",
+       f"echo saw {got}; across {len(echo)} echo requests: {len(leaked)} forged header(s), "
+       f"{len(bad_auth)} authorization(s) not exactly one broker token")
 
-report(c_ok and d_ok and listed_ok, "(f) allow-list and OBO both apply to the one MCP backend",
+report(c_ok and d_ok and listed_ok, "(f) allow-list and ext_authz both apply to the one MCP backend",
        "c, d and tools/list in one session")
 
 print("mail gateway check: all cases passed" if not fails else f"mail gateway check: {fails} FAILED")
@@ -365,7 +330,6 @@ sys.exit(1 if fails else 0)
 PY
 
 kubectl create namespace "$ns" >/dev/null
-kubectl -n "$ns" create secret generic mail-obo --from-literal=clientSecret=check-secret >/dev/null
 kubectl -n "$ns" create configmap mocks --from-file="$dir/mocks.py" --from-file="$dir/check.py" >/dev/null
 kubectl apply -f - >/dev/null <<'YAML'
 apiVersion: apps/v1
@@ -402,11 +366,6 @@ apiVersion: v1
 kind: Service
 metadata: {name: authz, namespace: mail-check}
 spec: {selector: {app: mocks}, ports: [{name: http, port: 8081}]}
----
-apiVersion: v1
-kind: Service
-metadata: {name: token, namespace: mail-check}
-spec: {selector: {app: mocks}, ports: [{name: http, port: 8082}]}
 YAML
 base64 -d <<<"$GATEWAY_B64" | kubectl apply -f - | sed 's/^/  applied /'
 

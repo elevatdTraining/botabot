@@ -1,51 +1,56 @@
 # Mail over Graph: a dedicated `mail` agent reads the signed-in person's own Outlook mail,
 # read-only, and nothing in its sandbox ever holds a credential. Design and diagrams:
-# docs/wiki/Mail-Architecture.md; build plan: docs/superpowers/plans/2026-12-14-mail-over-graph.md.
+# docs/wiki/Mail-Architecture.md and docs/superpowers/specs/2026-12-14-agent-delegation-design.md
+# (mail on Entra Agent ID).
 #
 #   mail agent sandbox ──MCP──▶ Substrate egress (+ actor token) ──▶ agentgateway "mail"
-#     1. PreRouting: drop any x-user-assertion the caller sent                  (mail-strip)
-#     2. ext_authz → ms-broker :8081: session → person → that person's
-#        mail-app token, returned as x-user-assertion                           (mail-extauth)
+#     1. PreRouting: drop any x-user-assertion or x-botabot-* the caller sent     (mail-strip)
+#     2. ext_authz → ms-broker :8081: session → person → the mail agent's own
+#        Agent ID token for that person (Graph Mail.Read), returned as
+#        authorization, replacing the actor token                                (mail-extauth)
 #     3. allow-list: list_messages, get_message, search_messages               (mail-tools)
-#     4. OBO (jwt-bearer) as botabot-lab-mail → Graph token, Mail.Read only    (mail-obo)
 #   ──▶ mail-mcp (Authorization: Bearer <Graph token>, nothing else) ──▶ graph.microsoft.com /me/...
 #
-# Linking (once per person): Botabot ──Entra token──▶ agentgateway "kagent" (/mail/link, /status,
-# /unlink; kagent-gateway.yaml) ──▶ ms-broker :8080, and Entra's redirect comes back on
-# https://<vm>.<tailnet>.ts.net/mail/callback (lab/vm.sh tailnet). Links are Secrets in `mail`.
+# The gateway does no token exchange of its own any more: the broker does the Agent ID exchange
+# (blueprint T1 with the VM's managed identity, then OBO as the mail agent's identity).
+#
+# Linking (once per person, Connect Microsoft 365): Botabot ──Entra token──▶ agentgateway "kagent"
+# (/link/m365, /link/m365/status, /link/m365/unlink, /link/taint/*; kagent-gateway.yaml) ──▶
+# ms-broker :8080, and Entra's redirect comes back on https://<vm>.<tailnet>.ts.net/link/m365/callback
+# (lab/vm.sh tailnet). Links are Secrets m365-link-* in `mail`.
+#
+# ms-broker's listeners: :8080 linking and confirmations (kagent gateway), :8081 ext_authz for
+# mail, :8082 ext_authz for delegate (delegate.yaml), :8083 the internal taint API (delegate-mcp,
+# git-broker), :8084 ext_authz for the tools gateway's Exa and Linear routes (exa.yaml, linear.yaml).
+# Only ms-broker may reach the VM's metadata service (IMDS, egress.py): its managed identity is
+# the Agent ID blueprint's credential.
 #
 # Two halves: the workloads (namespace mail: mail-mcp, ms-broker and who may reach them), then the
 # gateway. The gateway's behaviour is proven against mocks, in a throwaway namespace, by
 # lab/mail-gateway-check.sh (which reads those objects from this file); keep the lines it rewrites
-# (the mail-mcp host, the token `url`, the ms-broker backendRef) as they are.
+# (the mail-mcp host, the ms-broker backendRef) as they are.
 #
-# Images, built on the VM from the repo root and loaded into kind (see connectors/*/README.md):
+# Images, built on the VM from a `git archive` of the repo root and loaded into kind
+# (see connectors/*/README.md):
 #   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.1 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.1
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.1
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.2 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.2
 #
-# ${TENANT} and ${MAIL_CLIENT_ID} come from lab/out/mail.env (MAIL_TENANT_ID, MAIL_CLIENT_ID).
-# On the VM (with this file and lab/out/mail.env copied there):
-#   set -a; . lab/out/mail.env; set +a; TENANT=$MAIL_TENANT_ID
-#   export TENANT MAIL_CLIENT_ID
-#   envsubst '${TENANT} ${MAIL_CLIENT_ID}' < lab/cluster/mail.yaml | kubectl diff -f -
-#   envsubst '${TENANT} ${MAIL_CLIENT_ID}' < lab/cluster/mail.yaml | kubectl apply -f -
+# Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
-# Two Secrets, made from the Mac over ssh, never committed and never printed. After applying the
-# namespace (the broker waits for its Secret):
-#   1. ms-broker (namespace mail): lab/out/mail.env (MAIL_TENANT_ID, MAIL_CLIENT_ID,
-#      MAIL_CLIENT_SECRET, MAIL_SCOPE, MAIL_TOKEN_ENDPOINT, CALLBACK_URL) plus the Botabot sign-in
-#      (ENTRA_* from lab/out/lab.json, as git-broker), KAGENT_URL and STORE_NAMESPACE:
-#        { cat lab/out/mail.env
-#          jq -r '"ENTRA_ISSUER=\(.issuer)\nENTRA_JWKS_URI=\(.jwks_uri)\nENTRA_AUDIENCE=\(.server.client_id)"' lab/out/lab.json
-#          echo KAGENT_URL=http://kagent-controller.kagent.svc.cluster.local:8083
-#          echo STORE_NAMESPACE=mail
-#        } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
-#              --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
-#   2. mail-obo (namespace agentgateway-system, key clientSecret), the OBO client secret:
-#        sed -n 's/^MAIL_CLIENT_SECRET=//p' lab/out/mail.env | tr -d '\n' |
-#          ssh botabot@botabot-lab 'kubectl -n agentgateway-system create secret generic mail-obo \
-#              --from-file=clientSecret=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
+# One Secret, made from the Mac over ssh, never committed and never printed. After applying the
+# namespace (the broker refuses to start without it):
+#   ms-broker (namespace mail): lab/out/agents.env (tofu-managed: BLUEPRINT_APP_ID, TENANT_ID,
+#   UAMI_CLIENT_ID, AGENT_IDS, SERVER_SCOPE, CALLBACK_URL, LINK_APP_ID), plus the Botabot sign-in
+#   (ENTRA_* from lab/out/lab.json, as git-broker), KAGENT_URL and STORE_NAMESPACE:
+#     { cat lab/out/agents.env
+#       jq -r '"ENTRA_ISSUER=\(.issuer)\nENTRA_JWKS_URI=\(.jwks_uri)\nENTRA_AUDIENCE=\(.server.client_id)"' lab/out/lab.json
+#       echo KAGENT_URL=http://kagent-controller.kagent.svc.cluster.local:8083
+#       echo STORE_NAMESPACE=mail
+#     } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
+#           --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
 #   Then: kubectl -n mail rollout restart deploy/ms-broker
+# (Before Agent ID the Secret held MAIL_* from lab/out/mail.env, and agentgateway-system had a
+# mail-obo Secret for the gateway's OBO; neither is used now.)
 #
 # --- The workloads ---
 apiVersion: v1
@@ -167,11 +172,14 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.1
+          image: botabot/ms-broker:0.2
           imagePullPolicy: Never
           ports:
-            - {name: http, containerPort: 8080}    # linking, through the kagent gateway
-            - {name: authz, containerPort: 8081}   # ext_authz, for the mail gateway
+            - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
+            - {name: authz, containerPort: 8081}     # ext_authz, for the mail gateway
+            - {name: delegate, containerPort: 8082}  # ext_authz, for the delegate gateway
+            - {name: taint, containerPort: 8083}     # taint API, for delegate-mcp and git-broker
+            - {name: tools, containerPort: 8084}     # ext_authz, for the tools gateway (Exa, Linear)
           envFrom:
             - secretRef: {name: ms-broker}         # see the header; never committed
           readinessProbe:
@@ -202,9 +210,15 @@ spec:
   ports:
     - {name: http, port: 8080, targetPort: http}
     - {name: authz, port: 8081, targetPort: authz}
+    - {name: delegate, port: 8082, targetPort: delegate}
+    - {name: taint, port: 8083, targetPort: taint}
+    - {name: tools, port: 8084, targetPort: tools}
 ---
-# ext_authz (8081) only from the mail gateway; linking (8080) only from the kagent gateway, where
-# people arrive with a verified Entra token (and Entra's redirect, on /mail/callback).
+# Each listener from its one caller: ext_authz 8081 from the mail gateway, 8082 from the delegate
+# gateway, 8084 from the tools gateway; the taint API 8083 from delegate-mcp (taint after a mail
+# answer) and git-broker (check before pushes and pull requests); linking 8080 only from the
+# kagent gateway, where people arrive with a verified Entra token (and Entra's redirect, on
+# /link/m365/callback). Sandboxes reach none of them.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -221,6 +235,31 @@ spec:
             matchLabels: {gateway.networking.k8s.io/gateway-name: mail}
       ports:
         - {port: 8081, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: delegate}
+      ports:
+        - {port: 8082, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: tools}
+      ports:
+        - {port: 8084, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: delegate}
+          podSelector:
+            matchLabels: {app: delegate-mcp}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: git-broker}
+          podSelector:
+            matchLabels: {app: git-broker}
+      ports:
+        - {port: 8083, protocol: TCP}
     - from:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
@@ -244,10 +283,13 @@ spec:
       allowedRoutes:
         namespaces: {from: Same}
 ---
-# Forgery: whatever x-user-assertion a caller sends is dropped before anything else runs, so the
-# only assertion the OBO exchange can ever see is the one ext_authz (the broker) added. Gateway
-# level, PreRouting: a route-level header filter runs after ext_authz and would delete the
-# broker's header too.
+# Forgery: whatever x-user-assertion or x-botabot-* a caller sends is dropped before anything else
+# runs (nothing downstream reads them today; stripped so nothing ever can be fooled by them).
+# Authorization can't be dropped here: it carries the session's actor token (added by Substrate)
+# to ext_authz, and the broker's 200 always replaces it with the agent token, so the caller's own
+# value never reaches mail-mcp (lab/mail-gateway-check.sh, cases a and d). Gateway level,
+# PreRouting: a route-level header filter runs after ext_authz and would delete the broker's
+# header too.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -260,7 +302,7 @@ spec:
     phase: PreRouting
     transformation:
       request:
-        remove: [x-user-assertion]
+        remove: [x-user-assertion, x-botabot-caller, x-botabot-session]
 ---
 # Our mail-mcp Service (in-cluster, plaintext), dialled by DNS name like polygon.yaml does.
 apiVersion: agentgateway.dev/v1alpha1
@@ -301,37 +343,6 @@ spec:
             - 'mcp.tool.name == "list_messages"'
             - 'mcp.tool.name == "search_messages"'
 ---
-# On-behalf-of: the broker's mail-app token (x-user-assertion) is exchanged for a Graph token
-# with Mail.Read only, as botabot-lab-mail (client secret in Secret mail-obo). The exchange takes
-# the subject token from the header and removes it (with `source.expression` it would leak to
-# mail-mcp), then sends Authorization: Bearer <Graph token>. Exchanged tokens are cached per
-# subject token; failures aren't. Entra's errors reach the caller masked (4xx → 400, 5xx → 502),
-# which is why the broker reports link problems itself, before this runs.
-apiVersion: agentgateway.dev/v1alpha1
-kind: AgentgatewayPolicy
-metadata:
-  name: mail-obo
-  namespace: agentgateway-system
-spec:
-  targetRefs:
-    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: mail}
-  backend:
-    auth:
-      oauthTokenExchange:
-        grantType: JwtBearer
-        url: https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token   # `path` can't be set with `url`
-        subjectToken:
-          source:
-            header: {name: x-user-assertion}
-          tokenType: Jwt
-        scopes: ["https://graph.microsoft.com/Mail.Read"]
-        additionalParams:
-          requested_token_use: '"on_behalf_of"'   # a CEL string literal, hence the inner quotes
-        clientAuth:
-          clientId: ${MAIL_CLIENT_ID}
-          method: ClientSecretPost
-          secretRef: {name: mail-obo}             # key clientSecret
----
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -347,10 +358,11 @@ spec:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: mail}
 ---
 # Whose session is this? The broker (ext_authz on :8081) maps the Substrate actor token to the
-# session's creator and answers 200 with that person's mail-app token in x-user-assertion, or
-# refuses (401 no identity, 403 not linked or link expired) with a body the agent can act on.
-# Route level, so it runs before the backend's OBO. allowedRequestHeaders replaces the default
-# list, so authorization is listed explicitly; nothing else of the request reaches the broker.
+# session's creator and the calling agent, and answers 200 with `authorization: Bearer <the mail
+# agent's Agent ID token for that person>` (Graph, Mail.Read), or refuses (401 no identity, 403
+# not connected, connection expired, or an agent not in MAIL_AGENTS) with a body the agent can act
+# on. allowedRequestHeaders replaces the default list, so authorization is listed explicitly;
+# nothing else of the request reaches the broker.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -365,10 +377,10 @@ spec:
       failureMode: FailClosed
       http:
         allowedRequestHeaders: [authorization]
-        allowedResponseHeaders: [x-user-assertion]
+        allowedResponseHeaders: [authorization]
 ---
-# The extAuth policy, and the kagent gateway's /mail/* routes (kagent-gateway.yaml), in
-# agentgateway-system may call the broker's Service in mail.
+# The extAuth policies (mail, delegate, tools), and the kagent gateway's /link/ routes
+# (kagent-gateway.yaml), in agentgateway-system may call the broker's Service in mail.
 apiVersion: gateway.networking.k8s.io/v1beta1
 kind: ReferenceGrant
 metadata:

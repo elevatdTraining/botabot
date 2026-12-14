@@ -4,6 +4,10 @@
 # and project/release mutations are refused here whatever an agent's definition lists.
 #
 #   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──Bearer key──▶ mcp.linear.app
+#                         (+ actor token)        ext_authz → ms-broker :8084 (linear-taint)
+#
+# D1: in a session tainted by mail, save_issue and save_comment (visible to the team) need the
+# person's confirmation in Botabot; reads pass. See exa.yaml's exa-taint.
 #
 # Linear's hosted MCP accepts a personal API key as a bearer token, so this is the Exa pattern with
 # no wrapper. agentgateway's auth defaults to the Authorization header with the `Bearer ` prefix,
@@ -81,8 +85,30 @@ spec:
   rules:
     - matches:
         - path: {type: PathPrefix, value: /linear/mcp}
+      # After ext_authz: the actor token is dropped; the backend then adds Linear's key.
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [authorization]
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: linear}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: linear-taint
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: linear}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: ms-broker, namespace: mail, port: 8084}
+      failureMode: FailClosed
+      forwardBody:
+        maxSize: 1048576
+      http:
+        allowedRequestHeaders: [authorization]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: RemoteMCPServer
@@ -93,3 +119,7 @@ spec:
   description: Create, update, comment on and read Linear issues, through agentgateway.
   protocol: STREAMABLE_HTTP
   url: http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp
+  # The session's signed token, for the broker's D1 check (dropped before Linear).
+  actorJwt:
+    audiences: [kagent-agent-info]
+    expirationSeconds: 900

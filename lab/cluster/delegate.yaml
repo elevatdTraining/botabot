@@ -1,0 +1,259 @@
+# Agent delegation: the assistant asks another agent (today: mail) and gets its answer, as the
+# same person. Design: docs/superpowers/specs/2026-12-14-agent-delegation-design.md.
+#
+#   assistant sandbox ──MCP ask_agent──▶ Substrate egress (+ actor token) ──▶ agentgateway "delegate"
+#     1. PreRouting: drop any x-user-assertion or x-botabot-* the caller sent      (delegate-strip)
+#     2. ext_authz → ms-broker :8082: session → person and calling agent; the
+#        caller must be in DELEGATE_FROM; the calling agent's Agent ID token for
+#        that person (Botabot server API), returned as authorization, plus
+#        x-botabot-caller and x-botabot-session                                    (delegate-extauth)
+#     3. allow-list: ask_agent                                                     (delegate-tools)
+#   ──▶ delegate-mcp (namespace delegate)
+#         target must be in DELEGATE_TARGETS for x-botabot-caller
+#         ──A2A, Bearer <that token>──▶ agentgateway "kagent" (Entra-checked, as the person)
+#                                        ──▶ kagent controller ──▶ the target agent's session
+#         after a mail answer ──▶ ms-broker :8083 POST /taint (D1: outbound tools then need the
+#         person's confirmation)
+#
+# delegate-mcp holds no credential: each call brings the person's token, used for that call only.
+# Its egress is only DNS, the kagent gateway and the broker's taint API (egress.py).
+#
+# Image, built on the VM from a `git archive` of the repo root and loaded into kind:
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.1
+#
+# Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
+# mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
+#
+# --- The workload ---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: delegate
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delegate-mcp
+  namespace: delegate
+spec:
+  replicas: 1 # child contexts per (session, target) are held in memory
+  selector:
+    matchLabels: {app: delegate-mcp}
+  template:
+    metadata:
+      labels: {app: delegate-mcp}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: delegate-mcp
+          image: botabot/delegate-mcp:0.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            # Who may ask whom (caller=target[,target];...). The broker's DELEGATE_FROM
+            # (default kagent/assistant,kagent/probe) decides who may use the gateway at all.
+            - {name: DELEGATE_TARGETS, value: "kagent/assistant=kagent/mail;kagent/probe=kagent/mail"}
+            - {name: TAINTING_TARGETS, value: "kagent/mail"}
+            - {name: KAGENT_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
+            - {name: BROKER_TAINT_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}
+            - {name: DELEGATE_TIMEOUT_SECS, value: "300"}
+          readinessProbe:
+            tcpSocket: {port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delegate-mcp
+  namespace: delegate
+spec:
+  selector: {app: delegate-mcp}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Only the delegate gateway reaches delegate-mcp, so its strip, ext_authz and allow-list are the
+# only way in (a direct call has no person's token and would be refused anyway).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delegate-mcp-gateway-only
+  namespace: delegate
+spec:
+  podSelector: {matchLabels: {app: delegate-mcp}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: delegate}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+# --- The delegate gateway ---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: delegate
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+      allowedRoutes:
+        namespaces: {from: Same}
+---
+# Forgery: the caller's x-botabot-caller and x-botabot-session (which delegate-mcp trusts) and
+# x-user-assertion are dropped before anything else runs, so the only ones delegate-mcp can see
+# are the broker's. Authorization carries the actor token to ext_authz, and the broker's 200
+# always replaces it. Gateway level, PreRouting, as mail-strip (mail.yaml).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: delegate-strip
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: Gateway, name: delegate}
+  traffic:
+    phase: PreRouting
+    transformation:
+      request:
+        remove: [x-user-assertion, x-botabot-caller, x-botabot-session]
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: delegate
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never
+    failureMode: FailClosed
+    targets:
+      - name: delegate
+        static:
+          host: delegate-mcp.delegate.svc.cluster.local
+          port: 8080
+          path: /mcp
+          protocol: StreamableHTTP
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: delegate-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: delegate}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "ask_agent"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: delegate
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: delegate
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /delegate/mcp}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: delegate}
+      timeouts:
+        request: 0s # a delegate's turn runs up to DELEGATE_TIMEOUT_SECS (5 minutes)
+---
+# Whose session, which agent? The broker (ext_authz on :8082) answers 200 with the calling
+# agent's Agent ID token for the session's person (Botabot server API), x-botabot-caller and
+# x-botabot-session, or refuses (401 no identity; 403 not connected, or an agent not in
+# DELEGATE_FROM, checked before any token is minted).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: delegate-extauth
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: delegate}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: ms-broker, namespace: mail, port: 8082}
+      failureMode: FailClosed
+      http:
+        allowedRequestHeaders: [authorization]
+        allowedResponseHeaders: [authorization, x-botabot-caller, x-botabot-session]
+---
+# --- The agents ---
+# With actorJwt, Substrate's egress adds the calling session's signed token on the way out; the
+# sandbox never holds it. Only the assistant, probe and delegate-probe list this server.
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: delegate
+  namespace: kagent
+spec:
+  description: Ask another of your agents (e.g. mail) and get its answer, as the same person.
+  protocol: STREAMABLE_HTTP
+  url: http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
+  actorJwt:
+    audiences: [kagent-agent-info]
+    expirationSeconds: 900
+---
+# The isolation proof's delegation probe: it has the delegate tool but is not in the broker's
+# DELEGATE_FROM (nor in DELEGATE_TARGETS), so ask_agent must be refused for it. A probe without
+# the tool would be stopped by Substrate's egress first and prove nothing.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: delegate-probe
+  namespace: kagent
+spec:
+  description: Runs the delegation isolation probe script it is given and returns the raw output.
+  modelConfig:
+    name: claude-coder
+  systemPrompt: |
+    You run diagnostic shell scripts. When given a script, run it exactly as given with your
+    Bash tool, in one call, and reply with its complete raw output inside a single ``` block,
+    with nothing before or after. Never change, shorten or explain the script or its output.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: delegate
+        tools: [ask_agent]
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: delegate-probe
+  namespace: kagent
+  labels:
+    botabot.dev/kind: probe
+spec:
+  template:
+    ref:
+      name: delegate-probe
+  harnessRef:
+    name: claude-locked

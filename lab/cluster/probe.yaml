@@ -1,7 +1,8 @@
 # The isolation proof's probe (lab/isolation.sh): an agent with exactly the assistant's reach
-# (same `claude-locked` harness, same egress, same Exa tool), whose only job is to run the probe
-# script it's given and return the raw output. Sandboxes are gVisor sandboxes inside Substrate's
-# atelet, not pods, so `kubectl exec` can't reach one; this runs the checks where agents run.
+# (same `claude-locked` harness, same egress, same Exa, Polygon, Linear and delegate tools), whose
+# only job is to run the probe script it's given and return the raw output. Sandboxes are gVisor
+# sandboxes inside Substrate's atelet, not pods, so `kubectl exec` can't reach one; this runs the
+# checks where agents run.
 # Each run includes a fresh nonce whose SHA-256 the sandbox prints, so output the model made up
 # instead of running is caught.
 apiVersion: api.kagent.dev/v1alpha3
@@ -35,6 +36,12 @@ spec:
           kind: RemoteMCPServer
           name: linear
         tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
+    # Same reach as the assistant (delegate.yaml): ask_agent, as the same person.
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: delegate
+        tools: [ask_agent]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

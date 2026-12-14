@@ -5,6 +5,13 @@
 # agent searches or reads the public web.
 #
 #   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──x-api-key──▶ mcp.exa.ai
+#                         (+ actor token)        ext_authz → ms-broker :8084 (exa-taint), then
+#                                                 Authorization removed
+#
+# D1 (docs/superpowers/specs/2026-12-14-agent-delegation-design.md): once a session has had an
+# answer from the mail agent, web_search_exa and web_fetch_exa need the person's confirmation in
+# Botabot. The broker sees each request's body (forwardBody) and the session's actor token
+# (actorJwt on the RemoteMCPServer), and holds a tainted session's call until the person allows it.
 #
 # The key (lab/out/exa.env holds it bare) is loaded from the VM, never committed:
 #   kubectl -n agentgateway-system create secret generic exa-api-key --from-file=api-key=exa.env
@@ -75,8 +82,34 @@ spec:
   rules:
     - matches:
         - path: {type: PathPrefix, value: /exa/mcp}
+      # After ext_authz: the actor token must not reach Exa (it authenticates with x-api-key).
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [authorization]
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: exa}
+---
+# D1: the broker (ext_authz on :8084) reads the JSON-RPC body and passes everything except a gated
+# tools/call (web_search_exa, web_fetch_exa) in a session tainted by mail, which it holds for the
+# person's confirmation (403 "needs your confirmation in Botabot: ..."). Without forwardBody the
+# broker would see an empty body and pass every call, so lab/isolation.sh proves it is on.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: exa-taint
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: exa}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: ms-broker, namespace: mail, port: 8084}
+      failureMode: FailClosed
+      forwardBody:
+        maxSize: 1048576   # 1 MiB; a tool call is far smaller, larger is refused
+      http:
+        allowedRequestHeaders: [authorization]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: RemoteMCPServer
@@ -87,3 +120,7 @@ spec:
   description: Exa web search and page reading, through agentgateway.
   protocol: STREAMABLE_HTTP
   url: http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
+  # The session's signed token, for the broker's D1 check (removed before Exa).
+  actorJwt:
+    audiences: [kagent-agent-info]
+    expirationSeconds: 900

@@ -336,15 +336,6 @@ resource "azuread_application" "botabot" {
     }
   }
 
-  # The mail app (mail.tf): a token for it is what you give the broker when you link mail.
-  required_resource_access {
-    resource_app_id = azuread_application.mail.client_id
-    resource_access {
-      id   = random_uuid.mail_scope.result
-      type = "Scope"
-    }
-  }
-
   dynamic "required_resource_access" {
     for_each = var.agents
     content {

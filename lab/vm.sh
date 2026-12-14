@@ -7,6 +7,8 @@
 #   lab/vm.sh identity   # attach the broker's managed identity (made by lab/tofu, agents.tf) to the VM
 #   lab/vm.sh ssh        # shell on the VM (over Tailscale once it's on your tailnet)
 #   lab/vm.sh tailnet    # serve the lab's UIs and kagent on your tailnet (after `tailscale up`)
+#   lab/vm.sh images     # build our images (ms-broker, delegate-mcp, mail-mcp, git-broker) on the VM
+#                        # from the committed tree (git archive HEAD) and load them into kind
 #   lab/vm.sh tunnel     # without Tailscale: forward the lab's ports to localhost (TUNNEL_PORTS)
 #   lab/vm.sh allow-ip   # without Tailscale: re-open public SSH for your current IP
 #   lab/vm.sh start | stop | status
@@ -61,6 +63,37 @@ attach_identity() {
   echo "managed identity $BROKER_IDENTITY attached to $VM"
 }
 
+# Image tags lab/cluster/*.yaml expect. Built from HEAD, never the working tree, so lab/out (live
+# credentials) can't reach the VM; each Dockerfile's .dockerignore narrows the context further.
+IMAGES=${IMAGES:-"ms-broker:0.2 delegate-mcp:0.1 mail-mcp:0.1 git-broker:0.6"}
+build_images() {
+  local tgz dir
+  tgz=$(mktemp -t botabot-images.XXXXXX)
+  git -C "$(dirname "$0")/.." archive --format=tar.gz -o "$tgz" HEAD \
+    Cargo.toml Cargo.lock server/Cargo.toml connectors lab/git-broker
+  dir=images-$(date +%s)
+  ssh_vm "mkdir -p ~/$dir && tar xzf - -C ~/$dir" <"$tgz"
+  rm -f "$tgz"
+  ssh_vm "DIR=~/$dir IMAGES='$IMAGES' bash -s" <<'REMOTE'
+set -euo pipefail
+cd "$DIR"
+tags=()
+for img in $IMAGES; do
+  name=${img%%:*}
+  case $name in
+    ms-broker) docker build -q -f connectors/ms-broker/Dockerfile -t "botabot/$img" . ;;
+    delegate-mcp) docker build -q -f connectors/delegate/Dockerfile -t "botabot/$img" . ;;
+    mail-mcp) docker build -q -f connectors/mail/Dockerfile -t "botabot/$img" . ;;
+    git-broker) docker build -q -t "botabot/$img" lab/git-broker ;;
+    *) echo "unknown image $img" >&2; exit 1 ;;
+  esac
+  tags+=("botabot/$img")
+done
+kind load docker-image --name botabot-lab "${tags[@]}"
+cd && rm -rf "$DIR"
+REMOTE
+}
+
 allow_ip() {
   local ip; ip=$(my_ip)
   az network nsg rule create -g "$RG" --nsg-name "${VM}NSG" -n ssh-from-me --priority 1000 \
@@ -112,6 +145,7 @@ tunnel)
   ;;
 allow-ip) allow_ip ;;
 identity) attach_identity ;;
+images) build_images ;;
 tailnet)
   # Port-forwards as services on the VM (localhost only), published on the tailnet by
   # `tailscale serve`: kagent through its agentgateway (8083, Entra sign-in required) and
@@ -149,9 +183,11 @@ sudo tailscale serve --service=svc:agentgateway --https=443 http://127.0.0.1:150
 # GitHub's sign-in redirect for git-broker, over HTTPS with the tailnet's certificate: only this
 # one path is served on 443 (register https://<vm>.<tailnet>.ts.net/github/callback in the App).
 sudo tailscale serve --bg --https=443 --set-path=/github/callback http://127.0.0.1:18083/github/callback >/dev/null
-# Entra's sign-in redirect for linking mail (ms-broker), the same way; botabot-lab-mail registers
-# https://<vm>.<tailnet>.ts.net/mail/callback (lab/tofu/mail.tf).
-sudo tailscale serve --bg --https=443 --set-path=/mail/callback http://127.0.0.1:18083/mail/callback >/dev/null
+# Entra's sign-in redirect for Connect Microsoft 365 (ms-broker), the same way; the link app
+# botabot-lab-link registers https://<vm>.<tailnet>.ts.net/link/m365/callback (lab/tofu/link.tf).
+# The old mail app's /mail/callback is no longer served.
+sudo tailscale serve --https=443 --set-path=/mail/callback off 2>/dev/null || true
+sudo tailscale serve --bg --https=443 --set-path=/link/m365/callback http://127.0.0.1:18083/link/m365/callback >/dev/null
 sudo tailscale serve status
 REMOTE
   ;;
@@ -163,5 +199,5 @@ destroy)
   read -rp "Delete resource group $RG and everything in it? [y/N] " ok
   [[ $ok == [yY] ]] && az group delete -n "$RG" --yes --no-wait && echo "deleting $RG"
   ;;
-*) sed -n '2,14p' "$0"; exit 1 ;;
+*) sed -n '2,16p' "$0"; exit 1 ;;
 esac

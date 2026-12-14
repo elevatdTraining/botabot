@@ -17,7 +17,7 @@
 # and to Graph's openid + offline_access), not preAuthorizedApplications on the blueprint.
 # Preauthorization covers only the blueprint's own scope, so openid/offline_access would still
 # prompt; the grants cover both, need no third PATCH of the blueprint's `api` object (and its
-# appId-ordering quirk), and are the same pattern as the mail app (mail.tf).
+# appId-ordering quirk), and are the pattern the retired plain mail app used.
 
 resource "azuread_application" "link" {
   display_name     = "${var.prefix}-link"
