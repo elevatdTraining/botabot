@@ -1,5 +1,6 @@
-//! Connecting a person's Microsoft 365 mailbox to the lab's ms-broker, so the `mail` agent can
-//! read their mail, read-only, without ever holding a credential.
+//! Connecting a person's Microsoft 365 account to the lab's ms-broker, so Botabot's agents (the
+//! `mail` agent, and the assistant through it) can read their mail, read-only, without ever
+//! holding a credential.
 //!
 //! Connecting is Microsoft's own sign-in in the browser: Botabot asks the broker to start a link,
 //! opens the authorize page it returns, and Entra sends the browser back to the broker, which
@@ -21,7 +22,7 @@ pub struct Status {
 }
 
 fn call(kagent_url: &str, method: &str, path: &str) -> anyhow::Result<Value> {
-    let url = format!("{}/mail/{path}", base_url(kagent_url));
+    let url = endpoint(kagent_url, path);
     let token = bearer("")?.ok_or_else(|| anyhow!("sign in to Botabot first"))?;
     let resp = match method {
         "GET" => with_auth(agent().get(&url), Some(&token)).call(),
@@ -36,11 +37,17 @@ fn call(kagent_url: &str, method: &str, path: &str) -> anyhow::Result<Value> {
             return Err(anyhow!("{e}"));
         }
         if status.as_u16() == 404 {
-            return Err(anyhow!("this kagent has no mail connection (ms-broker isn't set up)"));
+            return Err(anyhow!("this kagent has no Microsoft 365 connection (ms-broker isn't set up)"));
         }
         return Err(explain_status(status, &text));
     }
     Ok(value)
+}
+
+/// The broker's link routes: `/link/m365` to start, `/link/m365/<path>` for the rest.
+pub fn endpoint(kagent_url: &str, path: &str) -> String {
+    let base = format!("{}/link/m365", base_url(kagent_url));
+    if path.is_empty() { base } else { format!("{base}/{path}") }
 }
 
 pub fn parse_status(v: &Value) -> Status {
@@ -55,7 +62,7 @@ pub fn status(kagent_url: &str) -> anyhow::Result<Status> {
 
 /// Starts Microsoft's sign-in: returns the authorize page to open in the browser.
 pub fn start(kagent_url: &str) -> anyhow::Result<String> {
-    authorize_url(&call(kagent_url, "POST", "link")?)
+    authorize_url(&call(kagent_url, "POST", "")?)
 }
 
 pub fn authorize_url(v: &Value) -> anyhow::Result<String> {
@@ -70,9 +77,16 @@ pub fn unlink(kagent_url: &str) -> anyhow::Result<()> {
     call(kagent_url, "POST", "unlink").map(|_| ())
 }
 
-/// Whether a session's agent is one that reads mail (and so needs a connected mailbox).
-pub fn is_mail_agent(agent: &str) -> bool {
-    agent.rsplit('/').next() == Some("mail")
+/// Whether a session's agent reaches Microsoft 365: the mail agent itself, and the assistant,
+/// which asks the mail agent.
+pub fn uses_m365(agent: &str) -> bool {
+    matches!(agent.rsplit('/').next(), Some("mail" | "assistant"))
+}
+
+/// Whether an agent's reply passes on the broker's "not connected" refusal (today's wording, and
+/// the one from before Microsoft 365 replaced mail).
+pub fn is_unlinked_message(text: &str) -> bool {
+    text.contains("hasn't connected Microsoft 365") || text.contains("hasn't linked mail")
 }
 
 #[cfg(test)]
@@ -90,6 +104,13 @@ mod tests {
     }
 
     #[test]
+    fn endpoints_are_the_link_m365_routes() {
+        assert_eq!(endpoint("https://kagent.example/", ""), "https://kagent.example/link/m365");
+        assert_eq!(endpoint("https://kagent.example", "status"), "https://kagent.example/link/m365/status");
+        assert_eq!(endpoint("https://kagent.example", "unlink"), "https://kagent.example/link/m365/unlink");
+    }
+
+    #[test]
     fn only_microsoft_sign_in_pages_are_opened() {
         let ok = json!({"url": "https://login.microsoftonline.com/t/oauth2/v2.0/authorize?client_id=x"});
         assert!(authorize_url(&ok).is_ok());
@@ -99,10 +120,20 @@ mod tests {
     }
 
     #[test]
-    fn mail_agents() {
-        assert!(is_mail_agent("kagent/mail"));
-        assert!(is_mail_agent("mail"));
-        assert!(!is_mail_agent("kagent/mail-probe"));
-        assert!(!is_mail_agent("kagent/assistant"));
+    fn agents_that_reach_microsoft_365() {
+        assert!(uses_m365("kagent/mail"));
+        assert!(uses_m365("mail"));
+        assert!(uses_m365("kagent/assistant"));
+        assert!(!uses_m365("kagent/mail-probe"));
+        assert!(!uses_m365("kagent/coder"));
+    }
+
+    #[test]
+    fn the_brokers_unlinked_message_is_recognized() {
+        assert!(is_unlinked_message(
+            "Sorry: the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot"
+        ));
+        assert!(is_unlinked_message("the person hasn't linked mail yet: ask them to choose Connect mail in Botabot"));
+        assert!(!is_unlinked_message("Dana sent you the quarterly numbers."));
     }
 }

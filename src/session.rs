@@ -360,9 +360,25 @@ pub fn last_turn(transcript: &[Entry], times: &[std::time::SystemTime]) -> Optio
         .map(|(_, t)| *t)
 }
 
+/// A delegation step's label: `ask_agent` (however kagent prefixes the MCP tool's name) reads
+/// "Asked <agent>: <first line of the task>". None for every other tool.
+pub fn tool_label(name: &str, input: &Value) -> Option<String> {
+    if !name.ends_with("ask_agent") {
+        return None;
+    }
+    let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
+    let short = agent.rsplit('/').next().unwrap_or(agent);
+    let task = input.get("task").and_then(Value::as_str).unwrap_or_default();
+    Some(format!("Asked {short}: {}", truncate(task.lines().next().unwrap_or(task), 160)))
+}
+
 /// How a tool call is shown: the assistant's handoff to its coder subagent (Claude Code's `Agent`
-/// tool) is a "Coding agent" card titled with the task; anything else keeps its own name.
+/// tool) is a "Coding agent" card titled with the task, a handoff to another kagent agent
+/// (`ask_agent`) reads "Asked <agent>: <task>"; anything else keeps its own name.
 pub fn tool_display(name: &str, input: &Value) -> (String, String) {
+    if let Some(label) = tool_label(name, input) {
+        return (label, String::new());
+    }
     if name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder") {
         let task = input.get("description").or_else(|| input.get("prompt")).and_then(Value::as_str).unwrap_or_default();
         return ("Coding agent".to_owned(), truncate(task.lines().next().unwrap_or(task), 160));
@@ -413,5 +429,14 @@ mod tests {
         assert_eq!(tool_display("Agent", &handoff), ("Coding agent".to_owned(), "Create and run hello.sh".to_owned()));
         let bash = json!({"command": "ls -la"});
         assert_eq!(tool_display("Bash", &bash), ("Bash".to_owned(), summarize_input(&bash)));
+    }
+
+    #[test]
+    fn ask_agent_step_label() {
+        let input = json!({"agent": "kagent/mail", "task": "what did Dana send?\nmore"});
+        assert_eq!(tool_label("ask_agent", &input).as_deref(), Some("Asked mail: what did Dana send?"));
+        assert_eq!(tool_label("delegate__ask_agent", &input).as_deref(), Some("Asked mail: what did Dana send?"));
+        assert_eq!(tool_label("Bash", &json!({"command": "ls"})), None);
+        assert_eq!(tool_display("ask_agent", &input).0, "Asked mail: what did Dana send?");
     }
 }

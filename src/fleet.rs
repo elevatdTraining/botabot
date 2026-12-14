@@ -21,8 +21,8 @@ use crate::{auth, store, theme};
 mod schedules_view;
 #[path = "github_view.rs"]
 mod github_view;
-#[path = "mail_view.rs"]
-mod mail_view;
+#[path = "m365_view.rs"]
+mod m365_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
 
@@ -101,7 +101,9 @@ pub struct Fleet {
     scheduling: bool,
     board: schedules_view::Board,
     github: github_view::Links,
-    mail: mail_view::MailLink,
+    m365: m365_view::M365Link,
+    confirm: m365_view::Confirmations,
+    _confirm_poll: Task<()>,
     _past_task: Option<Task<()>>,
     _agents_task: Option<Task<()>>,
     kagent_past: KagentPast,
@@ -218,6 +220,17 @@ impl Fleet {
         theme::sync(window, cx);
         subs.push(cx.observe_window_appearance(window, |_, window, cx| theme::sync(window, cx)));
 
+        // Ask the broker for confirmations waiting on you (it does nothing unless you're signed in
+        // and a kagent conversation is open).
+        let confirm_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(m365_view::CONFIRM_EVERY).await;
+                if this.update(cx, |this, cx| this.poll_confirmations(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
         // Repaint once a second so "working 12s" style timers advance.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
@@ -246,7 +259,9 @@ impl Fleet {
             scheduling: false,
             board,
             github: github_view::Links::default(),
-            mail: mail_view::MailLink::default(),
+            m365: m365_view::M365Link::default(),
+            confirm: m365_view::Confirmations::default(),
+            _confirm_poll: confirm_poll,
             _past_task: None,
             _agents_task: None,
             kagent_past: KagentPast::Idle,
@@ -428,9 +443,11 @@ impl Fleet {
                 match result {
                     Ok(acct) => {
                         this.account = Some(acct);
-                        // A different person may have signed in: their mailbox, not the last one's.
-                        this.mail = Default::default();
-                        this.refresh_mail(cx);
+                        // A different person may have signed in: their account, not the last one's.
+                        this.m365 = Default::default();
+                        this.clear_confirmations();
+                        this.refresh_m365(cx);
+                        this.poll_confirmations(cx);
                     }
                     Err(e) => this.auth_error = Some(format!("{e:#}")),
                 }
@@ -443,7 +460,8 @@ impl Fleet {
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         auth::sign_out();
         self.account = None;
-        self.mail = Default::default();
+        self.m365 = Default::default();
+        self.clear_confirmations();
         cx.notify();
     }
 
@@ -1739,7 +1757,14 @@ impl Fleet {
         });
         // An agent here tried to use GitHub before you linked it: offer to link, right here.
         let (resume, agent) = (s.config.resume.clone(), s.config.kagent_agent.clone());
-        let mail = self.render_mail_prompt(&agent, cx);
+        let last_reply = s.transcript.iter().rev().find_map(|e| match e {
+            Entry::Assistant(t) => Some(t.clone()),
+            _ => None,
+        });
+        let m365 = self.render_m365_prompt(&agent, last_reply.as_deref(), cx);
+        // Steps this conversation's agents want to take that wait for your yes.
+        let contexts: Vec<String> = group.iter().filter_map(|&i| self.sessions[i].read(cx).config.resume.clone()).filter(|r| !r.is_empty()).collect();
+        let confirmations = self.render_confirmations(&contexts, cx);
         let github = self.render_github_prompt(resume, agent, cx);
 
         let composer = div()
@@ -1764,8 +1789,9 @@ impl Fleet {
             .child(transcript)
             .children(permission)
             .children(hint_list)
+            .children(confirmations)
             .children(github)
-            .children(mail)
+            .children(m365)
             .child(composer)
     }
 }

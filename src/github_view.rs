@@ -45,7 +45,7 @@ impl Fleet {
             self.refresh_github(cx);
         }
         if kagent {
-            self.watch_mail(&agent, turn_ended, cx);
+            self.watch_m365(&agent, turn_ended, cx);
         }
     }
 
