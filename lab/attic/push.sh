@@ -37,11 +37,24 @@ accept-flake-config = false"
     attic() { nix run nixpkgs#attic-client -- "$@"; }
     attic login lab http://attic.attic.svc.cluster.local:8080 "$(cat /run/attic.token)" >/dev/null
     attic cache info lab:forge >/dev/null 2>&1 || attic cache create lab:forge
+    # Public-read: Forge sandboxes hold no credentials (agents hold no secrets). Who can read it is
+    # the network: only Forge'"'"'s sandboxes reach Attic (lab/cluster/forge.yaml, attic.yaml).
+    attic cache configure lab:forge --public >/dev/null
+    attic cache info lab:forge | grep -i "public key:" || true
     out=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.cache)
     echo "built $out"
+    # The dev shell too: `nix develop` builds its environment (the <name>-env derivation, from
+    # stdenv) and starts bashInteractive from the flake'"'"'s own locked nixpkgs. Pushing the
+    # environment'"'"'s profile and bashInteractive lets Forge substitute both instead of building.
+    nix develop .#devShells.x86_64-linux.default --profile /tmp/dev-profile --command true
+    dev=$(readlink -f /tmp/dev-profile)
+    bash=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#legacyPackages.x86_64-linux.bashInteractive)
+    echo "dev shell $dev, bash $bash"
     # The flake inputs (nixpkgs source) too, so Forge can evaluate the flake offline.
     inputs=$(nix flake archive --json | nix run nixpkgs#jq -- -r ".path, (.inputs[]?.path // empty)")
-    attic push lab:forge $out $inputs
+    # Everything, even what cache.nixos.org also has: Forge can'"'"'t reach any upstream cache (by
+    # default attic skips paths its upstream key signs, which would leave holes Forge can'"'"'t fill).
+    attic push --ignore-upstream-cache-filter lab:forge $out $dev $bash $inputs
     echo "pushed to lab:forge"
   '
 REMOTE
