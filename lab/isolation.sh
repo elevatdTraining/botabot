@@ -506,7 +506,7 @@ check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_tic
 check polygon_tool_call has:close    "Polygon: previous close returns data"
 check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
 check polygon_escape    has:"invalid ticker" "Polygon: ../ in a ticker refused"
-check linear_tool_write is:extract_images,save_comment,save_issue,search_documentation "Linear: the only non-read tools are issue/comment writes"
+check linear_tool_write is:save_comment,save_issue "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
 check git_allowed       exit0         "git: $ALLOWED_REPO"

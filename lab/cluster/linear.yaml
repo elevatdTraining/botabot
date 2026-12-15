@@ -49,10 +49,14 @@ spec:
 # so get_/list_ matches only reads — no mutation slips through today. The tradeoff: a future Linear
 # tool named get_*/list_* is admitted without review. That is bounded (reads are non-mutating and
 # only reach data this key already can read) and continuously checked — isolation.sh asserts the
-# set of exposed non-read tools is exactly {extract_images, save_comment, save_issue,
-# search_documentation}, so any new mutating tool fails the proof. A new *read* tool would be
-# auto-exposed; if that ever matters (a read with side effects, or one exposing secrets), switch
-# reads to an exact == list here.
+# set of exposed non-read tools is exactly {save_comment, save_issue}, so any new mutating tool
+# fails the proof. A new *read* tool would be auto-exposed; if that ever matters (a read with side
+# effects, one that fetches a URL, or one exposing secrets), switch reads to an exact == list here.
+#
+# This list, not an agent's tool list, is the boundary. extract_images (fetches any image URL it's
+# given) and search_documentation (sends free text to Linear's public docs search) are not allowed:
+# neither is D1-gated, so after mail either could carry mail text out unconfirmed. The reads that
+# take free text (list_* `query`) reach only this workspace's own data, which D1 leaves ungated.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -69,8 +73,6 @@ spec:
           matchExpressions:
             - 'mcp.tool.name.startsWith("get_")'
             - 'mcp.tool.name.startsWith("list_")'
-            - 'mcp.tool.name == "search_documentation"'
-            - 'mcp.tool.name == "extract_images"'
             - 'mcp.tool.name == "save_issue"'
             - 'mcp.tool.name == "save_comment"'
 ---
