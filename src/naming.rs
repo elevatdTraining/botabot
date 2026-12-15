@@ -31,7 +31,8 @@ pub fn should_name(meta: &Meta, turns_done: u32) -> bool {
 
 /// A name nobody chose: the new-conversation placeholder, the form's `session-N`, kagent's
 /// `Session <id>`, a word like "new" or "test", or the conversation's agents' names (`assistant`,
-/// `assistant + coder`). "Name these for me" offers to replace these.
+/// `assistant + coder`, or as the app shows them, `Assistant + Coder`). "Name these for me"
+/// offers to replace these.
 pub fn is_placeholder(name: &str, agents: &[String]) -> bool {
     let n = name.trim().to_lowercase();
     if n.is_empty() || n == crate::fleet::NEW_CONVERSATION.to_lowercase() {
@@ -53,7 +54,12 @@ pub fn is_placeholder(name: &str, agents: &[String]) -> bool {
         return true;
     }
     let short = |a: &str| a.rsplit('/').next().unwrap_or(a).trim().to_lowercase();
-    let shorts: Vec<String> = agents.iter().map(|a| short(a)).filter(|s| !s.is_empty()).collect();
+    // The raw name part and the human form the app shows ("k8s-helper", "k8s helper").
+    let shorts: Vec<String> = agents
+        .iter()
+        .flat_map(|a| [short(a), crate::agents::human_agent(a).to_lowercase()])
+        .filter(|s| !s.is_empty())
+        .collect();
     if shorts.is_empty() {
         return false;
     }
@@ -356,6 +362,17 @@ mod tests {
             assert!(!is_placeholder(name, &agents), "{name:?} is someone's name");
         }
         assert!(!is_placeholder("botabot", &[]));
+    }
+
+    /// Titles the app makes from agents' human names ("Assistant + Coder", "K8s helper") are
+    /// placeholders too, like the raw ones.
+    #[test]
+    fn human_agent_titles_are_placeholders() {
+        let agents = msgs(&["kagent/assistant", "kagent/coder"]);
+        assert!(is_placeholder("Assistant + Coder", &agents));
+        assert!(is_placeholder("K8s helper", &msgs(&["kagent/k8s-helper"])));
+        assert!(is_placeholder("Delegate probe + Assistant", &msgs(&["kagent/delegate-probe", "kagent/assistant"])));
+        assert!(!is_placeholder("K8s helper notes", &msgs(&["kagent/k8s-helper"])));
     }
 
     #[test]

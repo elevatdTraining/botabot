@@ -37,14 +37,6 @@ impl BackendKind {
             Self::Kagent => "kagent (A2A)",
         }
     }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::ClaudeCli => "CLI",
-            Self::AgentSdk => "SDK",
-            Self::Kagent => "kagent",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

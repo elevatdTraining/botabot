@@ -361,6 +361,9 @@ impl Fleet {
             let _ = this.update(cx, |this, cx| {
                 this.form.agents = match result {
                     Ok(agents) => {
+                        // Probes and test agents only with the developer setting on. Agents already
+                        // in open conversations stay reachable: commands address them by name.
+                        let agents = crate::agents::visible_agents(&agents, crate::store::load_settings().show_test_agents);
                         this.form.picked.retain(|p| agents.contains(p));
                         let default = crate::store::default_agent(crate::store::load_settings().claude_code_mode);
                         if this.form.picked.is_empty() {
@@ -587,9 +590,8 @@ impl Fleet {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(theme::text_muted()).child("kagent identity"))
+            .child(div().text_xs().text_color(theme::text_muted()).child("Account"))
             .child(body)
-
             .when_some(self.auth_error.clone(), |d, e| {
                 d.child(div().text_xs().text_color(theme::red()).child(truncate(&e, 300)))
             })
@@ -757,9 +759,15 @@ impl Fleet {
             return;
         }
         let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
-        // A conversation still named after its agents is renamed to include the new one.
-        let auto = names.iter().map(|n| short(n)).collect::<Vec<_>>().join(" + ");
-        let name = if base.name == auto { format!("{auto} + {}", short(&agent)) } else { base.name.clone() };
+        // A conversation still named after its agents (as the app shows them, or the raw names of
+        // older ones) is renamed to include the new one.
+        let human = names.iter().map(|n| crate::agents::human_agent(n)).collect::<Vec<_>>().join(" + ");
+        let raw = names.iter().map(|n| short(n)).collect::<Vec<_>>().join(" + ");
+        let name = if base.name == human || base.name == raw {
+            format!("{human} + {}", crate::agents::human_agent(&agent))
+        } else {
+            base.name.clone()
+        };
         let conversation = base.conversation.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         for &i in &group {
             let (conversation, name) = (conversation.clone(), name.clone());
@@ -845,8 +853,11 @@ impl Fleet {
             }
             // Several agents make one conversation, named once for all of them.
             let named = !text(&f.name, cx).is_empty();
-            let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
-            let title = if named { name.clone() } else { agents.iter().map(|a| short(a)).collect::<Vec<_>>().join(" + ") };
+            let title = if named {
+                name.clone()
+            } else {
+                agents.iter().map(|a| crate::agents::human_agent(a)).collect::<Vec<_>>().join(" + ")
+            };
             let conversation = (agents.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
             for agent in agents {
                 configs.push(SessionConfig {
@@ -1076,10 +1087,6 @@ fn dot(color: Rgba) -> gpui::Div {
     div().size(px(8.)).rounded_full().bg(color).flex_none()
 }
 
-fn cost(usd: f64) -> String {
-    if usd < 1.0 { format!("${usd:.4}") } else { format!("${usd:.2}") }
-}
-
 fn ago(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -1100,22 +1107,10 @@ fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
 
 impl Fleet {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut running = 0;
-        let mut waiting = 0;
-        let mut total_cost = 0.0;
-        for entity in &self.sessions {
-            let s = entity.read(cx);
-            if s.is_running() {
-                running += 1;
-            }
-            if matches!(s.status, Status::NeedsInput | Status::Asked) {
-                waiting += 1;
-            }
-            total_cost += s.cost_usd;
-        }
         let leads = self.leads(cx);
-        let conversations = leads.len();
-        // One card per conversation: its agents, and the status that most needs you.
+        let mut waiting = 0;
+        // One row per conversation: its name, and a dot only for a status that matters (the one
+        // that most needs you). Nothing about agents, backends or money.
         let cards: Vec<AnyElement> = leads
             .into_iter()
             .map(|ix| {
@@ -1125,16 +1120,10 @@ impl Fleet {
                 let selected =
                     !self.composing && !self.scheduling && self.selected.is_some_and(|sel| group.contains(&sel));
                 let status = all.iter().map(|m| m.status).max_by_key(|st| status_rank(*st)).unwrap_or(s.status);
+                if matches!(status, Status::NeedsInput | Status::Asked) {
+                    waiting += 1;
+                }
                 let unread = all.iter().any(|m| m.unread);
-                let last = all.iter().map(|m| m.last_activity).max().unwrap_or(s.last_activity);
-                let subtitle = match s.config.backend {
-                    BackendKind::Kagent => all.iter().map(|m| m.config.kagent_agent.as_str()).collect::<Vec<_>>().join(", "),
-                    _ => s.config.cwd.clone(),
-                };
-                let status_text = match status {
-                    Status::Working => format!("working · {}", ago(last.elapsed())),
-                    other => other.label().to_owned(),
-                };
                 // Back to whichever agent you last talked to there.
                 let target = self.selected.filter(|sel| group.contains(sel)).unwrap_or(ix);
                 div()
@@ -1149,43 +1138,18 @@ impl Fleet {
                     .hover(|st| st.bg(theme::hover_bg()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(target, window, cx)))
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(dot(status_color(status)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(if unread && !selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                                    .child(s.config.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(theme::panel_bg())
-                                    .text_color(theme::text_muted())
-                                    .child(s.config.backend.short()),
-                            ),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(if unread && !selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                            .child(s.config.name.clone()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(theme::text_faint())
-                            .child(div().flex_none().text_color(status_color(status)).child(status_text))
-                            .child(div().flex_1().min_w(px(0.)).truncate().child(subtitle)),
-                    )
+                    .children(row_status(status).map(|st| dot(status_color(st))))
                     .into_any_element()
             })
             .collect();
@@ -1210,17 +1174,10 @@ impl Fleet {
                     .justify_between()
                     .child(div().text_lg().font_weight(FontWeight::BOLD).child("Botabot")),
             )
-            .child(
-                div()
-                    .px_4()
-                    .pb_3()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!(
-                        "{conversations} conversations · {running} running · {waiting} need you · {}",
-                        cost(total_cost)
-                    )),
-            )
+            .children(needs_you_line(waiting).map(|line| {
+                div().px_4().pb_3().text_xs().text_color(theme::yellow()).child(line)
+            }))
+            .when(waiting == 0, |d| d.child(div().pb_1()))
             .child(
                 div()
                     .id("session-list")
@@ -1412,7 +1369,7 @@ impl Fleet {
                 let chips = agents.iter().enumerate().map(|(i, agent)| {
                     let on = f.picked.contains(agent);
                     let agent = agent.clone();
-                    chip(("agent", i), SharedString::from(agent.clone()), on).on_click(cx.listener(
+                    chip(("agent", i), crate::agents::human_agent(&agent), on).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             let picked = &mut this.form.picked;
                             match picked.iter().position(|p| *p == agent) {
@@ -1595,7 +1552,7 @@ impl Fleet {
         // The conversation's agents, each its own session; one transcript, merged by time.
         let group: Vec<usize> = self.selected.map(|sel| self.members(sel, cx)).unwrap_or_default();
         let names = self.member_names(&group, cx);
-        let shorts: Vec<String> = names.iter().map(|n| n.rsplit('/').next().unwrap_or(n).to_owned()).collect();
+        let shorts: Vec<String> = names.iter().map(|n| crate::agents::human_agent(n)).collect();
         let several = group.len() > 1;
 
         // Entries first: rendering them needs `cx`, which the reads below then borrow.
@@ -1653,21 +1610,8 @@ impl Fleet {
         let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
         let read_only = s.config.read_only;
-        let meta = [
-            Some(s.config.backend.label().to_owned()),
-            s.model.clone().or_else(|| (!s.config.model.is_empty()).then(|| s.config.model.clone())),
-            (s.config.backend != BackendKind::Kagent).then(|| s.config.permission_mode.label().to_owned()),
-            (s.cost_usd > 0.0).then(|| cost(s.cost_usd)),
-            s.config.resume.as_ref().map(|id| format!("id {}", truncate(id, 8))),
-            Some(match s.config.backend {
-                BackendKind::Kagent => s.config.kagent_agent.clone(),
-                _ => s.config.cwd.clone(),
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("  ·  ");
+        // Model, id and usage are in the conversation's Info, not here.
+        let shown = row_status(s.status);
 
         let header = div()
             .px_5()
@@ -1677,22 +1621,19 @@ impl Fleet {
             .gap_3()
             .border_b_1()
             .border_color(theme::border())
-            .child(dot(status_color(s.status)))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(title)
-                            .child(div().text_sm().text_color(status_color(s.status)).child(s.status.label())),
-                    )
-                    .child(div().text_xs().text_color(theme::text_muted()).truncate().child(meta)),
+                    .gap_2()
+                    .items_center()
+                    .child(title)
+                    .children(shown.map(|st| {
+                        div().flex().items_center().gap_2().child(dot(status_color(st))).child(
+                            div().text_sm().text_color(status_color(st)).child(st.label()),
+                        )
+                    })),
             )
             .when(running, |d| {
                 let a = session.clone();
@@ -1812,7 +1753,7 @@ impl Fleet {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(dot(status_color(status)))
+                        .children(row_status(status).map(|st| dot(status_color(st))))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(ix, window, cx))),
                 );
             }
@@ -1837,7 +1778,7 @@ impl Fleet {
                 .text_sm()
                 .text_color(theme::text_muted());
             match &self.form.agents {
-                AgentList::Loading => row.child("Asking kagent for its agents…"),
+                AgentList::Loading => row.child("Loading agents…"),
                 AgentList::Failed(e) => row.child(format!("Couldn't list agents ({e}). Type /add namespace/name instead.")),
                 AgentList::Loaded(list) => {
                     let others: Vec<String> = list.iter().filter(|a| !names.contains(a)).cloned().collect();
@@ -1846,7 +1787,7 @@ impl Fleet {
                     }
                     row.child("Add:").children(others.into_iter().map(|a| {
                         let pick = a.clone();
-                        chip(SharedString::from(format!("pick-{a}")), a, false).on_click(cx.listener(
+                        chip(SharedString::from(format!("pick-{a}")), crate::agents::human_agent(&a), false).on_click(cx.listener(
                             move |this, _: &ClickEvent, window, cx| this.add_member(pick.clone(), window, cx),
                         ))
                     }))
@@ -2029,13 +1970,7 @@ fn render_entry(
             .child(text_view("text", &truncate(text, 2000)))
             .into_any_element(),
         Entry::TurnEnd { is_error, cost_usd, duration_ms } => {
-            let mut parts = vec![if *is_error { "turn failed".to_owned() } else { "turn complete".to_owned() }];
-            if let Some(ms) = duration_ms {
-                parts.push(format!("{:.1}s", *ms as f64 / 1000.0));
-            }
-            if let Some(c) = cost_usd {
-                parts.push(format!("{} total", cost(*c)));
-            }
+            let line = turn_end_text(*is_error, *duration_ms, *cost_usd);
             div()
                 .flex()
                 .items_center()
@@ -2043,7 +1978,7 @@ fn render_entry(
                 .text_xs()
                 .text_color(if *is_error { theme::red() } else { theme::text_faint() })
                 .child(div().h(px(1.)).flex_1().bg(theme::border()))
-                .child(parts.join(" · "))
+                .child(line)
                 .child(div().h(px(1.)).flex_1().bg(theme::border()))
                 .into_any_element()
         }
@@ -2397,6 +2332,31 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
     })
 }
 
+/// The status a sidebar row (and the conversation header) shows: only one that matters to the
+/// person (working, needs you, error). Stopped and idle say nothing.
+fn row_status(st: Status) -> Option<Status> {
+    matches!(st, Status::Working | Status::NeedsInput | Status::Asked | Status::Error).then_some(st)
+}
+
+/// The sidebar's one header line: how many conversations need the person, when any do.
+fn needs_you_line(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 needs you".into()),
+        n => Some(format!("{n} need you")),
+    }
+}
+
+/// The line between turns: how the turn ended and how long it took. Never a cost: the usage moves
+/// to the conversation's Info.
+fn turn_end_text(is_error: bool, duration_ms: Option<u64>, _cost_usd: Option<f64>) -> String {
+    let ended = if is_error { "turn failed" } else { "turn complete" };
+    match duration_ms {
+        Some(ms) => format!("{ended} · {:.1}s", ms as f64 / 1000.0),
+        None => ended.to_owned(),
+    }
+}
+
 /// The placeholder name of a conversation nobody has named yet.
 pub const NEW_CONVERSATION: &str = "New conversation";
 
@@ -2417,6 +2377,30 @@ mod tests {
         assert_eq!(c.kagent_agent, "kagent/assistant");
         assert_eq!(c.name, NEW_CONVERSATION);
         assert!(c.conversation.is_none() && c.resume.is_none() && !c.read_only);
+    }
+
+    #[test]
+    fn row_status_only_when_it_matters() {
+        for st in [Status::Working, Status::NeedsInput, Status::Asked, Status::Error] {
+            assert_eq!(row_status(st), Some(st));
+        }
+        for st in [Status::Stopped, Status::Idle] {
+            assert_eq!(row_status(st), None);
+        }
+    }
+
+    #[test]
+    fn header_counts_only_conversations_needing_you() {
+        assert_eq!(needs_you_line(0), None);
+        assert_eq!(needs_you_line(1).as_deref(), Some("1 needs you"));
+        assert_eq!(needs_you_line(3).as_deref(), Some("3 need you"));
+    }
+
+    #[test]
+    fn turn_end_never_shows_money() {
+        assert_eq!(turn_end_text(false, Some(2_345), Some(0.0)), "turn complete · 2.3s");
+        assert_eq!(turn_end_text(false, None, Some(1.25)), "turn complete");
+        assert_eq!(turn_end_text(true, None, None), "turn failed");
     }
 
     #[test]

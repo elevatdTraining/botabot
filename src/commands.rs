@@ -165,14 +165,14 @@ pub fn hints(line: &str, members: &[String], available: &[String]) -> Vec<Hint> 
             .map(|m| Hint {
                 insert: format!("@{} ", short(m)),
                 usage: format!("@{}", short(m)),
-                description: format!("Talk to {m}"),
+                description: format!("Talk to {}", crate::agents::human_agent(m)),
                 agent: None,
             })
             .collect();
         out.extend(outsiders().filter(|a| fits(a, typed)).map(|a| Hint {
             insert: format!("/add {a}"),
             usage: format!("@{}", short(a)),
-            description: format!("Bring {a} into this conversation"),
+            description: format!("Bring {} into this conversation", crate::agents::human_agent(a)),
             agent: Some("add".into()),
         }));
         return out;
@@ -184,7 +184,7 @@ pub fn hints(line: &str, members: &[String], available: &[String]) -> Vec<Hint> 
             .map(|a| Hint {
                 insert: format!("/add {a}"),
                 usage: a.clone(),
-                description: "Bring into this conversation".into(),
+                description: format!("Bring {} into this conversation", crate::agents::human_agent(a)),
                 agent: None,
             })
             .collect();

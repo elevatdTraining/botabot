@@ -43,6 +43,8 @@ pub struct Settings {
     /// New conversations start with the coding agent, worked with directly. Off: they start with
     /// the everyday assistant, which hands coding work to the coder and reports back.
     pub claude_code_mode: bool,
+    /// Developer setting: pickers also offer the lab's probe and test agents (see `agents`).
+    pub show_test_agents: bool,
 }
 
 /// The kagent controller the fleet used most recently, if any.
@@ -93,6 +95,7 @@ mod tests {
     fn old_settings_load_with_claude_code_mode_off() {
         let s: Settings = serde_json::from_str(r#"{"appearance":"system","server_url":null}"#).unwrap();
         assert!(!s.claude_code_mode);
+        assert!(!s.show_test_agents, "test agents stay hidden unless turned on");
     }
 
     #[test]

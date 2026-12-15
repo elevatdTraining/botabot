@@ -29,6 +29,8 @@ pub struct Board {
     time_zone: Entity<InputState>,
     prompt: Entity<TextareaState>,
     agent: Option<String>,
+    /// The cron and time zone fields are showing (the presets cover most schedules).
+    advanced: bool,
     listing: Listing,
     /// Recent runs of the schedules opened up, by schedule id.
     runs: HashMap<String, Runs>,
@@ -45,6 +47,21 @@ const PRESETS: &[(&str, &str)] = &[
     ("Mondays 8:00", "0 8 * * 1"),
     ("Daily 18:00", "0 18 * * *"),
 ];
+
+/// Which preset `cron` is, whitespace aside.
+fn preset_of(cron: &str) -> Option<usize> {
+    let words = |c: &str| c.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cron = words(cron);
+    PRESETS.iter().position(|(_, p)| words(p) == cron)
+}
+
+/// A schedule's time as the person picked it: the preset's words, else the cron line itself.
+fn cron_label(cron: &str) -> String {
+    match preset_of(cron) {
+        Some(i) => PRESETS[i].0.to_owned(),
+        None => cron.trim().to_owned(),
+    }
+}
 
 impl Board {
     pub fn new(window: &mut Window, cx: &mut Context<Fleet>) -> Self {
@@ -71,6 +88,7 @@ impl Board {
                 TextareaState::new(window, cx).auto_grow(3, 10).placeholder("What the agent should do each time it runs")
             }),
             agent: None,
+            advanced: false,
             listing: Listing::Loading,
             runs: HashMap::new(),
             error: None,
@@ -133,9 +151,8 @@ impl Fleet {
         if let Some(prompt) = prompt.filter(|p| !p.is_empty()) {
             self.board.prompt.update(cx, |i, cx| i.set_value(prompt, window, cx));
         }
-        if !matches!(self.form.agents, AgentList::Loaded(_)) {
-            self.refresh_agents(cx);
-        }
+        // Each time: the "Show test agents" setting may have changed since the list was loaded.
+        self.refresh_agents(cx);
         self.refresh_schedules(cx);
         window.focus(&self.board.name.focus_handle(cx), cx);
         cx.notify();
@@ -203,7 +220,7 @@ impl Fleet {
         let missing = [
             (new.agent.is_empty(), "an agent"),
             (new.name.is_empty(), "a name"),
-            (new.cron.split_whitespace().count() != 5, "a five-part schedule"),
+            (new.cron.split_whitespace().count() != 5, "a time to run: pick one, or write a five-part cron line under Advanced"),
             (new.prompt.is_empty(), "a prompt"),
         ];
         if let Some((_, what)) = missing.iter().find(|(m, _)| *m) {
@@ -238,10 +255,18 @@ impl Fleet {
 
     pub(super) fn render_schedules(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let b = &self.board;
-        let agents: Vec<String> = match &self.form.agents {
+        // The agents on offer (no probes or test agents unless that setting is on), and the one
+        // already picked, even when it's hidden (a /schedule from that agent's conversation).
+        let mut agents: Vec<String> = match &self.form.agents {
             AgentList::Loaded(list) => list.clone(),
-            _ => b.agent.iter().cloned().collect(),
+            _ => Vec::new(),
         };
+        if let Some(picked) = b.agent.as_ref().filter(|a| !agents.contains(a)) {
+            agents.push(picked.clone());
+        }
+        let cron_now = b.cron.read(cx).value().to_string();
+        let preset = preset_of(&cron_now);
+        let custom = (preset.is_none() && !cron_now.trim().is_empty()).then(|| cron_now.trim().to_owned());
         let form = div()
             .p_4()
             .rounded_lg()
@@ -261,29 +286,56 @@ impl Fleet {
                     .child(div().text_xs().text_color(theme::text_muted()).child("Agent"))
                     .children(agents.into_iter().map(|a| {
                         let pick = a.clone();
-                        chip(SharedString::from(format!("sched-agent-{a}")), a.clone(), b.agent.as_deref() == Some(a.as_str()))
+                        chip(SharedString::from(format!("sched-agent-{a}")), crate::agents::human_agent(&a), b.agent.as_deref() == Some(a.as_str()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.board.agent = Some(pick.clone());
                                 cx.notify();
                             }))
                     }))
                     .when(matches!(self.form.agents, AgentList::Loading), |d| {
-                        d.child(div().text_sm().text_color(theme::text_faint()).child("Asking kagent for its agents…"))
+                        d.child(div().text_sm().text_color(theme::text_faint()).child("Loading agents…"))
                     }),
             )
             .child(field("Name", &b.name))
             .child(
                 div()
                     .flex()
-                    .gap_3()
-                    .child(div().flex_1().child(field("Schedule (cron)", &b.cron)))
-                    .child(div().w(px(220.)).child(field("Time zone", &b.time_zone))),
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_xs().text_color(theme::text_muted()).child("When"))
+                    .children(PRESETS.iter().enumerate().map(|(i, (label, cron))| {
+                        chip(("preset", i), *label, preset == Some(i)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.board.cron.update(cx, |c, cx| c.set_value(*cron, window, cx));
+                            cx.notify();
+                        }))
+                    }))
+                    .child(
+                        div()
+                            .id("schedule-advanced")
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .cursor_pointer()
+                            .hover(|st| st.underline())
+                            .child(if b.advanced { "Advanced ▾" } else { "Advanced ▸" })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.board.advanced = !this.board.advanced;
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(div().flex().flex_wrap().gap_2().children(PRESETS.iter().enumerate().map(|(i, (label, cron))| {
-                chip(("preset", i), *label, false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.board.cron.update(cx, |c, cx| c.set_value(*cron, window, cx));
-                }))
-            })))
+            .when_some(custom.filter(|_| !b.advanced), |d, cron| {
+                d.child(div().text_xs().text_color(theme::text_faint()).child(format!("Custom: {cron} (see Advanced)")))
+            })
+            .when(b.advanced, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().flex_1().child(field("Schedule (cron)", &b.cron)))
+                        .child(div().w(px(220.)).child(field("Time zone", &b.time_zone))),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -305,7 +357,7 @@ impl Fleet {
                         div()
                             .text_xs()
                             .text_color(theme::text_faint())
-                            .child("Each run is a new session you own; kagent stops a run after 15 minutes."),
+                            .child("Each run is a new conversation of yours; a run stops after 15 minutes."),
                     ),
             );
 
@@ -376,13 +428,13 @@ impl Fleet {
                     .items_center()
                     .gap_3()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(s.name.clone()))
-                    .child(div().text_xs().text_color(theme::text_muted()).child(s.agent.clone()))
+                    .child(div().text_xs().text_color(theme::text_muted()).child(crate::agents::human_agent(&s.agent)))
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_xs()
                             .text_color(if s.paused { theme::yellow() } else { theme::text_muted() })
-                            .child(format!("{} ({tz}) · {when}", s.cron)),
+                            .child(format!("{} ({tz}) · {when}", cron_label(&s.cron))),
                     ),
             )
             .child(div().text_sm().text_color(theme::text_muted()).child(crate::session::truncate(&s.prompt, 300)))
@@ -471,4 +523,18 @@ type AnyElementList = Vec<gpui::AnyElement>;
 
 fn note(text: &str) -> gpui::AnyElement {
     div().text_sm().text_color(theme::text_faint()).child(text.to_owned()).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_read_as_their_preset() {
+        assert_eq!(cron_label("0 9 * * 1-5"), "Weekdays 9:00");
+        assert_eq!(cron_label(" 0 *  * * * "), "Every hour");
+        assert_eq!(cron_label("*/5 * * * *"), "*/5 * * * *");
+        assert_eq!(preset_of("0 18 * * *"), Some(3));
+        assert_eq!(preset_of("1 2 3 4 5"), None);
+    }
 }

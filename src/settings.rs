@@ -111,12 +111,14 @@ pub struct SettingsView {
     server_url: Entity<InputState>,
     status: ServerStatus,
     claude_code_mode: bool,
+    show_test_agents: bool,
 }
 
 impl SettingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = store::load_settings();
         let claude_code_mode = settings.claude_code_mode;
+        let show_test_agents = settings.show_test_agents;
         let saved = settings.server_url;
         let server_url = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("https://botabot.example.org");
@@ -125,7 +127,7 @@ impl SettingsView {
             }
             input
         });
-        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, m365: M365Conn::Idle, _m365_task: None, server_url, status: ServerStatus::NotSignedIn, claude_code_mode };
+        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, m365: M365Conn::Idle, _m365_task: None, server_url, status: ServerStatus::NotSignedIn, claude_code_mode, show_test_agents };
         if let (Some(url), Some(_)) = (saved, auth::account()) {
             this.refresh(url, cx);
         }
@@ -422,6 +424,18 @@ impl SettingsView {
                 },
             ))
         });
+        let test_agents = self.show_test_agents;
+        let test_choices = [(false, "Off"), (true, "On")].into_iter().map(|(on, label)| {
+            chip(SharedString::from(format!("show-test-agents-{label}")), label, on == test_agents).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.show_test_agents = on;
+                    let mut settings = store::load_settings();
+                    settings.show_test_agents = on;
+                    store::save_settings(&settings);
+                    cx.notify();
+                },
+            ))
+        });
         div()
             .flex()
             .flex_col()
@@ -435,6 +449,11 @@ impl SettingsView {
                 "Work with the coding agent directly. Off: your assistant hands coding work to it and reports back.",
             ))
             .child(div().pt_2().flex().gap_2().children(modes))
+            .child(div().pt_6().font_weight(FontWeight::SEMIBOLD).child("Show test agents"))
+            .child(div().text_xs().text_color(theme::text_muted()).child(
+                "For developers: also offer the lab's probe and test agents when picking an agent.",
+            ))
+            .child(div().pt_2().flex().gap_2().children(test_choices))
     }
 
     fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
