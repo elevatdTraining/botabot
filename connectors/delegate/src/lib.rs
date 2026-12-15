@@ -21,6 +21,13 @@
 //! theirs and the target's) and marked before the task is sent. Any failure before the send: the
 //! task isn't sent.
 //!
+//! Charts a delegate showed (the coder's own `show_chart` calls) travel by reference, not as
+//! numbers in the answer: when the turn's stream showed any, its stored task is read back
+//! (`GetTask`, the person's token) and the answer gets one line per chart answered `shown`,
+//! `chart: {"conversation":"<child>","call":"<call id>"}`, at most [`MAX_CHARTS`] ([`chart_lines`]).
+//! The ids come from kagent's record, never from the model; the asking agent shows each with
+//! `show_chart`'s `ref`, and the app loads it from the child's history.
+//!
 //! Child conversations are remembered per (person, caller, parent session, target), in memory and,
 //! with `CHILDREN_STORE=kubernetes`, in ConfigMaps ([`children`]), so a restart continues them.
 //!
@@ -71,6 +78,12 @@ pub const MAX_ANSWER_CHARS: usize = 6000;
 pub const MAX_LENIENT_CHARS: usize = 32_000;
 /// What replaces each link in an answer.
 pub const LINK_REMOVED: &str = "[link removed]";
+/// The most `chart:` lines one answer carries.
+pub const MAX_CHARTS: usize = 8;
+/// The longest id in a `chart:` line (chart-spec's ref ids).
+const MAX_CHART_ID: usize = 64;
+/// How long reading a delegate's finished task back (`GetTask`) may take.
+const GET_TASK_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest session id or agent reference taken from a header.
 const MAX_HEADER_CHARS: usize = 256;
 /// The most bytes read from one delegate turn's stream.
@@ -103,6 +116,85 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const METER_TIMEOUT: Duration = Duration::from_secs(2);
 /// The waits before each retry of a child-link report meter didn't take ([`Meter::retry`]).
 const METER_RETRY: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(15)];
+
+/// A `chart:` line id: 1 to 64 of `[A-Za-z0-9_-]` (chart-spec's ref ids).
+fn is_chart_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_CHART_ID && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A kagent step part: its `data` when its part type is `kind` (`function_call` or
+/// `function_response`) and its tool is `show_chart` (any MCP prefix).
+fn show_chart_part<'a>(part: &'a Value, kind: &str) -> Option<&'a Value> {
+    let typed = part.pointer("/metadata/kagent.dev~1a2a~1part-type").and_then(Value::as_str) == Some(kind);
+    let data = part.get("data")?;
+    let name = data.get("name").and_then(Value::as_str)?;
+    (typed && name.ends_with("show_chart")).then_some(data)
+}
+
+/// The `show_chart` call ids in some step parts (calls, not results), in order, once each.
+fn chart_call_ids<'a>(parts: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for data in parts.filter_map(|p| show_chart_part(p, "function_call")) {
+        if let Some(id) = data.get("id").and_then(Value::as_str)
+            && !ids.iter().any(|i| i == id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// The charts a delegate showed in its stored task `task` (one turn, in conversation `ctx`), as
+/// the lines its answer carries: `chart: {"conversation":"<ctx>","call":"<id>"}`, one per
+/// `show_chart` call (an artifact part of type `function_call`) whose result was `shown`, in
+/// order, at most [`MAX_CHARTS`] (then a line saying how many more there were). Every id comes
+/// from kagent's record of the task, none from the model's text; a task in another conversation,
+/// or an id that isn't a plain short id, gives nothing.
+pub fn chart_lines(task: &Value, ctx: &str) -> Vec<String> {
+    if task.get("contextId").and_then(Value::as_str) != Some(ctx) || !is_chart_id(ctx) {
+        return Vec::new();
+    }
+    let parts: Vec<&Value> = task
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a.get("parts").and_then(Value::as_array).into_iter().flatten())
+        .collect();
+    let shown: BTreeSet<&str> = parts
+        .iter()
+        .filter_map(|p| show_chart_part(p, "function_response"))
+        .filter(|d| {
+            let texts: Vec<&str> = d
+                .pointer("/response/result")
+                .or_else(|| d.pointer("/response/content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect();
+            texts == ["shown"] || d.pointer("/response/result").and_then(Value::as_str) == Some("shown")
+        })
+        .filter_map(|d| d.get("id").and_then(Value::as_str))
+        .collect();
+    let ids: Vec<String> = chart_call_ids(parts.iter().copied())
+        .into_iter()
+        .filter(|id| shown.contains(id.as_str()) && is_chart_id(id))
+        .collect();
+    let mut lines: Vec<String> = ids
+        .iter()
+        .take(MAX_CHARTS)
+        // Both ids are plain `[A-Za-z0-9_-]`: nothing to escape, and this key order.
+        .map(|id| format!(r#"chart: {{"conversation":"{ctx}","call":"{id}"}}"#))
+        .collect();
+    if ids.len() > MAX_CHARTS {
+        lines.push(format!("({} more charts weren't passed on; they're in its conversation)", ids.len() - MAX_CHARTS));
+    }
+    lines
+}
+
+/// What an answer says when a delegate showed charts that couldn't be read back from kagent.
+pub const CHARTS_UNREAD: &str = "(it showed charts that couldn't be passed on; they're in its conversation)";
 
 /// Unicode format characters (General_Category Cf): invisible, so text could read as something it
 /// isn't. The app's confirmation cards drop the same set (src/backend/confirm.rs).
@@ -620,12 +712,17 @@ struct Turn {
     events: usize,
     /// The child this turn runs in was given or has been reported to meter.
     child_reported: bool,
+    /// The `show_chart` call ids the stream showed (read back from the stored task at the end).
+    chart_calls: Vec<String>,
 }
 
 /// How one delegate turn went.
 struct TurnOutcome {
     end: TurnEnd,
     context_id: Option<String>,
+    task_id: Option<String>,
+    /// The stream showed `show_chart` calls.
+    charted: bool,
     /// The agent reported anything (a turn refused up front reported nothing).
     progressed: bool,
 }
@@ -698,6 +795,24 @@ impl Turn {
                 s.state = Some(state);
             }
         };
+        let artifact_parts: Vec<&Value> = match kind {
+            "task" => inner
+                .get("artifacts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|a| a.get("parts").and_then(Value::as_array).into_iter().flatten())
+                .collect(),
+            "artifact-update" => {
+                inner.pointer("/artifact/parts").and_then(Value::as_array).into_iter().flatten().collect()
+            }
+            _ => Vec::new(),
+        };
+        for id in chart_call_ids(artifact_parts.into_iter()) {
+            if !self.chart_calls.contains(&id) {
+                self.chart_calls.push(id);
+            }
+        }
         match kind {
             "task" => {
                 status(self, inner.get("status"));
@@ -1082,6 +1197,7 @@ impl Delegate {
             turn = self.turn(c, target, &args.task, context.clone()).await;
         }
         let context_id = turn.context_id.clone();
+        let (task_id, charted) = (turn.task_id.clone(), turn.charted);
         let log_end = |outcome: &str, answer_chars: usize| {
             log::info!(
                 "ask_agent caller={} target={target} session={} context={} new_context={} parent_tainted={parent_tainted} outcome={outcome} task_chars={task_chars} answer_chars={answer_chars} ms={}",
@@ -1153,7 +1269,33 @@ impl Delegate {
                 Some(ctx),
             ));
         }
-        let (answer, links_removed, truncated) = scrub_with(&text, limits);
+        let (mut answer, links_removed, truncated) = scrub_with(&text, limits);
+        // Charts it showed this turn, by reference: ids from its stored task, after the scrub so
+        // no cap or link rule cuts them (they are short plain ids).
+        if charted && !needs_input {
+            let read = match &task_id {
+                Some(id) => self.get_task(target, &c.token, id).await,
+                None => Err("no task id".into()),
+            };
+            let note = match read {
+                Ok(task) => {
+                    let lines = chart_lines(&task, &ctx);
+                    log::info!(
+                        "ask_agent target={target} context={ctx} charts={}",
+                        lines.iter().filter(|l| l.starts_with("chart: ")).count()
+                    );
+                    lines.join("\n")
+                }
+                Err(why) => {
+                    log::warn!("ask_agent target={target} context={ctx} charts unread: {why}");
+                    CHARTS_UNREAD.to_string()
+                }
+            };
+            if !note.is_empty() {
+                answer.push_str("\n\n");
+                answer.push_str(&note);
+            }
+        }
         log_end(if needs_input { "needs-input" } else { "completed" }, answer.chars().count());
         Ok(Answer {
             agent: target.to_string(),
@@ -1414,7 +1556,13 @@ impl Delegate {
             Ok(r) => turn.end(r, false),
             Err(_) => turn.end(Ok(()), true),
         };
-        TurnOutcome { end, context_id: turn.context_id, progressed: turn.events > 0 }
+        TurnOutcome {
+            end,
+            context_id: turn.context_id,
+            task_id: turn.task_id,
+            charted: !turn.chart_calls.is_empty(),
+            progressed: turn.events > 0,
+        }
     }
 
     async fn stream(&self, c: &Caller, target: &str, body: &Value, turn: &mut Turn) -> Result<(), String> {
@@ -1525,6 +1673,48 @@ impl Delegate {
         }
     }
 
+    /// A finished task as kagent stored it (`GetTask`, the person's token): the source of its
+    /// `chart:` lines.
+    async fn get_task(&self, target: &str, token: &Secret, task_id: &str) -> Result<Value, String> {
+        let url = format!("{}/agents/{target}", self.config.kagent_url);
+        let auth = token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
+        let body = json!({"jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": "GetTask", "params": {"id": task_id, "historyLength": 0}});
+        let started = Instant::now();
+        let sent = self
+            .client
+            .post(&url)
+            .timeout(GET_TASK_TIMEOUT)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header("A2A-Version", "1.0")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&body)
+            .send()
+            .await;
+        let status = sent.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
+        log::info!(
+            "upstream connector=delegate-mcp method=GetTask path=/agents/{target} status={status} latency_ms={}",
+            started.elapsed().as_millis()
+        );
+        let mut resp = sent.map_err(|_| "could not reach kagent".to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("kagent returned {}", resp.status().as_u16()));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| "kagent's reply broke off".to_string())? {
+            buf.extend_from_slice(&chunk);
+            if buf.len() > MAX_STREAM_BYTES {
+                return Err("the task is too large to read".into());
+            }
+        }
+        let reply: Value = serde_json::from_slice(&buf).map_err(|_| "kagent's reply isn't JSON".to_string())?;
+        if let Some(err) = reply.get("error") {
+            return Err(format!("A2A error {}", err.get("code").and_then(Value::as_i64).unwrap_or_default()));
+        }
+        // A2A 1.0 answers the Task itself; some servers wrap it as {"task": ...}.
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
+        Ok(result.get("task").cloned().unwrap_or(result))
+    }
+
     fn event(turn: &mut Turn, data: &str) -> Result<(), String> {
         let envelope: Value =
             serde_json::from_str(data).map_err(|_| "the agent sent an unreadable event".to_string())?;
@@ -1559,6 +1749,54 @@ impl Delegate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chart_task(ctx: &str, calls: &[(&str, &str, &str)]) -> Value {
+        // (id, part type, result text or "" for the call itself)
+        let parts: Vec<Value> = calls
+            .iter()
+            .map(|(id, kind, text)| {
+                let data = if text.is_empty() {
+                    json!({"id": id, "name": "mcp__charts__show_chart", "args": {"type": "line"}})
+                } else {
+                    json!({"id": id, "name": "mcp__charts__show_chart", "response": {"result": [{"type": "text", "text": text}]}})
+                };
+                json!({"parts": [{"data": data, "metadata": {"kagent.dev/a2a/part-type": kind}}]})
+            })
+            .collect();
+        json!({"id": "t1", "contextId": ctx, "artifacts": parts})
+    }
+
+    #[test]
+    fn chart_lines_take_shown_calls_from_the_stored_task() {
+        let task = chart_task(
+            "ctx-1",
+            &[
+                ("a", "function_call", ""),
+                ("a", "function_response", "shown"),
+                ("b", "function_call", ""),
+                ("b", "function_response", "invalid: title: empty"),
+                ("c d", "function_call", ""),
+                ("c d", "function_response", "shown"),
+                // A result with no call, and a call typed as something else.
+                ("e", "function_response", "shown"),
+                ("f", "text", ""),
+                ("f", "function_response", "shown"),
+            ],
+        );
+        assert_eq!(chart_lines(&task, "ctx-1"), vec![r#"chart: {"conversation":"ctx-1","call":"a"}"#.to_string()]);
+        // Another conversation's task, or a conversation id that isn't plain: nothing.
+        assert!(chart_lines(&task, "ctx-2").is_empty());
+        assert!(
+            chart_lines(
+                &chart_task("../x", &[("a", "function_call", ""), ("a", "function_response", "shown")]),
+                "../x"
+            )
+            .is_empty()
+        );
+        // Calls in the task's history (the prompt) are not its steps.
+        let history = json!({"contextId": "ctx-1", "history": [{"parts": task["artifacts"][0]["parts"].clone()}]});
+        assert!(chart_lines(&history, "ctx-1").is_empty());
+    }
 
     #[test]
     fn scrub_removes_links() {

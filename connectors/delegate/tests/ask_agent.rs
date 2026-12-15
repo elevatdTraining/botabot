@@ -43,6 +43,10 @@ enum Reply {
     Long(&'static str, String),
     /// A task naming its context, then an event that isn't JSON: the stream breaks.
     Garbled(&'static str),
+    /// A turn that shows `n` charts (`show_chart` calls answered "shown", ids `toolu_0`...), one
+    /// refused chart (`toolu_bad`, "invalid: ..."), one other tool call, then a text answer and
+    /// COMPLETED. The task, with those steps as artifacts, is stored for `GetTask`.
+    Charted(&'static str, usize),
 }
 
 /// One A2A request the fake kagent saw: path, Authorization, A2A-Version, JSON body, and whether
@@ -69,6 +73,47 @@ struct Kagent {
     tools: Arc<Mutex<Vec<(String, Value, String)>>>,
     /// `create_session` fails.
     create_fails: Arc<std::sync::atomic::AtomicBool>,
+    /// Stored tasks, by id, for `GetTask`.
+    tasks: Arc<Mutex<BTreeMap<String, Value>>>,
+    /// The `GetTask` requests seen: (path, Authorization, task id).
+    gets: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// `GetTask` fails (HTTP 500).
+    get_fails: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A stored kagent step: one artifact with one data part (a tool call or its result).
+fn step(data: Value, kind: &str) -> Value {
+    json!({"artifactId": uuid::Uuid::new_v4().to_string(), "parts": [{"data": data, "metadata": {"kagent.dev/a2a/part-type": kind}}]})
+}
+
+/// The steps of a turn that showed `n` charts (see [`Reply::Charted`]).
+fn chart_steps(n: usize) -> Vec<Value> {
+    let chart =
+        json!({"type": "line", "title": "T", "x": {"kind": "number"}, "series": [{"name": "a", "points": [[1, 2]]}]});
+    let shown = |id: &str, text: &str| {
+        step(
+            json!({"id": id, "name": "mcp__charts__show_chart", "response": {"result": [{"type": "text", "text": text}]}}),
+            "function_response",
+        )
+    };
+    let mut steps = vec![
+        step(
+            json!({"id": "toolu_poly", "name": "mcp__polygon__polygon_daily_bars", "args": {"ticker": "SPY"}}),
+            "function_call",
+        ),
+        step(
+            json!({"id": "toolu_poly", "name": "mcp__polygon__polygon_daily_bars", "response": {"result": [{"type": "text", "text": "shown"}]}}),
+            "function_response",
+        ),
+        step(json!({"id": "toolu_bad", "name": "mcp__charts__show_chart", "args": {"type": "pie"}}), "function_call"),
+        shown("toolu_bad", "invalid: title: missing"),
+    ];
+    for i in 0..n {
+        let id = format!("toolu_{i}");
+        steps.push(step(json!({"id": id, "name": "mcp__charts__show_chart", "args": chart}), "function_call"));
+        steps.push(shown(&id, "shown"));
+    }
+    steps
 }
 
 fn sse(events: Vec<Value>) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
@@ -88,6 +133,18 @@ async fn fake_kagent(kagent: Kagent) -> String {
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if path == "/mcp" {
             return kagent_tool(&k, &body, &auth);
+        }
+        if body["method"] == "GetTask" {
+            let id = body.pointer("/params/id").and_then(Value::as_str).unwrap_or("").to_string();
+            k.gets.lock().unwrap().push((path, auth, id.clone()));
+            if k.get_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+            }
+            let reply = match k.tasks.lock().unwrap().get(&id) {
+                Some(task) => json!({"jsonrpc": "2.0", "id": "1", "result": task}),
+                None => json!({"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": "task not found"}}),
+            };
+            return ([("content-type", "application/json")], reply.to_string()).into_response();
         }
         let sent_in = body.pointer("/params/message/contextId").and_then(Value::as_str).map(str::to_string);
         let tainted = sent_in.as_ref().is_some_and(|c| k.tainted.lock().unwrap().contains(c));
@@ -149,6 +206,21 @@ async fn fake_kagent(kagent: Kagent) -> String {
                     Ok(Bytes::from("data: {not json\n\n")),
                 ];
                 Body::from_stream(futures::stream::iter(events))
+            }
+            Reply::Charted(fresh, n) => {
+                let ctx = ctx(fresh);
+                let steps = chart_steps(n);
+                k.tasks.lock().unwrap().insert(
+                    "t1".into(),
+                    json!({"id": "t1", "contextId": ctx, "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": steps}),
+                );
+                let mut events = vec![task(&ctx, "TASK_STATE_WORKING")];
+                for a in &steps {
+                    events.push(json!({"artifactUpdate": {"taskId": "t1", "contextId": ctx, "artifact": a}}));
+                }
+                events.push(json!({"artifactUpdate": {"taskId": "t1", "contextId": ctx, "artifact": {"artifactId": "a1", "parts": [{"text": "Made the charts."}]}}}));
+                events.push(status(&ctx, "TASK_STATE_COMPLETED"));
+                Body::from_stream(sse(events))
             }
             Reply::NotFound => return (StatusCode::NOT_FOUND, "no such session").into_response(),
             Reply::Ask(fresh) => {
@@ -1458,4 +1530,57 @@ fn config_meter() {
     assert!(Config::meter_from(Some("http://meter.meter:9102".into()), None).is_err(), "a URL needs the token");
     assert!(Config::meter_from(Some("ftp://meter".into()), Some("t".into())).is_err());
     assert!(Config::meter_from(Some("http://m?x=1".into()), Some("t".into())).is_err());
+}
+
+// --- charts the coder showed: passed on as `chart:` lines, from the stored task ---
+
+#[tokio::test]
+async fn charts_the_coder_showed_are_passed_on_by_reference() {
+    let e = env().await;
+    e.script(&[Reply::Charted("ctx-c", 2)]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    assert_eq!(v["context_id"], "ctx-c", "{v}");
+    assert_eq!(
+        v["answer"],
+        "Made the charts.\n\nchart: {\"conversation\":\"ctx-c\",\"call\":\"toolu_0\"}\nchart: {\"conversation\":\"ctx-c\",\"call\":\"toolu_1\"}",
+        "only the calls answered \"shown\", ids as kagent stored them: {v}"
+    );
+    // Read from the stored task (this turn's, by its id), as the person.
+    let gets = e.kagent.gets.lock().unwrap().clone();
+    assert_eq!(
+        gets,
+        vec![("/agents/kagent/coder".to_string(), "Bearer tok-person-secret".to_string(), "t1".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn at_most_eight_charts_are_passed_on() {
+    let e = env().await;
+    e.script(&[Reply::Charted("ctx-c", 10)]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart everything").await;
+    let answer = v["answer"].as_str().unwrap();
+    let lines: Vec<&str> = answer.lines().filter(|l| l.starts_with("chart: ")).collect();
+    assert_eq!(lines.len(), 8, "{answer}");
+    assert_eq!(lines[7], r#"chart: {"conversation":"ctx-c","call":"toolu_7"}"#);
+    assert!(answer.ends_with("(2 more charts weren't passed on; they're in its conversation)"), "{answer}");
+}
+
+#[tokio::test]
+async fn no_chart_no_lookup() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-1", "no charts here")]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "hi").await;
+    assert_eq!(v["answer"], "no charts here");
+    assert!(e.kagent.gets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn charts_that_cant_be_read_back_are_said() {
+    let e = env().await;
+    e.kagent.get_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.script(&[Reply::Charted("ctx-c", 1)]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    let answer = v["answer"].as_str().unwrap();
+    assert!(!answer.contains("chart: {"), "{answer}");
+    assert!(answer.ends_with("(it showed charts that couldn't be passed on; they're in its conversation)"), "{answer}");
 }
