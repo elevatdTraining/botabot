@@ -76,6 +76,28 @@ pub struct Step {
     pub agent: Option<String>,
     /// The connected account the step used ([`account`]).
     pub account: Option<&'static str>,
+    /// A `show_chart` call: the chart it draws in place of the step row.
+    pub chart: Option<ChartSlot>,
+}
+
+/// A `show_chart` step's chart, shared (a transcript is rebuilt from it on every render). Two
+/// slots are equal when they're the same chart.
+#[derive(Clone, Debug)]
+pub struct ChartSlot(pub std::sync::Arc<crate::chart_view::ChartStep>);
+
+impl PartialEq for ChartSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ChartSlot {}
+
+impl std::ops::Deref for ChartSlot {
+    type Target = crate::chart_view::ChartStep;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// A tool step as the transcript shows it (see [`tool_display`]).
@@ -87,7 +109,8 @@ pub fn tool_entry(id: String, name: &str, input: &Value) -> Entry {
         .then(|| input.get("agent").and_then(Value::as_str).map(|a| truncate(a.trim(), 80)))
         .flatten()
         .filter(|a| !a.is_empty());
-    let step = Step { child_agent, child: None, activity, agent, account: account(name, input) };
+    let chart = crate::chart_view::is_show_chart(name).then(|| ChartSlot(std::sync::Arc::new(crate::chart_view::model(input))));
+    let step = Step { child_agent, child: None, activity, agent, account: account(name, input), chart };
     Entry::Tool { id, name: title, summary, result: None, step }
 }
 
@@ -931,6 +954,7 @@ pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
         "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" => "Checking Linear",
         "save_issue" | "save_comment" => "Updating Linear",
         t if t.starts_with("polygon_") => "Looking up market data",
+        t if crate::chart_view::is_show_chart(t) => "Showing a chart",
         "Read" => "Reading a file",
         "Edit" | "Write" | "MultiEdit" => "Editing a file",
         "Grep" | "Glob" => "Searching files",
@@ -958,6 +982,11 @@ pub fn tool_display(name: &str, input: &Value) -> (String, String) {
     if let Some(task) = tool_label(name, input) {
         let title = activity(name, input).unwrap_or("Checking with another agent");
         return (title.to_owned(), task);
+    }
+    if crate::chart_view::is_show_chart(name) {
+        // The chart's own title; the arguments are the chart, not a line of text.
+        let title = input.get("title").and_then(Value::as_str).map(chart_spec::sanitize).unwrap_or_default();
+        return ("Showing a chart".to_owned(), truncate(&title, 80));
     }
     if legacy_coder(name, input) {
         let task = input.get("description").or_else(|| input.get("prompt")).and_then(Value::as_str).unwrap_or_default();
@@ -1079,6 +1108,22 @@ mod tests {
         let mut e = tool_entry("t".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
         settle_tool(&mut e, false, json!({"answer": "x", "context_id": "c"}).to_string());
         assert!(matches!(&e, Entry::Tool { name, step, .. } if name == "Reading your email" && step.child.is_none()));
+    }
+
+    #[test]
+    fn show_chart_is_a_chart_step() {
+        let args = json!({"type":"bar","title":"Quarterly return\u{200b}","x":{"kind":"category"},"y":{"format":"percent"},
+            "series":[{"name":"MDY","points":[["Q1",0.031]]}]});
+        for name in ["mcp__charts__show_chart", "charts_show_chart", "show_chart"] {
+            let Entry::Tool { name: title, summary, step, .. } = tool_entry("t".into(), name, &args) else { panic!() };
+            assert_eq!((title.as_str(), summary.as_str(), step.activity), ("Showing a chart", "Quarterly return", Some("Showing a chart")));
+            assert!(matches!(step.chart.as_deref(), Some(crate::chart_view::ChartStep::Drawn(_))), "{name}");
+            assert_eq!(step.account, None);
+        }
+        let Entry::Tool { step, .. } = tool_entry("t".into(), "show_chart", &json!({"title": 5})) else { panic!() };
+        assert!(matches!(step.chart.as_deref(), Some(crate::chart_view::ChartStep::Fallback(_))));
+        let Entry::Tool { step, .. } = tool_entry("t".into(), "Bash", &json!({"command": "ls"})) else { panic!() };
+        assert!(step.chart.is_none());
     }
 
     #[test]

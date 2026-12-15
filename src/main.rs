@@ -5,6 +5,7 @@ mod agents;
 mod auth;
 mod backend;
 mod catchup;
+mod chart_view;
 mod commands;
 mod fleet;
 mod history;

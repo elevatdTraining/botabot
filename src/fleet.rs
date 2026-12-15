@@ -335,6 +335,9 @@ impl Fleet {
         for config in saved {
             fleet.add_session(config, cx);
         }
+        if std::env::var("BOTABOT_CHART_DEMO").as_deref() == Ok("1") {
+            fleet.add_chart_demo(cx);
+        }
         fleet.refresh_past(cx);
         fleet.load_stars(None, cx);
         if fleet.sessions.is_empty() {
@@ -480,6 +483,7 @@ impl Fleet {
             read_only: false,
             manual_name: false,
             auto_named: false,
+            demo: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -709,6 +713,7 @@ impl Fleet {
             read_only: false,
             manual_name: false,
             auto_named: false,
+            demo: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -718,7 +723,31 @@ impl Fleet {
 
     fn save(&self, cx: &App) {
         let configs: Vec<SessionConfig> = self.sessions.iter().map(|s| s.read(cx).config.clone()).collect();
-        store::save(&configs);
+        store::save(&saved_configs(configs));
+    }
+
+    /// The chart demo (`BOTABOT_CHART_DEMO=1`): a local, read-only conversation with one
+    /// `show_chart` step per chart type, made-up data. Never saved; nothing is sent anywhere.
+    fn add_chart_demo(&mut self, cx: &mut Context<Self>) {
+        let config = SessionConfig {
+            name: "Chart demo".into(),
+            backend: BackendKind::Kagent,
+            read_only: true,
+            manual_name: true,
+            demo: true,
+            ..Default::default()
+        };
+        let session = self.add_session(config, cx);
+        session.update(cx, |s, cx| {
+            s.transcript.push(Entry::Notice("Demo data: these charts are drawn from made-up values, not from an agent.".into()));
+            for (i, args) in crate::chart_view::demo_steps().iter().enumerate() {
+                let mut entry = crate::session::tool_entry(format!("demo-{i}"), "mcp__charts__show_chart", args);
+                crate::session::settle_tool(&mut entry, false, "shown".into());
+                s.transcript.push(entry);
+            }
+            s.times = vec![SystemTime::now(); s.transcript.len()];
+            cx.notify();
+        });
     }
 
     fn current(&self) -> Option<&Entity<Session>> {
@@ -1031,6 +1060,7 @@ impl Fleet {
             // A name typed here is the person's own.
             manual_name: !text(&f.name, cx).is_empty(),
             auto_named: false,
+            demo: false,
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -1901,6 +1931,7 @@ impl Fleet {
         let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
         let read_only = s.config.read_only;
+        let demo = s.config.demo;
         // Model, id and usage are in the conversation's Info, not here.
         let shown = row_status(s.status);
         let star = self.selected.filter(|&sel| self.star_ctx(sel, cx).is_some()).map(|sel| (sel, self.is_starred(sel, cx)));
@@ -2154,7 +2185,11 @@ impl Fleet {
                 .pt_2()
                 .text_sm()
                 .text_color(theme::text_muted())
-                .child("Read-only: this is the work another agent did for your assistant. To change anything, ask your assistant.")
+                .child(if demo {
+                    "Chart demo: made-up data, shown here only (BOTABOT_CHART_DEMO=1). It isn't saved and nothing is sent."
+                } else {
+                    "Read-only: this is the work another agent did for your assistant. To change anything, ask your assistant."
+                })
         } else {
             div()
                 .px_5()
@@ -2184,6 +2219,11 @@ impl Fleet {
             .children(m365)
             .child(composer)
     }
+}
+
+/// What fleet.json keeps: every conversation but the chart demo.
+fn saved_configs(configs: Vec<SessionConfig>) -> Vec<SessionConfig> {
+    configs.into_iter().filter(|c| !c.demo).collect()
 }
 
 /// Most of a tool result the card shows; Claude's own transcript has the rest.
@@ -2244,6 +2284,8 @@ fn render_entry(
             .child(text_view("text", text))
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
+        // A chart is drawn in place of its step row.
+        Entry::Tool { step: crate::session::Step { chart: Some(chart), .. }, .. } => crate::chart_view::render(&id, &chart.0, window, cx),
         Entry::Tool { name, summary, result, step, .. } => {
             let live = session.status == Status::Working;
             // The link to the coder's own conversation, opened read-only with this session's kagent.
@@ -2648,6 +2690,7 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
         read_only: false,
         manual_name: false,
         auto_named: false,
+        demo: false,
     })
 }
 
@@ -2723,6 +2766,16 @@ fn shortcut_label(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chart_demo_is_never_saved() {
+        let demo = SessionConfig { name: "Chart demo".into(), read_only: true, demo: true, ..Default::default() };
+        let kept = saved_configs(vec![SessionConfig { name: "a".into(), ..Default::default() }, demo.clone()]);
+        assert_eq!(kept.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        // And the flag itself never reaches the file.
+        let json = serde_json::to_value(&demo).unwrap();
+        assert!(json.get("demo").is_none(), "{json}");
+    }
 
     #[test]
     fn quick_config_starts_the_default_agent_on_the_last_controller() {

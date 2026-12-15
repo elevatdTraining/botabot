@@ -1289,6 +1289,94 @@ mod tests {
         assert_eq!(entries.len(), 5);
     }
 
+    /// A `show_chart` call, live (streamed) and replayed from history, becomes a chart step;
+    /// one whose arguments kagent kept cut off becomes the fallback.
+    #[test]
+    fn show_chart_steps_live_and_from_history() {
+        use crate::chart_view::ChartStep;
+        use crate::session::Entry;
+        let chart = r#"{"type":"line","title":"MDY vs SPY","subtitle":"rebased to 100 on 1 Oct","x":{"kind":"date"},
+            "series":[{"name":"MDY","points":[["2026-10-01",100],["2026-10-02",100.8]]},{"name":"SPY","points":[["2026-10-01",100],["2026-10-02",100.4]]}]}"#;
+        let chart_of = |e: &Entry| match e {
+            Entry::Tool { name, step, .. } => (name.clone(), step.chart.as_ref().map(|c| (*c.0).clone())),
+            other => panic!("not a step: {:?}", std::mem::discriminant(other)),
+        };
+
+        // Live: the stream's function_call part.
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut seen = HashSet::new();
+        let raw = format!(r#"{{"statusUpdate":{{"taskId":"t1","contextId":"c1","status":{{"state":"TASK_STATE_WORKING",
+            "message":{{"role":"ROLE_AGENT","parts":[{{"data":{{"id":"f1","name":"charts_show_chart","args":{chart}}},
+              "metadata":{{"kagent.dev/a2a/part-type":"function_call"}}}}]}}}}}}}}"#);
+        let evs = translate(&from_v1(&serde_json::from_str(&raw).unwrap()), &shared, &mut seen, true);
+        let entries = crate::history::entries_from_events(evs, 100);
+        let (name, step) = chart_of(entries.iter().find(|e| matches!(e, Entry::Tool { .. })).unwrap());
+        assert_eq!(name, "Showing a chart");
+        let Some(ChartStep::Drawn(d)) = step else { panic!("{step:?}") };
+        assert_eq!(d.subtitle.as_deref(), Some("rebased to 100 on 1 Oct"));
+        assert_eq!(d.series, ["MDY", "SPY"]);
+
+        // History: the call and its result as artifacts; a second call kagent kept cut off.
+        let cut = &chart[..chart.len() / 2];
+        let tasks: Vec<Value> = vec![json!({"id":"t1","contextId":"c","status":{"state":"TASK_STATE_COMPLETED","timestamp":"2026-12-15T10:00:00Z"},
+            "history":[{"role":"ROLE_USER","parts":[{"text":"chart it"}]}],
+            "artifacts":[
+              {"artifactId":"a1","parts":[{"data":{"id":"f1","name":"mcp__charts__show_chart","args":serde_json::from_str::<Value>(chart).unwrap()},
+                "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]},
+              {"artifactId":"a2","parts":[{"data":{"id":"f1","name":"mcp__charts__show_chart","response":{"content":[{"type":"text","text":"shown"}]}},
+                "metadata":{"kagent.dev/a2a/part-type":"function_response"}}]},
+              {"artifactId":"a3","parts":[{"data":{"id":"f2","name":"mcp__charts__show_chart","args":cut},
+                "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]}
+            ]})];
+        let entries = crate::history::entries_from_events(replay_tasks(tasks), 100);
+        let steps: Vec<&Entry> = entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).collect();
+        assert_eq!(steps.len(), 2);
+        assert!(matches!(steps[0], Entry::Tool { result: Some((false, r)), .. } if r == "shown"));
+        let (name, step) = chart_of(steps[0]);
+        assert_eq!(name, "Showing a chart");
+        assert!(matches!(step, Some(ChartStep::Drawn(_))), "{step:?}");
+        let (_, step) = chart_of(steps[1]);
+        assert!(matches!(step, Some(ChartStep::Fallback(_))), "{step:?}");
+    }
+
+    /// Against the lab (`BOTABOT_LIVE_KAGENT=http://host:8083 cargo test --features runtime-shaders
+    /// -- --ignored live_show_chart --nocapture`): loads the assistant conversation with a
+    /// `show_chart` call (`BOTABOT_LIVE_CONTEXT`, or the newest that has one) and builds its chart.
+    #[test]
+    #[ignore]
+    fn live_show_chart() {
+        let url = std::env::var("BOTABOT_LIVE_KAGENT").expect("BOTABOT_LIVE_KAGENT");
+        let agent = std::env::var("BOTABOT_LIVE_AGENT").unwrap_or_else(|_| "kagent/assistant".into());
+        let contexts = match std::env::var("BOTABOT_LIVE_CONTEXT") {
+            Ok(c) => vec![c],
+            Err(_) => list_sessions(&url, &agent).unwrap().into_iter().take(30).map(|s| s.id).collect(),
+        };
+        for context in contexts {
+            let config = SessionConfig { kagent_url: url.clone(), kagent_agent: agent.clone(), resume: Some(context.clone()), ..Default::default() };
+            let Ok(events) = load_history(&config) else { continue };
+            let charts: Vec<_> = events
+                .into_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::ToolUse { name, input, .. } if crate::chart_view::is_show_chart(&name) => Some(crate::chart_view::model(&input)),
+                    _ => None,
+                })
+                .collect();
+            if charts.is_empty() {
+                continue;
+            }
+            println!("context {context}: {} show_chart call(s)", charts.len());
+            for c in &charts {
+                match c {
+                    crate::chart_view::ChartStep::Drawn(d) => println!("  drawn {:?} · {} series · {:?}", d.title, d.series.len(), d.subtitle),
+                    crate::chart_view::ChartStep::Fallback(f) => println!("  fallback {:?}: {:?}", f.title, f.reasons),
+                }
+            }
+            assert!(charts.iter().any(|c| matches!(c, crate::chart_view::ChartStep::Drawn(_))));
+            return;
+        }
+        panic!("no conversation of {agent} has a show_chart call");
+    }
+
     /// A turn that ended during a handoff leaves the coding agent's card open; the next turn's
     /// tool calls are still shown. A prompt sent with a catch-up shows as what the person typed.
     #[test]
