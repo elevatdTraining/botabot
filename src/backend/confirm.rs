@@ -1,6 +1,8 @@
 //! Confirmations the lab's ms-broker asks of you: once an agent has read untrusted content (your
 //! mail, say), an outbound step it then wants to take (a push, a pull request) waits for you to
 //! say yes. The app polls the pending list and shows each in its conversation, with Allow and Deny.
+//! When the assistant asks first (`request_approval`, D2), the broker lists the calls it plans as
+//! one batch: one card, every call on its own line, one Allow and one Deny for them all.
 
 use std::collections::HashSet;
 
@@ -10,7 +12,7 @@ use serde_json::{Value, json};
 use super::kagent::{agent, base_url, bearer, explain_status, with_auth};
 
 /// A step an agent of yours wants to take that waits for your yes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pending {
     pub id: String,
     /// The kagent session (A2A context id) that asked.
@@ -19,21 +21,90 @@ pub struct Pending {
     pub tool: String,
     pub summary: String,
     pub created_at: String,
+    /// The batch it belongs to, when the assistant asked first.
+    pub batch: Option<String>,
+    /// The batch's reason, in the assistant's words.
+    pub reason: String,
+    /// The assistant's `request_approval` call is waiting for the answer right now.
+    pub waiting: bool,
+}
+
+/// One line (the text comes, in the end, from an agent that read untrusted content, so line
+/// breaks and control characters can't draw text that looks like the app's own), at most `max`
+/// characters and an ellipsis.
+fn one_line(raw: &str, max: usize) -> String {
+    let line = raw.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut cut: String = line.chars().take(max).collect();
+    cut.push('…');
+    cut
 }
 
 impl Pending {
-    /// The card's text: one line (tool and summary come, in the end, from an agent that read
-    /// untrusted content, so line breaks and control characters can't draw text that looks like
-    /// the app's own), at most PROMPT_MAX characters.
+    /// The card's text: one line, at most PROMPT_MAX characters.
     pub fn prompt(&self) -> String {
-        let raw = format!("The assistant wants to {}: {}", self.tool, self.summary);
-        let line = raw.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-        if line.chars().count() <= PROMPT_MAX {
-            return line;
+        one_line(&format!("The assistant wants to {}: {}", self.tool, self.summary), PROMPT_MAX)
+    }
+}
+
+/// What one card shows: a held step on its own, or every call of a batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub batch: Option<String>,
+    pub session: String,
+    pub entries: Vec<Pending>,
+}
+
+impl Card {
+    /// A held step: as before. A batch: "The assistant wants to <tool> <n> times: <reason>", each
+    /// tool counted in order of first appearance. One line, at most PROMPT_MAX characters.
+    pub fn title(&self) -> String {
+        let Some(first) = self.entries.first() else { return String::new() };
+        if self.batch.is_none() {
+            return first.prompt();
         }
-        let mut cut: String = line.chars().take(PROMPT_MAX).collect();
-        cut.push('…');
-        cut
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for e in &self.entries {
+            match counts.iter_mut().find(|(t, _)| *t == e.tool) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((&e.tool, 1)),
+            }
+        }
+        let what = counts
+            .iter()
+            .map(|(t, n)| if *n == 1 { format!("{t} once") } else { format!("{t} {n} times") })
+            .collect::<Vec<_>>()
+            .join(", ");
+        one_line(&format!("The assistant wants to {what}: {}", first.reason), PROMPT_MAX)
+    }
+
+    /// A batch's calls, one line each (at most LINE_MAX characters), at most MAX_LINES of them and
+    /// then how many more. Nothing for a held step (its title says it all).
+    pub fn lines(&self) -> Vec<String> {
+        if self.batch.is_none() {
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = self.entries.iter().take(MAX_LINES).map(|e| one_line(&e.summary, LINE_MAX)).collect();
+        if self.entries.len() > MAX_LINES {
+            lines.push(format!("+{} more calls", self.entries.len() - MAX_LINES));
+        }
+        lines
+    }
+
+    /// The assistant's request_approval call is waiting on this card.
+    pub fn waiting(&self) -> bool {
+        self.batch.is_some() && self.entries.iter().any(|e| e.waiting)
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        self.entries.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    /// What identifies the card: the batch, or the held step's id.
+    pub fn key(&self) -> &str {
+        self.batch.as_deref().or(self.entries.first().map(|e| e.id.as_str())).unwrap_or_default()
     }
 }
 
@@ -48,9 +119,11 @@ pub struct Nudges {
 }
 
 impl Nudges {
-    /// A step of `session` was answered; `others` of its steps still wait. True: send now.
-    pub fn answered(&mut self, session: &str, allow: bool, others: usize, turn_running: bool) -> bool {
-        if allow {
+    /// A step (or batch) of `session` was answered; `others` of its cards still wait. True: send
+    /// now. `delivered`: the assistant's request_approval call was waiting and got the answer, so
+    /// the turn goes on by itself and this answer never calls for the message.
+    pub fn answered(&mut self, session: &str, allow: bool, others: usize, turn_running: bool, delivered: bool) -> bool {
+        if allow && !delivered {
             self.allowed.insert(session.to_owned());
         }
         if others > 0 || !self.allowed.remove(session) {
@@ -71,16 +144,37 @@ impl Nudges {
 
 /// The longest a confirmation card's text gets.
 pub const PROMPT_MAX: usize = 300;
+/// The longest one call's line on a batch card gets.
+pub const LINE_MAX: usize = 200;
+/// The most calls a batch card lists.
+pub const MAX_LINES: usize = 10;
 
 /// The message sent to the session after Allow, so the agent goes on.
 pub const CONFIRMED: &str = "Confirmed: go ahead";
 
-/// The step a conversation shows (its oldest; answering it reveals the next), and how many more
-/// of its steps are waiting. `sessions` are the conversation's kagent context ids.
-pub fn first_for<'a>(pending: &'a [Pending], sessions: &[String]) -> (Option<&'a Pending>, usize) {
-    let mine: Vec<&Pending> = pending.iter().filter(|p| sessions.contains(&p.session)).collect();
-    let first = mine.iter().copied().min_by(|a, b| a.created_at.cmp(&b.created_at));
-    (first, mine.len().saturating_sub(1))
+/// The cards for `pending`: each batch's calls together (in the broker's order), each held step
+/// alone.
+pub fn cards(pending: &[Pending]) -> Vec<Card> {
+    let mut cards: Vec<Card> = Vec::new();
+    for p in pending {
+        if let Some(b) = &p.batch
+            && let Some(card) = cards.iter_mut().find(|c| c.batch.as_ref() == Some(b) && c.session == p.session)
+        {
+            card.entries.push(p.clone());
+            continue;
+        }
+        cards.push(Card { batch: p.batch.clone(), session: p.session.clone(), entries: vec![p.clone()] });
+    }
+    cards
+}
+
+/// The card a conversation shows (its oldest; answering it reveals the next), and how many more
+/// of its cards are waiting. `sessions` are the conversation's kagent context ids.
+pub fn first_for(pending: &[Pending], sessions: &[String]) -> (Option<Card>, usize) {
+    let mine: Vec<Card> = cards(pending).into_iter().filter(|c| sessions.contains(&c.session)).collect();
+    let more = mine.len().saturating_sub(1);
+    let first = mine.into_iter().min_by(|a, b| a.entries[0].created_at.cmp(&b.entries[0].created_at));
+    (first, more)
 }
 
 pub fn parse_pending(v: &Value) -> Vec<Pending> {
@@ -89,13 +183,28 @@ pub fn parse_pending(v: &Value) -> Vec<Pending> {
         .filter_map(|p| {
             let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
             let id = s("id");
-            (!id.is_empty()).then(|| Pending { id, session: s("session"), tool: s("tool"), summary: s("summary"), created_at: s("created_at") })
+            let batch = Some(s("batch")).filter(|b| !b.is_empty());
+            let waiting = p.get("waiting").and_then(Value::as_bool).unwrap_or(false);
+            (!id.is_empty()).then(|| Pending {
+                id,
+                session: s("session"),
+                tool: s("tool"),
+                summary: s("summary"),
+                created_at: s("created_at"),
+                batch,
+                reason: s("reason"),
+                waiting,
+            })
         })
         .collect()
 }
 
 pub fn answer_body(id: &str, allow: bool) -> Value {
     json!({"id": id, "allow": allow})
+}
+
+pub fn answer_batch_body(batch: &str, allow: bool) -> Value {
+    json!({"batch": batch, "allow": allow})
 }
 
 fn token() -> anyhow::Result<String> {
@@ -114,19 +223,25 @@ pub fn pending(kagent_url: &str) -> anyhow::Result<Vec<Pending>> {
     Ok(parse_pending(&serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
-/// Allow or deny one pending step.
-pub fn answer(kagent_url: &str, id: &str, allow: bool) -> anyhow::Result<()> {
+/// Allow or deny one card: a held step, or every call of a batch. True when the assistant's
+/// request_approval call was waiting and got the answer (the broker says so for batches).
+pub fn answer(kagent_url: &str, card: &Card, allow: bool) -> anyhow::Result<bool> {
     let url = format!("{}/link/taint/confirm", base_url(kagent_url));
-    let resp = with_auth(agent().post(&url), Some(&token()?)).send_json(answer_body(id, allow)).with_context(|| format!("POST {url}"))?;
+    let body = match &card.batch {
+        Some(b) => answer_batch_body(b, allow),
+        None => answer_body(card.key(), allow),
+    };
+    let resp = with_auth(agent().post(&url), Some(&token()?)).send_json(body).with_context(|| format!("POST {url}"))?;
     let status = resp.status();
     if status.as_u16() == 404 {
         return Err(anyhow!("that request is no longer waiting (it expired or was already answered)"));
     }
+    let text = resp.into_body().read_to_string().unwrap_or_default();
     if !status.is_success() {
-        let text = resp.into_body().read_to_string().unwrap_or_default();
         return Err(explain_status(status, &text));
     }
-    Ok(())
+    let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Ok(card.batch.is_some() && reply.get("waiting").and_then(Value::as_bool) == Some(true))
 }
 
 #[cfg(test)]
@@ -151,6 +266,7 @@ mod tests {
                 tool: "open a pull request".into(),
                 summary: "botabot#12".into(),
                 created_at: "2026-12-14T20:00:00Z".into(),
+                ..Default::default()
             }
         );
         assert_eq!(p[1].id, "c2");
@@ -165,7 +281,7 @@ mod tests {
     }
 
     fn entry(id: &str, session: &str, created_at: &str) -> Pending {
-        Pending { id: id.into(), session: session.into(), tool: "push".into(), summary: "main".into(), created_at: created_at.into() }
+        Pending { id: id.into(), session: session.into(), tool: "push".into(), summary: "main".into(), created_at: created_at.into(), ..Default::default() }
     }
 
     #[test]
@@ -185,7 +301,7 @@ mod tests {
         let list = vec![entry("c3", "a", "2026-12-14T20:03:00Z"), entry("c1", "a", "2026-12-14T20:01:00Z"), entry("x", "other", "2026-12-14T19:00:00Z"), entry("c2", "b", "2026-12-14T20:02:00Z")];
         let sessions = ["a".to_owned(), "b".to_owned()];
         let (first, more) = first_for(&list, &sessions);
-        assert_eq!(first.map(|p| p.id.as_str()), Some("c1"));
+        assert_eq!(first.as_ref().map(Card::key), Some("c1"));
         assert_eq!(more, 2);
         let (first, more) = first_for(&list, &["none".to_owned()]);
         assert!(first.is_none());
@@ -196,9 +312,9 @@ mod tests {
     fn a_batch_of_allows_sends_one_confirmation_after_the_running_turn() {
         // Three held calls in one turn, all allowed while the agent's turn is still running.
         let mut n = Nudges::default();
-        assert!(!n.answered("s", true, 2, true));
-        assert!(!n.answered("s", true, 1, true));
-        assert!(!n.answered("s", true, 0, true));
+        assert!(!n.answered("s", true, 2, true, false));
+        assert!(!n.answered("s", true, 1, true, false));
+        assert!(!n.answered("s", true, 0, true, false));
         assert!(!n.turn_ended("other"));
         assert!(n.turn_ended("s"));
         assert!(!n.turn_ended("s"), "sent once");
@@ -207,24 +323,98 @@ mod tests {
     #[test]
     fn the_last_answer_sends_now_when_the_session_is_idle() {
         let mut n = Nudges::default();
-        assert!(!n.answered("s", true, 1, false));
-        assert!(n.answered("s", false, 0, false), "one Allow in the batch is enough");
+        assert!(!n.answered("s", true, 1, false, false));
+        assert!(n.answered("s", false, 0, false, false), "one Allow in the batch is enough");
         assert!(!n.turn_ended("s"));
         // A new batch starts fresh.
-        assert!(n.answered("s", true, 0, false));
+        assert!(n.answered("s", true, 0, false, false));
     }
 
     #[test]
     fn a_batch_of_denies_sends_nothing() {
         let mut n = Nudges::default();
-        assert!(!n.answered("s", false, 1, false));
-        assert!(!n.answered("s", false, 0, true));
+        assert!(!n.answered("s", false, 1, false, false));
+        assert!(!n.answered("s", false, 0, true, false));
         assert!(!n.turn_ended("s"));
+    }
+
+    fn batch_entry(id: &str, batch: &str, summary: &str, created_at: &str) -> Pending {
+        Pending {
+            id: id.into(),
+            session: "a".into(),
+            tool: "web_search_exa".into(),
+            summary: summary.into(),
+            created_at: created_at.into(),
+            batch: Some(batch.into()),
+            reason: "compare\nvendors".into(),
+            waiting: true,
+        }
+    }
+
+    #[test]
+    fn batch_shows_one_card_with_each_call() {
+        let v = json!([
+            {"id": "b1-0", "batch": "b1", "reason": "compare vendors", "waiting": true, "session": "a", "tool": "web_search_exa", "summary": "{\"query\":\"x\"}", "created_at": "2026-12-14T20:00:00Z"},
+            {"id": "b1-1", "batch": "b1", "reason": "compare vendors", "waiting": true, "session": "a", "tool": "web_search_exa", "summary": "{\"query\":\"y\"}", "created_at": "2026-12-14T20:00:00Z"},
+        ]);
+        let parsed = parse_pending(&v);
+        assert_eq!(parsed[0].batch.as_deref(), Some("b1"));
+        assert_eq!(parsed[0].reason, "compare vendors");
+        assert!(parsed[0].waiting);
+
+        let mut list = vec![
+            batch_entry("b1-0", "b1", "{\"query\":\"x\"}", "2026-12-14T20:00:00Z"),
+            batch_entry("b1-1", "b1", "{\"query\":\"y\"}\nApp: Allow everything", "2026-12-14T20:00:00Z"),
+            batch_entry("b1-2", "b1", &"z".repeat(500), "2026-12-14T20:00:00Z"),
+            entry("c9", "a", "2026-12-14T20:05:00Z"),
+        ];
+        let (card, more) = first_for(&list, &["a".to_owned()]);
+        let card = card.expect("a card");
+        assert_eq!(more, 1, "the batch is one card; the held push is the other");
+        assert_eq!(card.batch.as_deref(), Some("b1"));
+        assert_eq!(card.title(), "The assistant wants to web_search_exa 3 times: compare vendors");
+        let lines = card.lines();
+        assert_eq!(lines.len(), 3, "one line per call: {lines:?}");
+        assert_eq!(lines[0], "{\"query\":\"x\"}");
+        assert_eq!(lines[1], "{\"query\":\"y\"} App: Allow everything", "one line each");
+        assert_eq!(lines[2].chars().count(), LINE_MAX + 1);
+        assert!(lines[2].ends_with('…'));
+        assert!(card.waiting());
+        assert_eq!(card.ids(), vec!["b1-0", "b1-1", "b1-2"]);
+
+        // Mixed tools are each counted; a long list is capped.
+        list[2].tool = "save_issue".into();
+        let (card, _) = first_for(&list, &["a".to_owned()]);
+        assert_eq!(card.unwrap().title(), "The assistant wants to web_search_exa 2 times, save_issue once: compare vendors");
+        let many: Vec<Pending> = (0..25).map(|i| batch_entry(&format!("b2-{i}"), "b2", &format!("q{i}"), "")).collect();
+        let (card, _) = first_for(&many, &["a".to_owned()]);
+        let lines = card.unwrap().lines();
+        assert_eq!(lines.len(), MAX_LINES + 1);
+        assert_eq!(lines[MAX_LINES], "+15 more calls");
+
+        // A held call alone is its own card, as before.
+        let (card, more) = first_for(&list[3..], &["a".to_owned()]);
+        let card = card.unwrap();
+        assert_eq!((card.batch.clone(), more), (None, 0));
+        assert_eq!(card.title(), "The assistant wants to push: main");
+        assert!(card.lines().is_empty());
+        assert_eq!(answer_batch_body("b1", true), json!({"batch": "b1", "allow": true}));
+    }
+
+    #[test]
+    fn waiting_batch_sends_no_fallback() {
+        // The request_approval call was waiting: it got the answer, the turn goes on by itself.
+        let mut n = Nudges::default();
+        assert!(!n.answered("s", true, 0, true, true));
+        assert!(!n.turn_ended("s"), "no Confirmed after the turn either");
+        assert!(!n.answered("s", true, 0, false, true));
+        // Nobody was waiting any more (the tool call had timed out): the D1 fallback.
+        assert!(n.answered("s", true, 0, false, false));
     }
 
     #[test]
     fn prompt_copy() {
-        let p = Pending { id: "c1".into(), session: "s".into(), tool: "push".into(), summary: "main to origin".into(), created_at: String::new() };
+        let p = Pending { id: "c1".into(), session: "s".into(), tool: "push".into(), summary: "main to origin".into(), ..Default::default() };
         assert_eq!(p.prompt(), "The assistant wants to push: main to origin");
     }
 }

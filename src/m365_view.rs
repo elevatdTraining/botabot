@@ -7,7 +7,8 @@
 //! Confirmations live here too: once an agent has read your mail, an outbound step it wants to
 //! take waits at the broker for your yes. While a kagent conversation is open and you're signed
 //! in, the app asks the broker every few seconds and shows each one, with Allow and Deny, in the
-//! conversation that asked.
+//! conversation that asked. Calls the assistant asked for up front (D2) are one card for them all;
+//! while its request_approval call waits, the answer reaches it directly and no message is sent.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -16,7 +17,7 @@ use gpui::{ClickEvent, Context, FontWeight, SharedString, Task, div, prelude::*}
 
 use super::{Fleet, Kind, button};
 use crate::backend::BackendKind;
-use crate::backend::confirm::{self, CONFIRMED, Nudges, Pending};
+use crate::backend::confirm::{self, CONFIRMED, Card, Nudges, Pending};
 use crate::session::{Session, Status as Turn};
 use crate::backend::m365_link::{self, Status};
 use crate::theme;
@@ -261,33 +262,36 @@ impl Fleet {
         self.confirm = Confirmations { generation, ..Default::default() };
     }
 
-    fn answer_confirmation(&mut self, p: Pending, allow: bool, cx: &mut Context<Self>) {
-        if !self.confirm.answering.insert(p.id.clone()) {
+    fn answer_confirmation(&mut self, card: Card, allow: bool, cx: &mut Context<Self>) {
+        let key = card.key().to_owned();
+        if !self.confirm.answering.insert(key.clone()) {
             return;
         }
         self.confirm.error = None;
         let url = self.m365_url(cx);
-        let id = p.id.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { confirm::answer(&url, &id, allow) }).await;
+            let sent = card.clone();
+            let result = cx.background_executor().spawn(async move { confirm::answer(&url, &sent, allow) }).await;
             let _ = this.update(cx, |this, cx| {
-                this.confirm.answering.remove(&p.id);
+                this.confirm.answering.remove(&key);
                 match result {
-                    Ok(()) => {
-                        this.confirm.answered.insert(p.id.clone());
-                        this.confirm.pending.retain(|q| q.id != p.id);
+                    Ok(delivered) => {
+                        let ids: Vec<String> = card.ids().into_iter().map(str::to_owned).collect();
+                        this.confirm.answered.extend(ids.iter().cloned());
+                        this.confirm.pending.retain(|q| !ids.contains(&q.id));
                         // Tell the agent that asked, so it goes on: once for the whole batch, after
-                        // its last step is answered, and not into a turn that's still running.
-                        let others = this.confirm.pending.iter().filter(|q| q.session == p.session).count();
-                        let asker = this.session_for_context(&p.session, cx);
+                        // its last card is answered, and not into a turn that's still running. A
+                        // request_approval call that was waiting got the answer itself: nothing.
+                        let others = confirm::cards(&this.confirm.pending).iter().filter(|c| c.session == card.session).count();
+                        let asker = this.session_for_context(&card.session, cx);
                         let running = asker.as_ref().is_some_and(|s| s.read(cx).status == Turn::Working);
-                        if this.confirm.nudges.answered(&p.session, allow, others, running)
+                        if this.confirm.nudges.answered(&card.session, allow, others, running, delivered)
                             && let Some(s) = asker
                         {
                             s.update(cx, |s, cx| s.send_auto(CONFIRMED.to_owned(), cx));
                         }
                     }
-                    Err(e) => this.confirm.error = Some((p.id.clone(), format!("{e:#}"))),
+                    Err(e) => this.confirm.error = Some((key.clone(), format!("{e:#}"))),
                 }
                 cx.notify();
             });
@@ -296,14 +300,16 @@ impl Fleet {
         cx.notify();
     }
 
-    /// The step waiting for you that this conversation's sessions asked for first, with how many
-    /// more wait behind it (answering it reveals the next).
+    /// The card waiting for you that this conversation's sessions asked for first (a held step, or
+    /// every call of a batch), with how many more wait behind it (answering it reveals the next).
     pub(super) fn render_confirmations(&self, sessions: &[String], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let (p, more) = confirm::first_for(&self.confirm.pending, sessions);
-        let p = p?;
-        let busy = self.confirm.answering.contains(&p.id);
-        let error = self.confirm.error.as_ref().filter(|(id, _)| *id == p.id).map(|(_, e)| e.clone());
-        let (allow, deny) = (p.clone(), p.clone());
+        let (card, more) = confirm::first_for(&self.confirm.pending, sessions);
+        let card = card?;
+        let key = card.key().to_owned();
+        let busy = self.confirm.answering.contains(&key);
+        let error = self.confirm.error.as_ref().filter(|(id, _)| *id == key).map(|(_, e)| e.clone());
+        let waiting = card.waiting();
+        let (allow, deny) = (card.clone(), card.clone());
         Some(
             div()
                 .mx_5()
@@ -317,19 +323,21 @@ impl Fleet {
                 .flex_col()
                 .gap_2()
                 .text_sm()
-                .child(div().child(p.prompt()))
+                .child(div().child(card.title()))
+                .children(card.lines().into_iter().map(|l| div().pl_3().text_xs().text_color(theme::text_muted()).child(l)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(button(SharedString::from(format!("confirm-allow-{}", p.id)), "Allow", Kind::Primary).on_click(cx.listener(
+                        .child(button(SharedString::from(format!("confirm-allow-{key}")), "Allow", Kind::Primary).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.answer_confirmation(allow.clone(), true, cx),
                         )))
-                        .child(button(SharedString::from(format!("confirm-deny-{}", p.id)), "Deny", Kind::Danger).on_click(cx.listener(
+                        .child(button(SharedString::from(format!("confirm-deny-{key}")), "Deny", Kind::Danger).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.answer_confirmation(deny.clone(), false, cx),
                         )))
                         .when(busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("Sending…")))
+                        .when(waiting && !busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("The assistant is waiting for your answer")))
                         .when(more > 0, |d| d.child(div().text_xs().text_color(theme::text_muted()).child(format!("+{more} more waiting"))))
                         .when_some(error, |d, e| d.child(div().text_xs().text_color(theme::red()).child(e))),
                 )
