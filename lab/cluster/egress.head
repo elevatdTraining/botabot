@@ -3,7 +3,7 @@
 # Every namespace we run gets a default-deny egress policy, then:
 #   - in-cluster: everything may reach pods (10.244.0.0/16), services (10.96.0.0/16) and the
 #     node (172.18.0.2: the API server), except `delegate`: delegate-mcp reaches only DNS, the
-#     kagent gateway (:8083) and ms-broker's taint API (:8083). Who may talk to whom inside the cluster is the job of
+#     kagent gateway (:8083), ms-broker's taint API (:8083) and the Kubernetes API (its own ConfigMaps). Who may talk to whom inside the cluster is the job of
 #     the ingress policies (kagent-auth.yaml, git-broker.yaml, mail.yaml, Substrate's own) and
 #     of Substrate's egress for sandboxes; this file does not loosen or replace them.
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:

@@ -39,6 +39,8 @@ enum Reply {
     Cancelled,
     /// `CancelTask` fails (HTTP 500).
     CancelFails,
+    /// As `Complete`, with an answer made at run time.
+    Long(&'static str, String),
 }
 
 /// One request the fake kagent saw: path, Authorization, A2A-Version, JSON body.
@@ -79,6 +81,15 @@ async fn fake_kagent(kagent: Kagent) -> String {
         let task = |ctx: &str, state: &str| json!({"task": {"id": "t1", "contextId": ctx, "status": {"state": state}}});
         let status = |ctx: &str, state: &str| json!({"statusUpdate": {"taskId": "t1", "contextId": ctx, "status": {"state": state}, "final": true}});
         let stream: Body = match reply {
+            Reply::Long(fresh, text) => {
+                let ctx = ctx(fresh);
+                let chunk = json!({"artifactUpdate": {"taskId": "t1", "contextId": ctx, "artifact": {"artifactId": "a1", "parts": [{"text": text}]}}});
+                Body::from_stream(sse(vec![
+                    task(&ctx, "TASK_STATE_SUBMITTED"),
+                    chunk,
+                    status(&ctx, "TASK_STATE_COMPLETED"),
+                ]))
+            }
             Reply::Complete(fresh, text) => {
                 let ctx = ctx(fresh);
                 let (a, b) = text.split_at(text.len() / 2);
@@ -144,10 +155,24 @@ struct Broker {
     /// A scripted `{"hang": true}` reply never answers; this counts the ones dropped (the
     /// client closed the request).
     dropped: Arc<std::sync::atomic::AtomicUsize>,
+    /// Sessions recorded tainted (a 2xx `POST /taint`), answered by `POST /taint/status`.
+    tainted: Arc<Mutex<BTreeSet<String>>>,
+    /// The sessions `POST /taint/status` was asked about.
+    statuses: Arc<Mutex<Vec<String>>>,
+    /// `POST /taint/status` answers 500.
+    status_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn fake_broker(status: StatusCode) -> (String, Broker) {
-    let broker = Broker { seen: Arc::default(), status, approvals: Arc::default(), dropped: Arc::default() };
+    let broker = Broker {
+        seen: Arc::default(),
+        status,
+        approvals: Arc::default(),
+        dropped: Arc::default(),
+        tainted: Arc::default(),
+        statuses: Arc::default(),
+        status_fails: Arc::default(),
+    };
     async fn taint(State(b): State<Broker>, req: Request) -> Response {
         let path = req.uri().path().to_string();
         let full = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
@@ -168,6 +193,18 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
             }
             return (status, axum::Json(reply)).into_response();
         }
+        if path == "/taint/status" {
+            let session = body["session"].as_str().unwrap_or_default().to_string();
+            b.statuses.lock().unwrap().push(session.clone());
+            if b.status_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let tainted = b.tainted.lock().unwrap().contains(&session);
+            return axum::Json(json!({"tainted": tainted})).into_response();
+        }
+        if path == "/taint" && b.status.is_success() {
+            b.tainted.lock().unwrap().insert(body["session"].as_str().unwrap_or_default().to_string());
+        }
         b.seen.lock().unwrap().push((path, body));
         b.status.into_response()
     }
@@ -182,6 +219,7 @@ struct Env {
     url: String,
     kagent: Kagent,
     broker: Broker,
+    config: Config,
 }
 
 impl Env {
@@ -202,20 +240,27 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
     let kagent_url = fake_kagent(kagent.clone()).await;
     let (broker_url, broker) = fake_broker(broker_status).await;
     let config = Config {
-        targets: Config::parse_targets("kagent/assistant=kagent/mail;kagent/probe=kagent/mail,kagent/coder").unwrap(),
+        targets: Config::parse_targets(
+            "kagent/assistant=kagent/mail,kagent/coder;kagent/probe=kagent/mail,kagent/coder",
+        )
+        .unwrap(),
         tainting: BTreeSet::from(["kagent/mail".to_string()]),
         kagent_url,
         broker_taint_url: broker_url,
         timeout,
         approval_from: BTreeSet::from(["kagent/assistant".to_string()]),
         approval_wait: Duration::from_secs(120),
+        limits: Config::parse_limits("kagent/coder=12000,keep-links").unwrap(),
     };
-    let delegate = Delegate::new(config).unwrap();
+    serve(Delegate::new(config.clone()).unwrap(), config, kagent, broker).await
+}
+
+async fn serve(delegate: Delegate, config: Config, kagent: Kagent, broker: Broker) -> Env {
     let app = router(DelegateServer::new(delegate), CancellationToken::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Env { url: format!("http://{addr}/mcp"), kagent, broker }
+    Env { url: format!("http://{addr}/mcp"), kagent, broker, config }
 }
 
 async fn env() -> Env {
@@ -323,13 +368,17 @@ async fn tools_list_is_ask_agent_with_target_enum() {
 #[tokio::test]
 async fn target_not_allowed() {
     let e = env().await;
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "hi").await;
-    assert_eq!(v["error"], "I can't ask kagent/coder", "{v}");
+    let v = ask(&e.url, ASSISTANT, "kagent/mail-probe", "hi").await;
+    assert_eq!(v["error"], "I can't ask kagent/mail-probe", "{v}");
     let v = ask(&e.url, ASSISTANT, "kagent/nobody", "hi").await;
     assert_eq!(v["error"], "I can't ask kagent/nobody", "{v}");
-    let stranger = Who { caller: Some("kagent/mail"), ..ASSISTANT };
-    let v = ask(&e.url, stranger, "kagent/mail", "hi").await;
-    assert_eq!(v["error"], "I can't ask kagent/mail", "a delegate can't delegate: {v}");
+    for delegate in ["kagent/mail", "kagent/coder"] {
+        let stranger = Who { caller: Some(delegate), ..ASSISTANT };
+        for target in ["kagent/mail", "kagent/coder"] {
+            let v = ask(&e.url, stranger, target, "hi").await;
+            assert_eq!(v["error"], format!("I can't ask {target}"), "a delegate can't delegate: {v}");
+        }
+    }
     assert!(e.seen().is_empty(), "kagent was called");
 }
 
@@ -461,7 +510,10 @@ async fn child_input_required_is_cancelled_and_relayed() {
     assert_eq!(v["note"], NOTE);
     let answer = v["answer"].as_str().unwrap();
     assert!(answer.starts_with("mail needed an answer from the person"), "{answer}");
-    assert!(answer.contains("Question 1: Which mailbox? See [link removed] Choices (pick one): Work | Home"), "{answer}");
+    assert!(
+        answer.contains("Question 1: Which mailbox? See [link removed] Choices (pick one): Work | Home"),
+        "{answer}"
+    );
     assert_eq!(v["links_removed"], 1);
     let seen = e.seen();
     assert_eq!(seen.len(), 2);
@@ -726,4 +778,259 @@ async fn request_approval_stops_waiting_when_the_client_cancels() {
     }
     assert_eq!(dropped, 1, "the broker's long-poll was not dropped");
     call.abort();
+}
+
+// --- Per-target answer rules, the child's taint, and kept child conversations ---
+
+/// 9000 characters with a link at the start: longer than the strict cap, shorter than the coder's.
+fn long_answer() -> String {
+    format!("see https://github.com/o/r/pull/1 {}", "x".repeat(9000))
+}
+
+impl Env {
+    fn taint_session(&self, session: &str) {
+        self.broker.tainted.lock().unwrap().insert(session.to_string());
+    }
+    fn statuses(&self) -> Vec<String> {
+        self.broker.statuses.lock().unwrap().clone()
+    }
+}
+
+/// The coder, for a conversation that hasn't seen mail: the long cap, links kept, nothing tainted.
+#[tokio::test]
+async fn coder_untainted_answer_is_long_with_links() {
+    let e = env().await;
+    e.script(&[Reply::Long("ctx-c", long_answer())]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    assert_eq!(v["answer"].as_str().unwrap(), long_answer(), "{v}");
+    assert_eq!((v["links_removed"].as_u64(), v["truncated"].as_bool()), (Some(0), Some(false)));
+    assert_eq!(e.statuses(), vec!["sess-1".to_string()], "the parent's taint was asked");
+    assert!(e.taints().is_empty(), "{:?}", e.taints());
+    // Over the coder's cap: cut at 12000.
+    e.script(&[Reply::Long("ctx-c", "y".repeat(13000))]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "more").await;
+    assert_eq!((v["answer"].as_str().unwrap().chars().count(), v["truncated"].as_bool()), (12000, Some(true)));
+}
+
+/// After mail, the coder's answer follows the strict rules, and its own conversation is tainted
+/// (so its outbound steps need the person's confirmation), as soon as its id is seen.
+#[tokio::test]
+async fn coder_tainted_parent_is_strict_and_taints_the_child() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-m", "mail answer"), Reply::Long("ctx-c", long_answer())]);
+    ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    let answer = v["answer"].as_str().unwrap();
+    assert!(answer.starts_with("see [link removed] x"), "{answer:.60}");
+    assert_eq!(answer.chars().count(), 6000);
+    assert_eq!((v["links_removed"].as_u64(), v["truncated"].as_bool()), (Some(1), Some(true)));
+    assert_eq!(
+        e.taints(),
+        vec![
+            ("/taint".to_string(), json!({"session": "sess-1", "agent": "kagent/assistant"})),
+            ("/taint".to_string(), json!({"session": "ctx-c", "agent": "kagent/coder"})),
+        ]
+    );
+    // The next ask in the same child conversation: tainted again before the task is sent.
+    e.script(&[Reply::Complete("ctx-unused", "short")]);
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/coder", "again").await["answer"], "short");
+    assert_eq!(e.taints().len(), 3);
+    assert_eq!(e.seen()[2].body["params"]["message"]["contextId"], "ctx-c");
+    assert!(log_lines().iter().any(|l| l.contains("target=kagent/coder") && l.contains("parent_tainted=true")));
+}
+
+/// Mail's answers are strict whatever ANSWER_LIMITS says, and mail asks never ask the broker.
+#[tokio::test]
+async fn mail_is_always_strict() {
+    let e = env().await;
+    e.script(&[Reply::Long("ctx-m", long_answer())]);
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
+    assert_eq!(v["answer"].as_str().unwrap().chars().count(), 6000);
+    assert_eq!(v["links_removed"], 1);
+    assert!(e.statuses().is_empty());
+    let mut c = e.config.clone();
+    c.limits = Config::parse_limits("kagent/mail=12000,keep-links;kagent/coder=12000,keep-links").unwrap();
+    assert_eq!(c.limits_for("kagent/mail", false), delegate_mcp::Limits::STRICT);
+    assert_eq!(c.limits_for("kagent/coder", true), delegate_mcp::Limits::STRICT);
+    assert_eq!(c.limits_for("kagent/other", false), delegate_mcp::Limits::STRICT);
+    assert_eq!(c.limits_for("kagent/coder", false), delegate_mcp::Limits { max_chars: 12000, keep_links: true });
+}
+
+/// The broker can't say whether the parent is tainted: taken as tainted.
+#[tokio::test]
+async fn unknown_parent_taint_is_strict() {
+    let e = env().await;
+    e.broker.status_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.script(&[Reply::Long("ctx-c", long_answer())]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    assert_eq!(v["answer"].as_str().unwrap().chars().count(), 6000, "{v}");
+    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "ctx-c", "agent": "kagent/coder"}))]);
+}
+
+/// The child can't be marked tainted: its task is cancelled and nothing of it comes back.
+#[tokio::test]
+async fn child_taint_failure_stops_the_child() {
+    let e = env_with(StatusCode::INTERNAL_SERVER_ERROR, Duration::from_secs(10)).await;
+    e.taint_session("sess-1");
+    e.script(&[Reply::Long("ctx-c", "secret-code-answer".into()), Reply::Cancelled]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    assert!(v.get("answer").is_none() && !v.to_string().contains("secret-code-answer"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("was stopped"), "{v}");
+    let seen = e.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].body["method"], "CancelTask");
+    // Not kept: the next ask starts a new conversation.
+    e.taint_session("sess-1");
+    e.script(&[Reply::Long("ctx-d", "x".into()), Reply::Cancelled]);
+    ask(&e.url, ASSISTANT, "kagent/coder", "again").await;
+    assert!(e.seen()[2].body["params"]["message"].get("contextId").is_none());
+}
+
+/// A fake Kubernetes API: ConfigMaps in memory (JSON merge patch on PATCH); `fail` answers 500.
+#[derive(Clone, Default)]
+struct Kube {
+    maps: Arc<Mutex<BTreeMap<String, Value>>>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    auth: Arc<Mutex<Vec<String>>>,
+}
+
+async fn fake_kube(k: Kube) -> String {
+    async fn handle(State(k): State<Kube>, req: Request) -> Response {
+        k.auth
+            .lock()
+            .unwrap()
+            .push(req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").into());
+        if k.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let base = "/api/v1/namespaces/delegate/configmaps";
+        let name = path.strip_prefix(base).unwrap_or("").trim_start_matches('/').to_string();
+        let mut maps = k.maps.lock().unwrap();
+        match (method.as_str(), name.is_empty()) {
+            ("GET", true) => axum::Json(json!({"items": maps.values().cloned().collect::<Vec<_>>()})).into_response(),
+            ("GET", false) => match maps.get(&name) {
+                Some(cm) => axum::Json(cm.clone()).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            ("POST", true) => {
+                let n = body["metadata"]["name"].as_str().unwrap().to_string();
+                maps.insert(n, body.clone());
+                (StatusCode::CREATED, axum::Json(body)).into_response()
+            }
+            ("PATCH", false) => match maps.get_mut(&name) {
+                Some(cm) => {
+                    for (field, patch) in [("data", &body["data"]), ("annotations", &body["metadata"]["annotations"])] {
+                        let target = if field == "data" { &mut cm["data"] } else { &mut cm["metadata"]["annotations"] };
+                        for (key, v) in patch.as_object().into_iter().flatten() {
+                            if v.is_null() {
+                                target.as_object_mut().map(|o| o.remove(key));
+                            } else {
+                                target[key] = v.clone();
+                            }
+                        }
+                    }
+                    axum::Json(cm.clone()).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            ("DELETE", false) => {
+                maps.remove(&name);
+                StatusCode::OK.into_response()
+            }
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    }
+    let app = axum::Router::new().fallback(handle).with_state(k);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn token_file() -> String {
+    let path = std::env::temp_dir().join(format!("delegate-sa-token-{}", std::process::id()));
+    std::fs::write(&path, "sa-token\n").unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// The child conversation outlives delegate-mcp: a new process (sharing only the ConfigMaps)
+/// continues it. The ConfigMap holds ids only, named by a hash.
+#[tokio::test]
+async fn child_conversation_survives_a_restart() {
+    use delegate_mcp::children::{KubeChildren, name};
+    let e = env().await;
+    let kube = Kube::default();
+    let api = fake_kube(kube.clone()).await;
+    let store = || KubeChildren::new(&api, "delegate", &token_file(), None).unwrap();
+    let first = serve(
+        Delegate::new(e.config.clone()).unwrap().with_store(store()),
+        e.config.clone(),
+        e.kagent.clone(),
+        e.broker.clone(),
+    )
+    .await;
+    e.script(&[Reply::Complete("ctx-c", "made it"), Reply::Complete("ctx-unused", "again")]);
+    assert_eq!(ask(&first.url, ASSISTANT, "kagent/coder", "write it task-secret").await["context_id"], "ctx-c");
+    let maps = kube.maps.lock().unwrap().clone();
+    let cm = &maps[&name("kagent/assistant", "sess-1")];
+    assert_eq!(cm["data"], json!({"kagent.coder": "ctx-c"}));
+    assert_eq!(cm["metadata"]["labels"]["botabot.dev/delegate-children"], "true");
+    assert!(!cm.to_string().contains("sess-1") && !cm.to_string().contains("task-secret"), "{cm}");
+    assert!(kube.auth.lock().unwrap().iter().all(|a| a == "Bearer sa-token"));
+    // "Restart": a new process, an empty memory.
+    let second = serve(
+        Delegate::new(e.config.clone()).unwrap().with_store(store()),
+        e.config.clone(),
+        e.kagent.clone(),
+        e.broker.clone(),
+    )
+    .await;
+    let v = ask(&second.url, ASSISTANT, "kagent/coder", "again").await;
+    assert_eq!(v["context_id"], "ctx-c", "{v}");
+    assert_eq!(e.seen()[1].body["params"]["message"]["contextId"], "ctx-c");
+    // A stale one is forgotten in the store too.
+    e.script(&[Reply::NotFound, Reply::Complete("ctx-n", "new")]);
+    assert_eq!(ask(&second.url, ASSISTANT, "kagent/coder", "three").await["context_id"], "ctx-n");
+    assert_eq!(
+        kube.maps.lock().unwrap()[&name("kagent/assistant", "sess-1")]["data"],
+        json!({"kagent.coder": "ctx-n"})
+    );
+    // The sweep keeps a parent used now and removes one idle past the TTL.
+    kube.maps.lock().unwrap().get_mut(&name("kagent/assistant", "sess-1")).unwrap()["metadata"]["annotations"]["botabot.dev/last-used"] =
+        json!("1000");
+    let fresh = Delegate::new(e.config.clone()).unwrap().with_store(store());
+    assert_eq!(fresh.sweep(delegate_mcp::children::TTL).await.unwrap(), 1);
+    assert!(kube.maps.lock().unwrap().is_empty());
+}
+
+/// The store failing never stops an ask: a new conversation starts.
+#[tokio::test]
+async fn children_store_errors_fail_open() {
+    use delegate_mcp::children::KubeChildren;
+    let e = env().await;
+    let kube = Kube::default();
+    kube.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let api = fake_kube(kube.clone()).await;
+    let d = Delegate::new(e.config.clone())
+        .unwrap()
+        .with_store(KubeChildren::new(&api, "delegate", &token_file(), None).unwrap());
+    let env2 = serve(d, e.config.clone(), e.kagent.clone(), e.broker.clone()).await;
+    e.script(&[Reply::Complete("ctx-c", "fine")]);
+    assert_eq!(ask(&env2.url, ASSISTANT, "kagent/coder", "write").await["answer"], "fine");
+    assert!(log_lines().iter().any(|l| l.contains("children store")));
+}
+
+#[test]
+fn config_parses_limits() {
+    let l = Config::parse_limits(" kagent/coder=12000,keep-links ; kagent/x=500 ").unwrap();
+    assert_eq!(l["kagent/coder"], delegate_mcp::Limits { max_chars: 12000, keep_links: true });
+    assert_eq!(l["kagent/x"], delegate_mcp::Limits { max_chars: 500, keep_links: false });
+    assert!(Config::parse_limits("").unwrap().is_empty());
+    for bad in ["kagent/coder", "kagent/coder=0", "kagent/coder=40000", "kagent/coder=10,links", "x=10"] {
+        assert!(Config::parse_limits(bad).is_err(), "{bad:?}");
+    }
 }

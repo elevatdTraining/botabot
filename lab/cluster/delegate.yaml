@@ -1,5 +1,5 @@
-# Agent delegation: the assistant asks another agent (today: mail) and gets its answer, as the
-# same person. Design: docs/superpowers/specs/2026-12-14-agent-delegation-design.md.
+# Agent delegation: the assistant asks another agent (mail for the person's email, the coder for
+# code, scripts, queries, data and git) and gets its answer, as the same person. Design: docs/superpowers/specs/2026-12-14-agent-delegation-design.md.
 #
 #   assistant sandbox ──MCP ask_agent──▶ Substrate egress (+ actor token) ──▶ agentgateway "delegate"
 #     1. PreRouting: drop any x-user-assertion or x-botabot-* the caller sent      (delegate-strip)
@@ -14,16 +14,23 @@
 #                                        ──▶ kagent controller ──▶ the target agent's session
 #         after a mail answer ──▶ ms-broker :8083 POST /taint (D1: outbound tools then need the
 #         person's confirmation)
+#         asking the coder ──▶ ms-broker :8083 POST /taint/status: has the parent seen mail? If so
+#         (or unknown) the coder's answer gets mail's strict rules and its own conversation is
+#         tainted too (POST /taint, before its first step); otherwise ANSWER_LIMITS' longer cap
+#       child conversations, (caller, parent session, target) → context id, ids only ──▶ one
+#         ConfigMap per parent in this namespace (CHILDREN_STORE), so a restart continues them
 #       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
 #         every planned call), then GET /approval/<id>?wait=120 (long-poll; the route's request
 #         timeout is 0s, the MCP backend's 330s, and the assistant's MCP client's 330 s:
 #         MCP_TOOL_TIMEOUT in the claude-locked harness, lab/harness/)
 #
-# delegate-mcp holds no credential: each call brings the person's token, used for that call only.
-# Its egress is only DNS, the kagent gateway and the broker's taint API (egress.py).
+# delegate-mcp holds no credential of the person's: each call brings the person's token, used for
+# that call only. Its own service account may only read and write ConfigMaps in this namespace
+# (the child conversations' ids). Its egress is only DNS, the kagent gateway, the broker's taint
+# API and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.4.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.4.1
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.5.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.5.0
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
@@ -36,35 +43,77 @@ metadata:
   labels:
     pod-security.kubernetes.io/enforce: restricted
 ---
+# Child conversations kept across restarts: ConfigMaps in this namespace only, nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: delegate-mcp
+  namespace: delegate
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: delegate-children
+  namespace: delegate
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, create, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: delegate-children
+  namespace: delegate
+subjects:
+  - {kind: ServiceAccount, name: delegate-mcp, namespace: delegate}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: delegate-children
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: delegate-mcp
   namespace: delegate
 spec:
-  replicas: 1 # child contexts per (session, target) are held in memory
+  replicas: 1 # child contexts per (session, target) are cached in memory (and kept in ConfigMaps)
   selector:
     matchLabels: {app: delegate-mcp}
   template:
     metadata:
       labels: {app: delegate-mcp}
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: delegate-mcp
+      automountServiceAccountToken: true # the ConfigMaps only (Role delegate-children)
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.4.1
+          image: botabot/delegate-mcp:0.5.0
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
           env:
             # Who may ask whom (caller=target[,target];...). The broker's DELEGATE_FROM
             # (default kagent/assistant,kagent/probe) decides who may use the gateway at all.
-            - {name: DELEGATE_TARGETS, value: "kagent/assistant=kagent/mail;kagent/probe=kagent/mail"}
+            # The coder is no caller: a delegate can't delegate further.
+            - {name: DELEGATE_TARGETS, value: "kagent/assistant=kagent/mail,kagent/coder;kagent/probe=kagent/mail,kagent/coder"}
             - {name: TAINTING_TARGETS, value: "kagent/mail"}
+            # Answer rules (target=chars[,keep-links]); unlisted targets, mail, and every target
+            # once the parent has seen mail: 6000 characters, links removed. The coder's answers
+            # are reports of work done (what it ran, what changed, test output, a branch or pull
+            # request link), which 6000 characters cut short; 12000 (about 3000 tokens, ~2 pages)
+            # holds a full report without letting one answer flood the assistant's context, and
+            # its links are the person's own (a PR, a repo), so they're kept while it's safe to.
+            - {name: ANSWER_LIMITS, value: "kagent/coder=12000,keep-links"}
+            # Child conversations' ids in ConfigMaps here, so a restart continues them (ids only;
+            # a parent idle 7 days, kagent's own idle limit, is swept).
+            - {name: CHILDREN_STORE, value: kubernetes}
             - {name: KAGENT_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
             - {name: BROKER_TAINT_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}
             - {name: DELEGATE_TIMEOUT_SECS, value: "300"}
@@ -233,7 +282,7 @@ metadata:
   name: delegate
   namespace: kagent
 spec:
-  description: Ask another of your agents (e.g. mail) and get its answer, as the same person.
+  description: Ask another of your agents (mail, the coder) and get its answer, as the same person.
   protocol: STREAMABLE_HTTP
   url: http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
   # A tool call here runs long: ask_agent up to DELEGATE_TIMEOUT_SECS (300 s), request_approval up
@@ -249,7 +298,7 @@ spec:
     expirationSeconds: 900
 ---
 # The isolation proof's delegation probe: it has the delegate tool but is not in the broker's
-# DELEGATE_FROM (nor in DELEGATE_TARGETS), so ask_agent must be refused for it. A probe without
+# DELEGATE_FROM (nor a caller in DELEGATE_TARGETS), so ask_agent must be refused for it. A probe without
 # the tool would be stopped by Substrate's egress first and prove nothing.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate

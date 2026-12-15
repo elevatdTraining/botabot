@@ -23,11 +23,15 @@ DNS = {"to": [pods("kube-system", {"k8s-app": "kube-dns"})],
        "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}
 # Namespaces whose in-cluster reach is narrower than IN_CLUSTER: (namespace, egress rules).
 NARROW = {
-    # delegate-mcp: the kagent gateway (A2A as the person) and the broker's taint API, nothing else.
+    # delegate-mcp: the kagent gateway (A2A as the person), the broker's taint API, and the
+    # Kubernetes API (its child conversations' ConfigMaps; the Service IP and, after DNAT, the
+    # node's API server port), nothing else.
     "delegate": [DNS,
                  {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
                   "ports": [{"protocol": "TCP", "port": 8083}]},
-                 {"to": [pods("mail", {"app": "ms-broker"})], "ports": [{"protocol": "TCP", "port": 8083}]}],
+                 {"to": [pods("mail", {"app": "ms-broker"})], "ports": [{"protocol": "TCP", "port": 8083}]},
+                 {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+                 {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}],
 }
 # (namespace, pod selector, ports, extra egress rules)
 INTERNET = [

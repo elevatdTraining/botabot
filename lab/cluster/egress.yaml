@@ -3,7 +3,7 @@
 # Every namespace we run gets a default-deny egress policy, then:
 #   - in-cluster: everything may reach pods (10.244.0.0/16), services (10.96.0.0/16) and the
 #     node (172.18.0.2: the API server), except `delegate`: delegate-mcp reaches only DNS, the
-#     kagent gateway (:8083) and ms-broker's taint API (:8083). Who may talk to whom inside the cluster is the job of
+#     kagent gateway (:8083), ms-broker's taint API (:8083) and the Kubernetes API (its own ConfigMaps). Who may talk to whom inside the cluster is the job of
 #     the ingress policies (kagent-auth.yaml, git-broker.yaml, mail.yaml, Substrate's own) and
 #     of Substrate's egress for sandboxes; this file does not loosen or replace them.
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:
@@ -52,7 +52,7 @@
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agentgateway-system"}}, "podSelector": {"matchLabels": {"gateway.networking.k8s.io/gateway-name": "kagent"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mail"}}, "podSelector": {"matchLabels": {"app": "ms-broker"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agentgateway-system"}}, "podSelector": {"matchLabels": {"gateway.networking.k8s.io/gateway-name": "kagent"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mail"}}, "podSelector": {"matchLabels": {"app": "ms-broker"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
