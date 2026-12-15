@@ -1,0 +1,90 @@
+# Attic: the lab's Nix binary cache. Forge's sandboxes will use it as their only substituter (no
+# internet); a trusted builder outside every agent sandbox pushes what may be used (push.sh).
+#
+# - No egress at all (default-deny in egress.py; storage is local, SQLite + a PVC).
+# - Ingress: nothing yet. Pushing goes through `kubectl port-forward` from the VM, which isn't a
+#   pod-network path. Forge's pull access will be one narrow ingress rule added with Forge.
+# - Tokens are JWTs signed with an RS256 key in the `attic-token-key` Secret (created on the VM, never
+#   in git); `atticadm make-token` issues push and pull-only tokens per cache.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: attic
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: atticd, namespace: attic}
+data:
+  server.toml: |
+    listen = "[::]:8080"
+    api-endpoint = "http://attic.attic.svc.cluster.local:8080/"
+    [database]
+    url = "sqlite:///data/server.db?mode=rwc"
+    [storage]
+    type = "local"
+    path = "/data/storage"
+    [chunking]
+    nar-size-threshold = 65536
+    min-size = 16384
+    avg-size = 65536
+    max-size = 262144
+    [compression]
+    type = "zstd"
+    [garbage-collection]
+    interval = "12 hours"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: attic-data, namespace: attic}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 40Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: attic, namespace: attic}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: attic}}
+  template:
+    metadata: {labels: {app: attic}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534, runAsNonRoot: true,
+                        seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: atticd
+          image: ghcr.io/zhaofengli/attic@sha256:18574aba70fc89d2b695273fbe2e7b2f8ad7e8e786b4cc535124fbe14bada1d0
+          args: ["--config", "/config/server.toml", "--mode", "monolithic"]
+          env:
+            - name: ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64
+              valueFrom: {secretKeyRef: {name: attic-token-key, key: rs256}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 5}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                            capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 1Gi}}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: config, configMap: {name: atticd}}
+        - {name: data, persistentVolumeClaim: {claimName: attic-data}}
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: attic, namespace: attic}
+spec:
+  selector: {app: attic}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+# No pod may connect to Attic yet (Forge's rule comes with Forge). Port-forward still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: attic-no-ingress, namespace: attic}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]

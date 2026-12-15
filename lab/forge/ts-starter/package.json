@@ -1,0 +1,32 @@
+{
+  "name": "forge-ts-starter",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Forge's pre-cached starter for analyst apps and dashboards: Vite + React + TypeScript, charts, CSV/Excel parsing, dates, validation, tests.",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "echarts": "^5.6.0",
+    "echarts-for-react": "^3.0.2",
+    "papaparse": "^5.5.2",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "date-fns": "^4.1.0",
+    "zod": "^3.25.0",
+    "jose": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/papaparse": "^5.3.15",
+    "@vitejs/plugin-react": "^4.5.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0",
+    "vitest": "^3.2.0"
+  }
+}
