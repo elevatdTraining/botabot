@@ -12,12 +12,17 @@
 //! target's) are always cut to 6000 characters with links removed; a target listed in
 //! `ANSWER_LIMITS` (the coder: 12000, links kept) gets its own rules, but only while the parent
 //! session hasn't seen mail (the broker's `POST /taint/status`; unknown counts as tainted). Once
-//! it has, every target gets the strict rules, and the child's own conversation is tainted too
-//! (`POST /taint` with the child's context id, before its first step), so what the coder then does
-//! outbound needs the person's confirmation like the parent's would.
+//! it has, every target gets the strict rules, and the child's own conversation is tainted too, so
+//! what the coder then does outbound needs the person's confirmation like the parent's would. The
+//! taint is in place before the child can run anything: a new child conversation is created first
+//! (kagent's MCP `create_session`, with the person's token, no message: nothing runs), then marked
+//! (`POST /taint` with its id; it must succeed), and only then is the task sent, with that id. A
+//! remembered child is first checked with kagent (`get_session`, the person's token: it must be
+//! theirs and the target's) and marked before the task is sent. Any failure before the send: the
+//! task isn't sent.
 //!
-//! Child conversations are remembered per (caller, parent session, target), in memory and, with
-//! `CHILDREN_STORE=kubernetes`, in ConfigMaps ([`children`]), so a restart continues them.
+//! Child conversations are remembered per (person, caller, parent session, target), in memory and,
+//! with `CHILDREN_STORE=kubernetes`, in ConfigMaps ([`children`]), so a restart continues them.
 //!
 //! A second tool, `request_approval` (D2), lets the assistant ask the person up front: it posts
 //! the outbound calls it plans to the broker (`POST /approval`), which holds them as one card in
@@ -83,6 +88,8 @@ const QUESTION_CHARS: usize = 300;
 const CHOICE_CHARS: usize = 120;
 /// How long cancelling a delegate's parked task may take.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one of kagent's session tools (create, get, delete) may take.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unicode format characters (General_Category Cf): invisible, so text could read as something it
 /// isn't. The app's confirmation cards drop the same set (src/backend/confirm.rs).
@@ -521,6 +528,12 @@ pub fn token_claims(token: &str) -> String {
     format!("azp={} oid={} aud={}", claim(&["azp", "appid"]), claim(&["oid"]), claim(&["aud"]))
 }
 
+/// The person a token is for: its `oid` claim (as [`token_claims`] reads it), or `-`. Only a key
+/// for remembering child conversations; kagent checks the token itself.
+pub fn person_of(token: &str) -> String {
+    token_claims(token).split(' ').find_map(|f| f.strip_prefix("oid=")).unwrap_or("-").to_string()
+}
+
 /// The `name` of `namespace/name`, for the person-facing text ("mail is still working").
 fn short(agent: &str) -> &str {
     agent.rsplit('/').next().unwrap_or(agent)
@@ -563,20 +576,14 @@ struct Turn {
     bytes: usize,
     /// Result events read (an error envelope is not one).
     events: usize,
-    /// The child conversation is known to be tainted (or needn't be).
-    child_tainted: bool,
-    /// Marking it tainted failed: the turn is abandoned.
-    taint_failed: bool,
 }
 
 /// How one delegate turn went.
 struct TurnOutcome {
     end: TurnEnd,
     context_id: Option<String>,
-    task_id: Option<String>,
     /// The agent reported anything (a turn refused up front reported nothing).
     progressed: bool,
-    taint_failed: bool,
 }
 
 const FINAL_STATES: [&str; 6] = ["completed", "failed", "canceled", "rejected", "input-required", "auth-required"];
@@ -737,13 +744,14 @@ pub fn init_logging() {
 }
 
 /// (caller, parent session, target).
-type ContextKey = (String, String, String);
+type ContextKey = children::Parent;
 
 /// The delegation service. Cheap to clone; clones share the child-context map.
 #[derive(Clone)]
 pub struct Delegate {
     config: Arc<Config>,
-    /// (caller, parent session, target) → the child's kagent context id, as seen by this process.
+    /// (person, caller, parent session, target) → the child's kagent context id, as seen by this
+    /// process.
     contexts: Arc<Mutex<HashMap<ContextKey, String>>>,
     /// The same, kept in the cluster ([`children`]) so a restart continues the child
     /// conversations; `None` keeps them in memory only.
@@ -786,7 +794,7 @@ impl Delegate {
             return Some(ctx);
         }
         let store = self.store.as_ref()?;
-        match store.get(&key.0, &key.1, &key.2).await {
+        match store.get(key).await {
             Ok(Some(ctx)) => {
                 self.contexts.lock().unwrap().insert(key.clone(), ctx.clone());
                 Some(ctx)
@@ -809,7 +817,7 @@ impl Delegate {
             };
         }
         if let Some(store) = &self.store
-            && let Err(e) = store.set(&key.0, &key.1, &key.2, ctx).await
+            && let Err(e) = store.set(key, ctx).await
         {
             log::warn!("children store write failed (a restart would start a new child conversation): {e:#}");
         }
@@ -998,7 +1006,12 @@ impl Delegate {
             )));
         }
         let name = short(target);
-        let key = (c.caller.clone(), c.session.clone(), target.to_string());
+        let key = children::Parent {
+            person: person_of(c.token.expose_secret()),
+            caller: c.caller.clone(),
+            session: c.session.clone(),
+            target: target.to_string(),
+        };
         // A target that isn't a data source (the coder) may be working for a parent that has seen
         // mail: then its own conversation is tainted too, so its outbound steps need the person's
         // confirmation, and its answer comes back under the strict rules. A data source's (mail's)
@@ -1006,25 +1019,13 @@ impl Delegate {
         let tainting = self.config.tainting.contains(target);
         let parent_tainted = !tainting && self.parent_tainted(&c.session).await;
         let limits = self.config.limits_for(target, parent_tainted);
-        let mut known = self.known(&key).await;
-        if parent_tainted
-            && let Some(ctx) = &known
-            && let Err(e) = self.taint(ctx, target).await
-        {
-            log::warn!("taint child target={target} context={ctx} failed: {e}");
-            return Err(Refusal::in_context(
-                format!(
-                    "Botabot could not record that {name}'s conversation has seen your data, so it wasn't asked; try again"
-                ),
-                target,
-                Some(ctx.clone()),
-            ));
-        }
         let started = Instant::now();
-        let mut turn = self.turn(target, &c.token, &args.task, known.clone(), parent_tainted).await;
-        // kagent refused the stored child context before the turn started (it may have been
-        // deleted): forget it and try once in a new context.
-        if known.is_some() && !turn.progressed && !turn.taint_failed && matches!(turn.end, TurnEnd::Broken(_)) {
+        let mut known = self.known(&key).await;
+        let mut context = self.child_context(c, &key, &mut known, parent_tainted).await?;
+        let mut turn = self.turn(target, &c.token, &args.task, context.clone()).await;
+        // kagent refused the remembered child context before the turn started (it may have been
+        // deleted): forget it and try once in a new context (made and marked first, as above).
+        if known.is_some() && !turn.progressed && matches!(turn.end, TurnEnd::Broken(_)) {
             log::info!(
                 "ask_agent caller={} target={target} session={} context={} outcome=stale-context-retry",
                 c.caller,
@@ -1033,7 +1034,8 @@ impl Delegate {
             );
             self.remember(&key, None).await;
             known = None;
-            turn = self.turn(target, &c.token, &args.task, None, parent_tainted).await;
+            context = self.child_context(c, &key, &mut known, parent_tainted).await?;
+            turn = self.turn(target, &c.token, &args.task, context.clone()).await;
         }
         let context_id = turn.context_id.clone();
         let log_end = |outcome: &str, answer_chars: usize| {
@@ -1046,16 +1048,6 @@ impl Delegate {
                 started.elapsed().as_millis()
             )
         };
-        if turn.taint_failed {
-            // The child started but couldn't be marked: stop it, and don't keep its conversation.
-            if let Some(id) = &turn.task_id {
-                let _ = self.cancel(target, &c.token, id).await;
-            }
-            log_end("child-taint-failed", 0);
-            return Err(Refusal::new(format!(
-                "Botabot could not record that {name}'s conversation has seen your data, so it was stopped; try again"
-            )));
-        }
         if let Some(ctx) = &context_id {
             self.remember(&key, Some(ctx)).await;
         }
@@ -1130,64 +1122,164 @@ impl Delegate {
         })
     }
 
-    /// Sends `task` to `target` (in `context`, if known) and reads its stream to a final state or
-    /// the timeout. With `taint_child`, a new child conversation is marked tainted as soon as its
-    /// id is seen (before its first step can reach a gated tool), and the turn is abandoned if
-    /// that fails. (A known one was marked before the task was sent.)
-    async fn turn(
+    /// The child conversation to send the task in. For a parent that hasn't seen mail: the
+    /// remembered one, or `None` (kagent starts one). For one that has, the child must be marked
+    /// tainted before it can run anything: a remembered child is checked with kagent (the person's,
+    /// the target's) and marked; otherwise (or if that check fails) a new one is created without a
+    /// message and marked. Any failure: a refusal, and nothing is sent.
+    async fn child_context(
         &self,
-        target: &str,
-        token: &Secret,
-        task: &str,
-        context: Option<String>,
-        taint_child: bool,
-    ) -> TurnOutcome {
+        c: &Caller,
+        key: &ContextKey,
+        known: &mut Option<String>,
+        parent_tainted: bool,
+    ) -> Result<Option<String>, Refusal> {
+        let target = key.target.as_str();
+        if !parent_tainted {
+            return Ok(known.clone());
+        }
+        let name = short(target);
+        let unmarked = |ctx: Option<String>| {
+            Refusal::in_context(
+                format!(
+                    "Botabot could not record that {name}'s conversation has seen your data, so it wasn't asked; try again"
+                ),
+                target,
+                ctx,
+            )
+        };
+        if let Some(ctx) = known.clone() {
+            if self.owns_child(&c.token, &ctx, target).await {
+                if let Err(e) = self.taint(&ctx, target).await {
+                    log::warn!("taint child target={target} context={ctx} failed: {e}");
+                    return Err(unmarked(Some(ctx)));
+                }
+                return Ok(Some(ctx));
+            }
+            log::warn!(
+                "ask_agent caller={} target={target} session={} context={ctx} outcome=remembered-child-not-theirs (a new one starts)",
+                c.caller,
+                c.session
+            );
+            self.remember(key, None).await;
+            *known = None;
+        }
+        let ctx = self.create_child(&c.token, target).await.map_err(|e| {
+            log::warn!("create child target={target} session={} failed: {e}", c.session);
+            Refusal::in_context(format!("could not start {name}'s conversation: {e}; try again"), target, None)
+        })?;
+        if let Err(e) = self.taint(&ctx, target).await {
+            log::warn!("taint child target={target} context={ctx} failed: {e}");
+            // Nothing ran in it: remove it rather than leave an empty conversation.
+            self.delete_child(&c.token, &ctx).await;
+            return Err(unmarked(None));
+        }
+        Ok(Some(ctx))
+    }
+
+    /// One of kagent's MCP tools (`{kagent_url}/mcp`, stateless), with the person's token: its
+    /// `structuredContent`, or what went wrong (never the token).
+    async fn kagent_tool(&self, token: &Secret, tool: &str, arguments: Value) -> Result<Value, String> {
+        let url = format!("{}/mcp", self.config.kagent_url);
+        let auth = token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}});
+        let started = Instant::now();
+        let sent = self
+            .client
+            .post(&url)
+            .timeout(SESSION_TIMEOUT)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&body)
+            .send()
+            .await;
+        let status = sent.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
+        log::info!(
+            "upstream connector=delegate-mcp method={tool} path=/mcp status={status} latency_ms={}",
+            started.elapsed().as_millis()
+        );
+        let resp = sent.map_err(|_| "could not reach kagent".to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("kagent returned {}", resp.status().as_u16()));
+        }
+        let text = resp.text().await.map_err(|_| "kagent's answer broke off".to_string())?;
+        let json = text.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap_or(text.trim());
+        let reply: Value = serde_json::from_str(json).map_err(|_| "kagent's answer isn't JSON".to_string())?;
+        if reply.get("error").is_some() || reply.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+            return Err(format!("kagent refused {tool}"));
+        }
+        reply
+            .pointer("/result/structuredContent")
+            .cloned()
+            .ok_or_else(|| format!("kagent's {tool} answer has no content"))
+    }
+
+    /// A new conversation with `target`, as the person, with no message (nothing runs in it yet).
+    async fn create_child(&self, token: &Secret, target: &str) -> Result<String, String> {
+        let (namespace, name) = target.split_once('/').ok_or("bad target")?;
+        let out = self
+            .kagent_tool(
+                token,
+                "create_session",
+                json!({"agent": {"namespace": namespace, "name": name}, "request_id": uuid::Uuid::new_v4().to_string()}),
+            )
+            .await?;
+        let id = out.pointer("/session/id").and_then(Value::as_str).unwrap_or("");
+        let agent = out.pointer("/session/agent").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() || id.len() > MAX_HEADER_CHARS || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("kagent's new conversation has no usable id".into());
+        }
+        if agent != target {
+            return Err("kagent made the conversation for another agent".into());
+        }
+        Ok(id.to_string())
+    }
+
+    /// Whether kagent shows `ctx` to the person as a conversation with `target`.
+    async fn owns_child(&self, token: &Secret, ctx: &str, target: &str) -> bool {
+        match self
+            .kagent_tool(token, "get_session", json!({"session_id": ctx, "last_turns": 1, "max_bytes": 4096}))
+            .await
+        {
+            Ok(out) => {
+                out.pointer("/session/id").and_then(Value::as_str) == Some(ctx)
+                    && out.pointer("/session/agent").and_then(Value::as_str) == Some(target)
+            }
+            Err(e) => {
+                log::warn!("get_session context={ctx}: {e}");
+                false
+            }
+        }
+    }
+
+    /// Best effort: deletes a conversation this call made and never used.
+    async fn delete_child(&self, token: &Secret, ctx: &str) {
+        if let Err(e) = self.kagent_tool(token, "delete_session", json!({"session_id": ctx})).await {
+            log::warn!("delete unused child context={ctx}: {e}");
+        }
+    }
+
+    /// Sends `task` to `target` (in `context`, if given) and reads its stream to a final state or
+    /// the timeout.
+    async fn turn(&self, target: &str, token: &Secret, task: &str, context: Option<String>) -> TurnOutcome {
         let mut message =
             json!({"role": "ROLE_USER", "messageId": uuid::Uuid::new_v4().to_string(), "parts": [{"text": task}]});
-        let known = context.is_some();
         if let Some(ctx) = &context {
             message["contextId"] = json!(ctx);
         }
         let body = json!({"jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": "SendStreamingMessage",
             "params": {"message": message}});
-        let mut turn = Turn { context_id: context, child_tainted: known || !taint_child, ..Turn::default() };
-        let taint_target = taint_child.then_some(target);
-        let read =
-            tokio::time::timeout(self.config.timeout, self.stream(target, token, &body, &mut turn, taint_target)).await;
-        let mut read = read.ok();
-        // A reply that came whole (not streamed): mark the child now, or withhold it.
-        if !turn.child_tainted
-            && !turn.taint_failed
-            && let Some(ctx) = turn.context_id.clone()
-        {
-            if self.taint(&ctx, target).await.is_ok() {
-                turn.child_tainted = true;
-            } else {
-                turn.taint_failed = true;
-                read = Some(Err("could not mark the child conversation".into()));
-            }
-        }
+        let mut turn = Turn { context_id: context, ..Turn::default() };
+        let read = tokio::time::timeout(self.config.timeout, self.stream(target, token, &body, &mut turn)).await;
         let end = match read {
-            Some(r) => turn.end(r, false),
-            None => turn.end(Ok(()), true),
+            Ok(r) => turn.end(r, false),
+            Err(_) => turn.end(Ok(()), true),
         };
-        TurnOutcome {
-            end,
-            context_id: turn.context_id,
-            task_id: turn.task_id,
-            progressed: turn.events > 0,
-            taint_failed: turn.taint_failed,
-        }
+        TurnOutcome { end, context_id: turn.context_id, progressed: turn.events > 0 }
     }
 
-    async fn stream(
-        &self,
-        target: &str,
-        token: &Secret,
-        body: &Value,
-        turn: &mut Turn,
-        taint_target: Option<&str>,
-    ) -> Result<(), String> {
+    async fn stream(&self, target: &str, token: &Secret, body: &Value, turn: &mut Turn) -> Result<(), String> {
         let url = format!("{}/agents/{target}", self.config.kagent_url);
         let auth = token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
         let started = Instant::now();
@@ -1237,17 +1329,6 @@ impl Delegate {
                     data.push_str(rest.trim_start());
                 } else if line.is_empty() && !data.is_empty() {
                     Self::event(turn, &std::mem::take(&mut data))?;
-                    if let Some(t) = taint_target
-                        && !turn.child_tainted
-                        && let Some(ctx) = turn.context_id.clone()
-                    {
-                        if let Err(e) = self.taint(&ctx, t).await {
-                            log::warn!("taint child target={t} context={ctx} failed: {e}");
-                            turn.taint_failed = true;
-                            return Err("could not mark the child conversation".into());
-                        }
-                        turn.child_tainted = true;
-                    }
                     // kagent may keep the stream open after the final state: stop here.
                     if turn.finished() {
                         return Ok(());

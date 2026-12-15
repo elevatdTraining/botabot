@@ -1,8 +1,10 @@
 //! Where each parent conversation's child conversations are remembered, so a restart of
-//! delegate-mcp doesn't start the coder (or mail) afresh: one ConfigMap per parent (caller,
+//! delegate-mcp doesn't start the coder (or mail) afresh: one ConfigMap per parent (person, caller,
 //! session) in delegate-mcp's own namespace, holding only ids — `data` maps each target
-//! (`kagent.coder` for `kagent/coder`) to the child's kagent context id. The ConfigMap's name is a
-//! hash of the caller and session, so neither is spelled out in a name; the annotation
+//! (`kagent.coder` for `kagent/coder`) to `<child context id> <binding>`, the binding being a hash
+//! of (person, caller, parent session, target) that [`KubeChildren::get`] checks, so an entry
+//! copied to another parent's ConfigMap (or another target's key) is discarded, not used. The
+//! ConfigMap's name is a hash of the person, caller and session, so none is spelled out; the annotation
 //! `botabot.dev/last-used` (Unix seconds) drives [`KubeChildren::sweep`], which removes a parent
 //! idle longer than kagent keeps an idle session (7 days).
 //!
@@ -24,15 +26,44 @@ pub const LAST_USED: &str = "botabot.dev/last-used";
 pub const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-/// The ConfigMap name for a parent: `delegate-children-` and 40 hex characters of
-/// SHA-256(caller NUL session).
-pub fn name(caller: &str, session: &str) -> String {
+/// Hex SHA-256 of the parts, each followed by NUL.
+fn digest(parts: &[&str]) -> String {
     let mut h = Sha256::new();
-    h.update(caller.as_bytes());
-    h.update([0]);
-    h.update(session.as_bytes());
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("delegate-children-{}", &hex[..40])
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0]);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The ConfigMap name for a parent: `delegate-children-` and 40 hex characters of
+/// SHA-256(person, caller, session).
+pub fn name(person: &str, caller: &str, session: &str) -> String {
+    format!("delegate-children-{}", &digest(&[person, caller, session])[..40])
+}
+
+/// What a remembered child is bound to: SHA-256 of (`bind`, person, caller, session, target).
+pub fn binding(person: &str, caller: &str, session: &str, target: &str) -> String {
+    digest(&["bind", person, caller, session, target])
+}
+
+/// Who a child conversation belongs to: the person (their token's `oid`), the calling agent, the
+/// parent session and the target.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Parent {
+    pub person: String,
+    pub caller: String,
+    pub session: String,
+    pub target: String,
+}
+
+impl Parent {
+    fn name(&self) -> String {
+        name(&self.person, &self.caller, &self.session)
+    }
+    fn binding(&self) -> String {
+        binding(&self.person, &self.caller, &self.session, &self.target)
+    }
 }
 
 /// A target as a ConfigMap data key: `kagent/coder` → `kagent.coder` (agent refs are
@@ -112,22 +143,33 @@ impl KubeChildren {
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
-    /// The child context of (caller, session) for `target`, if one is remembered.
-    pub async fn get(&self, caller: &str, session: &str, target: &str) -> anyhow::Result<Option<String>> {
-        let (status, cm) = self.send(reqwest::Method::GET, &self.path(Some(&name(caller, session))), None).await?;
+    /// The child context remembered for `parent`, if one is, and its binding matches (an entry
+    /// that doesn't is reported as an error and not used). A ConfigMap without delegate-mcp's
+    /// label isn't read.
+    pub async fn get(&self, parent: &Parent) -> anyhow::Result<Option<String>> {
+        let (status, cm) = self.send(reqwest::Method::GET, &self.path(Some(&parent.name())), None).await?;
         match status {
-            404 => Ok(None),
-            200 => Ok(cm["data"][key(target)].as_str().filter(|c| !c.is_empty()).map(str::to_string)),
+            404 => return Ok(None),
+            200 => {}
             s => bail!("reading the child conversations: HTTP {s}"),
+        }
+        if cm["metadata"]["labels"][LABEL] != "true" {
+            bail!("the child conversations' ConfigMap has no {LABEL} label: not used");
+        }
+        let Some(entry) = cm["data"][key(&parent.target)].as_str().filter(|c| !c.is_empty()) else { return Ok(None) };
+        match entry.split_once(' ') {
+            Some((ctx, bound)) if bound == parent.binding() && !ctx.is_empty() => Ok(Some(ctx.to_string())),
+            _ => bail!("a remembered child conversation isn't bound to this parent: not used"),
         }
     }
 
-    /// Remembers `context` as (caller, session)'s child for `target` (or forgets it with `None`),
-    /// and marks the parent used now.
-    pub async fn set(&self, caller: &str, session: &str, target: &str, context: Option<&str>) -> anyhow::Result<()> {
-        let name = name(caller, session);
+    /// Remembers `context` as `parent`'s child (or forgets it with `None`), and marks the parent
+    /// used now.
+    pub async fn set(&self, parent: &Parent, context: Option<&str>) -> anyhow::Result<()> {
+        let name = parent.name();
         let used = now().to_string();
-        let patch = json!({"metadata": {"annotations": {LAST_USED: used}}, "data": {key(target): context}});
+        let entry = context.map(|c| format!("{c} {}", parent.binding()));
+        let patch = json!({"metadata": {"annotations": {LAST_USED: used}}, "data": {key(&parent.target): entry}});
         let (status, _) = self
             .send(reqwest::Method::PATCH, &self.path(Some(&name)), Some(("application/merge-patch+json", &patch)))
             .await?;
@@ -144,7 +186,7 @@ impl KubeChildren {
                         "labels": {LABEL: "true", "app.kubernetes.io/managed-by": "delegate-mcp"},
                         "annotations": {LAST_USED: used},
                     },
-                    "data": {key(target): context},
+                    "data": {key(&parent.target): entry},
                 });
                 let (status, _) =
                     self.send(reqwest::Method::POST, &self.path(None), Some(("application/json", &cm))).await?;
@@ -171,6 +213,9 @@ impl KubeChildren {
             let Some(name) = cm["metadata"]["name"].as_str().filter(|n| n.starts_with("delegate-children-")) else {
                 continue;
             };
+            if cm["metadata"]["labels"]["app.kubernetes.io/managed-by"] != "delegate-mcp" {
+                continue;
+            }
             // No readable stamp: treated as old.
             let used =
                 cm["metadata"]["annotations"][LAST_USED].as_str().and_then(|u| u.parse::<u64>().ok()).unwrap_or(0);

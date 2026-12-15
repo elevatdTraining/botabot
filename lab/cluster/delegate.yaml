@@ -16,9 +16,13 @@
 #         person's confirmation)
 #         asking the coder ──▶ ms-broker :8083 POST /taint/status: has the parent seen mail? If so
 #         (or unknown) the coder's answer gets mail's strict rules and its own conversation is
-#         tainted too (POST /taint, before its first step); otherwise ANSWER_LIMITS' longer cap
-#       child conversations, (caller, parent session, target) → context id, ids only ──▶ one
-#         ConfigMap per parent in this namespace (CHILDREN_STORE), so a restart continues them
+#         tainted before it can run anything: a new one is made first (kagent MCP create_session,
+#         the person's token, no message), marked (POST /taint, must succeed), and only then sent
+#         the task, in it; a remembered one is checked as the person's (get_session) and marked
+#         before the send. Any failure: nothing is sent. Otherwise ANSWER_LIMITS' longer cap
+#       child conversations, (person, caller, parent session, target) → context id and a binding
+#         hash, ids only ──▶ one ConfigMap per parent in this namespace (CHILDREN_STORE), so a
+#         restart continues them
 #       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
 #         every planned call), then GET /approval/<id>?wait=120 (long-poll; the route's request
 #         timeout is 0s, the MCP backend's 330s, and the assistant's MCP client's 330 s:
@@ -30,7 +34,7 @@
 # API and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.5.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.5.0
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.6.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.6.0
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
@@ -94,7 +98,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.5.0
+          image: botabot/delegate-mcp:0.6.0
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
