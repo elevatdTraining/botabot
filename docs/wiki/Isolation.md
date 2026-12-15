@@ -16,7 +16,8 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 | **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. The server also refuses tickers and dates that aren't plain symbols, so a `../` path can't reach other Polygon endpoints through an allowed tool. Every call logged with the session. | `polygon.yaml`, `connectors/polygon/` |
 | **Tools gateway — Linear** (`tools`) | Every Linear write except creating/updating issues (`save_issue`) and comments (`save_comment`) — deletes, admin, project/release mutations are refused (e.g. `save_project`). The key is held at the gateway as a `Bearer` token and added per call; the sandbox can't reach `mcp.linear.app`. Actions are attributed to the key owner (the user); every call logged with the session. | `linear.yaml` |
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
-| **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly. Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp`. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml` |
+| **Mail, delegation and confirmations** | Mail beyond the person's own, read-only; any agent but the assistant and `probe` delegating; mail's text driving outbound tools unconfirmed. Checks below. | `mail.yaml`, `delegate.yaml`, `exa.yaml`, `linear.yaml` |
+| **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly (IMDS only for `ms-broker`). Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp`. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. | `claude-locked.yaml`, `lab/harness/` |
 | **Upstream permissions** | The person's own GitHub permissions; Exa's, Polygon's and the person's Linear account limits. | GitHub, Exa, Polygon, Linear |
 
@@ -157,6 +158,8 @@ internal systems.
 
 ## Not yet proven
 
+- **Ask first (D2).** `request_approval`, where the assistant asks for the person's Allow before a risky action, is the next task (BOT-16 Task 12) and isn't built. D1's holds (after mail) are.
+- **Broker uptime.** The `tools` gateway's ext_authz to `ms-broker :8084` is fail-closed: if the broker is down, Exa and Linear calls are refused too. That is by design, not tested by a check.
 - **One sandbox reading another's tasks.** The runtime gateway forwards the task API
   (`kagent.runtime.v1`) to the controller. Whether the controller ties each call to the calling
   sandbox's own session, so one sandbox can't read or write another person's tasks by naming

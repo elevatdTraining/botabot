@@ -17,7 +17,7 @@ Botabot ──(Entra sign-in)──► botabot-lab:8083 ── kagent gateway (t
 | kind node | Kubernetes 1.37.0 | |
 | kagent | 1.0.1 | trusted-proxy mode: the user comes from the gateway-checked token |
 | agentgateway | v1.8.1 | `llm`, `kagent`, `kagent-runtime`, `tools`, `git`, `anthropic-wif` |
-| Entra | Free tenant | Each agent is an ordinary app registration. Entra **Agent ID** comes with Microsoft Agent 365 (about $15 per user per month); the token shape is the same, so switching later only changes how agents get their credential. |
+| Entra | Free tenant + Agent ID | Entra **Agent ID**: blueprint `botabot-lab-agents`, one agent identity per kagent agent (assistant, mail, probe, delegate-probe, mail-probe), credential = the VM's managed identity `botabot-lab-broker` (no secret). `botabot-lab-link` is the app for the one-time "Connect Microsoft 365" sign-in. See `docs/wiki/Agent-Identity.md`. |
 | Tailscale | operator chart 1.106.5 | the tailnet itself is code in `infra/tailnet` |
 
 ## Where things are
@@ -25,13 +25,14 @@ Botabot ──(Entra sign-in)──► botabot-lab:8083 ── kagent gateway (t
 | Path | What |
 | --- | --- |
 | `lab/vm.sh` | Create, start, stop and destroy the VM; publish it on the tailnet (`tailnet`) |
-| `lab/tofu/` | The Entra side: server API and roles, the Botabot app, agent apps, test users → `lab/out/` |
+| `lab/tofu/` | The Entra side: server API and roles, the Botabot app, the Agent ID blueprint and agent identities (`agents.tf`), the link app (`link.tf`), test users → `lab/out/` |
 | `lab/kind.yaml`, `lab/cluster/install/` | The kind cluster and the base install: Agent Substrate and kagent (helm) |
 | `lab/cluster/` | Everything applied on top, with its own README (read it in order) |
-| `lab/isolation.sh` | The isolation proof, run inside a live sandbox. See `docs/wiki/Isolation.md`. |
+| `lab/isolation.sh` | The isolation proof, run inside a live sandbox, including delegation and confirmations (`MAIL_REQUIRE_LINK=1` once connected). See `docs/wiki/Isolation.md`. |
 | `lab/tailscale-operator.sh` | The Tailscale Kubernetes operator |
 | `lab/harness/`, `lab/llm-guard/`, `lab/git-broker/` | Images the cluster builds: the locked Claude Code runtime, the model-request guard, the git broker |
 | `connectors/polygon/` | The Polygon MCP server (Rust) |
+| `connectors/ms-broker/`, `connectors/mail/`, `connectors/delegate/` | The Microsoft 365 broker (Agent ID exchange, link, taint, confirmations), the mail connector, and `delegate-mcp` (`ask_agent`) (Rust) |
 | `infra/tailnet/` | Tailnet policy, tags, OAuth clients and Services (OpenTofu) |
 
 Generated files go in `lab/out/` (git-ignored; secrets are mode 0600).
@@ -48,7 +49,7 @@ lab/vm.sh stop               # done for the day (deallocates: compute isn't bill
 ```
 
 In Botabot: sign in with Entra ID, add a **kagent** session pointing at `http://botabot-lab:8083`,
-and pick an agent (`kagent/assistant`, `kagent/coder`, `kagent/k8s-helper`).
+and pick an agent (`kagent/assistant`, `kagent/coder`, `kagent/k8s-helper`, `kagent/mail`). Mail needs a one-time "Connect Microsoft 365" in the app (Settings).
 
 Over ssh: `ssh botabot@botabot-lab kubectl ...`. Your local kubectl context is not the lab.
 

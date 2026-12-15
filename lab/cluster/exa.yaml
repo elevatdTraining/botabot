@@ -92,7 +92,9 @@ spec:
 ---
 # D1: the broker (ext_authz on :8084) reads the JSON-RPC body and passes everything except a gated
 # tools/call (web_search_exa, web_fetch_exa) in a session tainted by mail, which it holds for the
-# person's confirmation (403 "needs your confirmation in Botabot: ..."). Without forwardBody the
+# person's confirmation (403 "needs your confirmation in Botabot: ..."). This ext_authz is
+# fail-closed: if ms-broker is down, Exa and Linear reads fail too, so they depend on broker uptime.
+# Without forwardBody the
 # broker would see an empty body and pass every call, so lab/isolation.sh proves it is on.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy

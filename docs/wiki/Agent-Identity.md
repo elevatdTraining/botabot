@@ -7,7 +7,7 @@ Three identities ride along with every prompt:
 | The person | Entra user + `Botabot.User` role | Entra sign-in (OIDC + PKCE) | ✅ server / 🔜 at the gateway |
 | The agent session | Substrate actor JWT | Substrate's signer, checked by kagent | ✅ |
 | The cluster | Kubernetes service account | Anthropic WIF | ✅ |
-| The agent, in Entra | Entra **agent identity** | Entra Agent ID | 🔜 |
+| The agent, in Entra | Entra **agent identity** | Entra Agent ID | ✅ |
 
 ## In the cluster: actor identity ✅
 
@@ -29,7 +29,19 @@ sequenceDiagram
 - The token names the **session**; kagent maps it to the **agent**, checking signature, session binding and that the agent still exists.
 - Labels are read live: relabelling an agent changes what tools allow on the next call.
 
-## In Entra: Agent ID 🔜
+## In Entra: Agent ID ✅
+
+Built and live (BOT-16, 2026-12-14). One blueprint, `botabot-lab-agents`, and one agent identity
+each for `kagent/assistant`, `kagent/mail`, `kagent/probe`, `kagent/delegate-probe` and
+`kagent/mail-probe` (`lab/tofu/agents.tf`). The blueprint's credential is the VM's user-assigned
+managed identity `botabot-lab-broker`, read through IMDS; only `ms-broker` may reach IMDS, so no
+secret exists anywhere. The blueprint can't be an auth-code client (AADSTS82018), so a separate
+link app, `botabot-lab-link` (`lab/tofu/link.tf`), handles the one-time "Connect Microsoft 365"
+sign-in. `ms-broker` does the exchange below and hands gateways a finished token; the agent
+only ever sees a placeholder. What uses it: mail (`docs/wiki/Mail-Architecture.md`) and agent
+delegation, where `ask_agent` passes the caller's own Agent ID token to kagent
+(`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`). The sections below describe
+the design as built.
 
 Each kagent agent gets an Entra **agent identity**, created from one **agent identity blueprint**
 for Botabot. Microsoft services (Graph, WorkIQ) then see *which agent*, and optionally *for whom*.
@@ -60,9 +72,9 @@ sequenceDiagram
     EG->>G: call as kagent/coder
 ```
 
-### Acting for a user (WorkIQ, mail, files)
+### Acting for a user (mail, delegation; WorkIQ and files next)
 
-Same two steps; step 2 also carries the user's token and `requested_token_use=on_behalf_of`.
+Three steps in `ms-broker`: T1 from the blueprint (with `fmi_path`), then the person's link token redeemed on behalf of the agent identity (`requested_token_use=on_behalf_of`). The result names the agent (`azp`) and the person (`oid`).
 
 ```mermaid
 flowchart LR
@@ -83,8 +95,7 @@ flowchart LR
 | User delegation | Botabot requests a user token for the blueprint and hands it to the broker for the session |
 | Consent | Delegated permissions pre-authorized on the blueprint (agent identities can't run interactive consent) |
 
-**Open questions:** how the user's token reaches the broker per session; which Microsoft APIs
-(WorkIQ, Graph) and permissions to start with.
+**Still open:** which further Microsoft APIs (WorkIQ, files) and permissions to add after mail.
 
 References: Microsoft Learn: [Agent identities](https://learn.microsoft.com/en-us/entra/agent-id/agent-identities),
 [On-behalf-of flow](https://learn.microsoft.com/en-us/entra/agent-id/agent-on-behalf-of-oauth-flow),

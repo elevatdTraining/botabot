@@ -1,6 +1,6 @@
 # Architecture
 
-**As of 2026-12-14.** The whole system, from the Botabot app on your Mac to the agents' sandboxes, the gateways they must go through, the connectors behind those gateways, and the outside services. A PDF of this page is in `docs/wiki/Architecture.pdf`. Dashed boxes are designed but not built yet.
+**As of 2026-12-14.** The whole system, from the Botabot app on your Mac to the agents' sandboxes, the gateways they must go through, the connectors behind those gateways, and the outside services. A PDF of this page is in `docs/wiki/Architecture.pdf`. Dashed boxes are designed but not built yet (nothing is dashed now).
 
 ```mermaid
 flowchart TB
@@ -18,7 +18,7 @@ flowchart TB
     Srv["Botabot server<br/>sign-in discovery"]:::ui
   end
 
-  ENTRA["Entra ID<br/>sign-in, app roles,<br/>OBO (mail)"]:::ext
+  ENTRA["Entra ID<br/>sign-in, app roles,<br/>Agent ID tokens"]:::ext
   TS["Tailscale<br/>botabot-lab:8083<br/>agentgateway.&lt;tailnet&gt;<br/>/github/callback"]:::ext
 
   subgraph VM["botabot-lab: Azure VM, kind cluster"]
@@ -31,7 +31,7 @@ flowchart TB
         CODER["coder"]:::sbx
         K8S["k8s-helper"]:::sbx
         PROBE["probe<br/>(isolation proof)"]:::sbx
-        MAILAG["mail agent"]:::planned
+        MAILAG["mail agent"]:::sbx
       end
       EGRESS["Substrate egress<br/>grants per agent, adds the<br/>session's actor token"]:::ctl
     end
@@ -39,9 +39,10 @@ flowchart TB
     subgraph AGW["agentgateway: every way out"]
       RT["kagent-runtime<br/>runtime gRPC only"]:::gw
       LLM["llm<br/>actor token required,<br/>llm-guard check, WIF token"]:::gw
-      TOOLS["tools<br/>per-tool allow-lists<br/>exa · polygon · linear"]:::gw
+      TOOLS["tools<br/>per-tool allow-lists<br/>exa · polygon · linear<br/>holds after mail (ext_authz)"]:::gw
       GIT["git<br/>to git-broker"]:::gw
-      MAILGW["mail<br/>ext_authz + OBO"]:::planned
+      MAILGW["mail<br/>ext_authz, 3 tools"]:::gw
+      DELGW["delegate<br/>ext_authz, ask_agent only"]:::gw
     end
 
     subgraph CONN["connectors and helpers"]
@@ -49,7 +50,8 @@ flowchart TB
       WIF["anthropic-wif<br/>token refresher"]:::conn
       POLY["polygon-mcp (Rust)"]:::conn
       BROKER["git-broker (Go)<br/>person's GitHub token"]:::conn
-      MSB["ms-broker + mail-mcp<br/>(Rust)"]:::planned
+      MSB["ms-broker + mail-mcp<br/>Agent ID exchange, taint,<br/>confirmations (Rust)"]:::conn
+      DMCP["delegate-mcp (Rust)<br/>ask_agent"]:::conn
     end
   end
 
@@ -59,7 +61,7 @@ flowchart TB
     PG["Polygon.io"]:::ext
     LIN["Linear"]:::ext
     GH["GitHub"]:::ext
-    GRAPH["Microsoft Graph"]:::planned
+    GRAPH["Microsoft Graph"]:::ext
   end
 
   UI -- 1 --> Srv
@@ -72,7 +74,8 @@ flowchart TB
   EGRESS --> LLM
   EGRESS --> TOOLS
   EGRESS --> GIT
-  EGRESS -.-> MAILGW
+  EGRESS --> MAILGW
+  EGRESS --> DELGW --> DMCP
   LLM -- 6 --> GUARD
   WIF -. token .-> LLM
   LLM --> ANT
@@ -80,7 +83,7 @@ flowchart TB
   TOOLS --> POLY --> PG
   TOOLS --> LIN
   GIT -- 8 --> BROKER --> GH
-  MAILGW -.-> MSB -.-> GRAPH
+  MAILGW --> MSB --> GRAPH
   KGW -- 9 --> BROKER
 ```
 
@@ -94,14 +97,17 @@ flowchart TB
 6. Model calls: the `llm` gateway requires the actor token, has `llm-guard` refuse Anthropic's server-side tools, and adds a short-lived Anthropic token that `anthropic-wif` gets by workload identity federation. There is no API key anywhere.
 7. Tools: the `tools` gateway lets through only the allowed tool names for Exa, Polygon (our Rust connector, which holds the Polygon key) and Linear (the gateway holds the key).
 8. Git: the `git` gateway sends clones and pushes to `git-broker`, which works out whose session it is from kagent and uses that person's own GitHub token. Pushes never touch the default branch.
-9. Linking GitHub (and, later, mail) goes from the app through the `kagent` gateway to the broker.
+9. Linking GitHub and "Connect Microsoft 365" (once) go from the app through the `kagent` gateway to the brokers.
+10. Mail: the `mail` gateway asks `ms-broker`, which does the Entra Agent ID exchange (managed identity, then on behalf of the person) and returns a Graph token for that one agent. `mail-mcp` reads only that person's mailbox, read-only.
+11. Delegation: the assistant (or `probe`) calls `ask_agent` on the `delegate` gateway; the broker allows only those two callers; `delegate-mcp` asks `kagent/mail` through the `kagent` gateway as the same person, caps and strips links from the answer, and taints the conversation.
+12. Confirmations (D1): in a conversation tainted by mail, `web_search_exa`, `web_fetch_exa` and Linear writes wait for the person's Allow in the app, and git-broker asks before a push or pull request. The `tools` ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up. Next (not built): the assistant can ask first with `request_approval` (D2).
 
 ## Who can reach what
 
 | From | Can reach | Can't reach |
 |---|---|---|
 | Your Mac (tailnet) | `kagent` gateway (Entra token required), the agentgateway admin UI (`tag:botabot-lab`, owner only) | everything else in the cluster |
-| A sandbox | its granted origins on agentgateway: `kagent-runtime`, `llm`, `tools` (allowed tools only), `git` | the internet, cloud metadata, the Kubernetes API, the kagent controller, connectors directly |
+| A sandbox | its granted origins on agentgateway: `kagent-runtime`, `llm`, `tools` (allowed tools only), `git`, and per agent `mail` or `delegate` | the internet, cloud metadata, the Kubernetes API, the kagent controller, connectors directly |
 | agentgateway | the connectors, and HTTPS out (each gateway only to its own services) | — |
 | A connector or broker | its one upstream over HTTPS | everything else outside (egress NetworkPolicy) |
 | Any other pod | in-cluster services | the internet (default-deny egress in every namespace) |
@@ -114,8 +120,8 @@ flowchart TB
 |---|---|
 | A prompt from Enter to reply | `docs/wiki/Prompt-Flow.md` |
 | Isolation layers and the proof | `docs/wiki/Isolation.md` |
-| Agent identity (actor tokens, OBO) | `docs/wiki/Agent-Identity.md` |
+| Agent identity (actor tokens, Agent ID) | `docs/wiki/Agent-Identity.md` |
 | Model gateway | `docs/wiki/Inference-Gateway.md` |
-| Mail over Graph (planned) | `docs/wiki/Mail-Architecture.md` |
+| Mail over Graph | `docs/wiki/Mail-Architecture.md` |
 | The app's own structure | `README.md` → Architecture |
 | Lab manifests | `lab/cluster/README.md` |

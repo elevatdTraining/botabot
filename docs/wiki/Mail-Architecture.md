@@ -1,8 +1,8 @@
 # Mail over Graph: architecture
 
-**Status:** design, 2026-12-14. Build plan: `docs/superpowers/plans/2026-12-14-mail-over-graph.md`. A PDF of this page is in `docs/wiki/Mail-Architecture.pdf`.
+**Status:** live, 2026-12-14, on Entra Agent ID (BOT-16): the mail agent reads mail as its own agent identity, for the person. Build plans: `docs/superpowers/plans/2026-12-14-mail-over-graph.md` and `2026-12-14-agent-delegation.md`. A PDF of this page is in `docs/wiki/Mail-Architecture.pdf`.
 
-A dedicated `mail` agent reads the signed-in person's own Outlook mail. It can only read, only that person's mailbox, and nothing in its sandbox ever holds a credential.
+A dedicated `mail` agent reads the signed-in person's own Outlook mail. It can only read, only that person's mailbox, and nothing in its sandbox ever holds a credential. Other agents (the assistant, `probe`) reach it only through `ask_agent` (see `docs/superpowers/specs/2026-12-14-agent-delegation-design.md`).
 
 ## The pieces
 
@@ -15,7 +15,7 @@ flowchart LR
 
   subgraph Mac["Your Mac"]
     App["Botabot app"]
-    Link["mail-link.sh<br/>+ browser"]
+    Link["Connect Microsoft 365<br/>(app or mail-link.sh)<br/>+ browser"]
   end
 
   subgraph VM["botabot-lab VM · kind · Tailscale only"]
@@ -46,55 +46,53 @@ flowchart LR
   MGW -- 5 --> Broker
   Broker -- 6 --> Ctl
   Broker -- 7 --> Entra
-  MGW -- 8 --> Entra
-  MGW -- 9 --> Conn -- 10 --> Graph --> Box
+  MGW -- 8 --> Conn -- 9 --> Graph --> Box
 ```
 
 1. You chat with the `mail` agent from the Botabot app, signed in with Entra.
-2. Once per person: link your mailbox through the kagent gateway to `ms-broker`.
-3. You sign in to Entra in the browser (auth code + PKCE); the broker keeps your refresh token.
+2. Once per person: "Connect Microsoft 365" goes through the kagent gateway to `ms-broker`.
+3. You sign in to Entra in the browser (auth code + PKCE) as the link app `botabot-lab-link`; the broker keeps your refresh token. (The Agent ID blueprint can't be an auth-code client, AADSTS82018, so the link app is.)
 4. The agent's tool call leaves the sandbox through Substrate egress, which adds the session's actor token, to the `mail` gateway.
 5. The gateway strips any `x-user-assertion` and asks the broker (ext_authz) whose session this is.
-6. The broker asks kagent which person created the session.
-7. The broker uses that person's refresh token to get a mail-app token, and hands it to the gateway.
-8. The gateway checks the tool against the allow-list, then exchanges the mail-app token for a Graph `Mail.Read` token (OBO).
-9. The gateway calls `mail-mcp` with only the Graph token.
-10. `mail-mcp` reads `/me/...` from Graph and returns capped plain text, marked untrusted.
+6. The broker asks kagent which person created the session and which agent is calling.
+7. The broker does the Agent ID exchange itself: the VM's managed identity (UAMI `botabot-lab-broker`, via IMDS) gets a blueprint token T1 with `fmi_path` naming the agent identity, then the broker redeems that person's link for a Graph token as that agent (on-behalf-of). It hands the gateway a finished Graph token.
+8. The gateway checks the tool against the allow-list and calls `mail-mcp` with only that Graph token. It does no exchange of its own.
+9. `mail-mcp` accepts only Graph-audience tokens, reads `/me/...` from Graph and returns capped plain text, marked untrusted.
 
 | Piece | Holds | Can reach |
 |---|---|---|
 | `mail` agent sandbox | nothing secret (a placeholder header at most) | the `mail` gateway only; no internet, no DNS for Microsoft |
 | Substrate egress | signs a short-lived actor token for the session | the `mail` gateway origin |
-| `mail` gateway | the mail app's client secret (for OBO); exchanged Graph tokens, cached per person | the broker's `:8081`, `mail-mcp`, `login.microsoftonline.com` |
-| `ms-broker` | each person's refresh token for the mail app (Kubernetes Secrets in `mail`) | kagent, `login.microsoftonline.com` |
+| `mail` gateway | no credential: the broker's finished Graph token passes through | the broker's `:8081`, `mail-mcp` |
+| `ms-broker` | each person's refresh token for the link app (Kubernetes Secrets in `mail`); the only pod that may use IMDS (its managed identity is the blueprint credential, no secret) | kagent, `login.microsoftonline.com`, IMDS |
 | `mail-mcp` | nothing: it uses the Graph token on each request and forgets it | `graph.microsoft.com` |
 
-## Linking a mailbox (once per person)
+## Linking Microsoft 365 (once per person)
 
 ```mermaid
 sequenceDiagram
   autonumber
   actor P as Person (sam@)
-  participant S as mail-link.sh / Botabot
+  participant S as Botabot / mail-link.sh
   participant K as kagent gateway
   participant B as ms-broker :8080
   participant E as Entra ID
   P->>S: link my mail
-  S->>K: POST /mail/link (Botabot token)
+  S->>K: POST /link/m365 (Botabot token)
   K->>B: token checked by the gateway
   B->>B: verify again, note oid, make state + PKCE (10 min, single use)
   B-->>S: authorize URL
   S->>E: browser opens the URL, person signs in
-  E->>K: GET /mail/callback?code&state (tailnet URL)
+  E->>K: GET /link/m365/callback?code&state (tailnet URL)
   K->>B: no Entra token, guarded by state
-  B->>E: redeem code (client secret + PKCE verifier)
-  E-->>B: mail-app access token + refresh token
-  B->>B: token oid must equal the oid that started the link, role Botabot.Mail
+  B->>E: redeem code as the link app (managed-identity credential + PKCE verifier)
+  E-->>B: access token (aud = blueprint) + refresh token
+  B->>B: token oid must equal the oid that started the link
   B->>B: store refresh token as Secret mail-link-<hash(oid)>
-  B-->>P: "Mail linked. You can close this tab."
+  B-->>P: "Microsoft 365 connected. You can close this tab."
 ```
 
-Signing in as a different account than the one that started the link stores nothing (step 12), which closes the account-binding gap the git-broker review found.
+Signing in as a different account than the one that started the link stores nothing (step 11), which closes the account-binding gap the git-broker review found.
 
 ## Reading mail (every tool call)
 
@@ -113,38 +111,39 @@ sequenceDiagram
   G->>G: PreRouting: drop any x-user-assertion the caller sent
   G->>B: ext_authz (Authorization only)
   B->>B: actor token → kagent: session, agent, creator oid
-  B->>E: refresh grant for that person (cached until 5 min before expiry)
-  E-->>B: mail-app access token
-  B-->>G: 200 + x-user-assertion: <mail-app token>
+  B->>E: 1. UAMI (IMDS) → T1 for the blueprint, fmi_path = this agent identity
+  B->>E: 2. agent identity + T1 + the person's link token (OBO), scope Graph Mail.Read
+  E-->>B: Graph token as kagent/mail for that person (cached)
+  B-->>G: 200 + Authorization: Bearer <Graph token>
   G->>G: allow-list: list_messages, get_message, search_messages
-  G->>E: OBO (jwt-bearer) → scope Graph Mail.Read (cached per person)
-  E-->>G: Graph token, Mail.Read only
-  G->>C: Authorization: Bearer <Graph token> (no x-user-assertion)
+  G->>C: Authorization: Bearer <Graph token>
   C->>M: GET /v1.0/me/mailFolders/inbox/messages?$top≤25
   M-->>C: messages
   C-->>A: plain text, capped, marked untrusted
 ```
 
-When it fails, the agent is told what to do: an unlinked person gets "hasn't linked mail"; an expired link gets "link your mail again"; a tool outside the allow-list gets "unknown resource".
+When it fails, the agent is told what to do: an unlinked person gets "hasn't connected Microsoft 365"; an expired link gets "connect again"; a tool outside the allow-list gets "unknown resource".
 
 ## Read-only and one-person-only, layer by layer
 
 | Layer | What it stops | Enforced by |
 |---|---|---|
-| Consent | any token that can send, move or delete mail | Entra: `botabot-lab-mail` is consented for delegated `Mail.Read offline_access openid User.Read` only, no application permissions |
+| Consent | any token that can send, move or delete mail | Entra: the blueprint `botabot-lab-agents` is pre-authorized for delegated `Mail.Read` only, no application permissions. The old `botabot-lab-mail` app is deleted |
 | Delegated scope | reading anyone else's mailbox | Graph: delegated `Mail.Read` covers only the signed-in user's mailbox |
-| Tool surface | write, send, attachment or other-user calls | `mail-mcp` has no such tools and no user, mailbox or URL argument; IDs and search text are validated |
+| Tool surface | write, send, attachment or other-user calls | `mail-mcp` has no such tools and no user, mailbox or URL argument; IDs and search text are validated; it sends only Graph-audience tokens to Graph |
 | Gateway allow-list | tools the server offers but we haven't approved (`list_folders`) | `mail` gateway `mcp.authorization` |
-| Identity | an agent acting for the wrong person | the broker maps session → creator via kagent, and uses only that person's refresh token |
+| Identity | an agent acting for the wrong person or as the wrong agent | the broker maps session → creator and calling agent via kagent, uses only that person's link, and exchanges as that agent's identity. Only the mail agents get mail tokens |
 | Forgery | a caller supplying its own assertion | the gateway strips `x-user-assertion` before ext_authz |
 | Network | skipping the gateway, or mail leaving the sandbox | NetworkPolicies (only the `mail` gateway reaches `mail-mcp` and broker `:8081`); egress lockdown; the `mail` agent has no other tools and no egress grants |
 | Content | prompt injection in email | bodies as capped plain text marked untrusted; the agent's prompt; nothing to send data out with |
 
-`lab/isolation.sh` checks each of these (plan Task 10).
+`lab/isolation.sh` checks each of these; the delegation and confirmation checks are in `docs/wiki/Isolation.md`.
+
+Other routes: the broker still serves the pre-Agent-ID `/mail/link`, `/mail/status`, `/mail/unlink` and `/mail/callback` paths as aliases of `/link/m365/...`. `/mail/callback` is no longer published on the tailnet (`lab/vm.sh tailnet` turns it off); the aliases are legacy and can be removed.
 
 ## Gateway OBO spike (agentgateway v1.8.1, 2026-12-14)
 
-The chain was proven in a throwaway namespace with a mock broker and a mock token endpoint:
+Historical: the first design did the OBO exchange in the mail gateway. It now happens in `ms-broker` (Agent ID, three steps), and the gateway no longer exchanges anything. The spike's findings about ext_authz, header stripping and forgery still hold. The chain was proven in a throwaway namespace with a mock broker and a mock token endpoint:
 
 - Route-level `extAuth` runs first; the backend's `auth.oauthTokenExchange` runs after it and sees headers ext_authz added.
 - With `subjectToken.source.header`, the gateway strips that header before the backend. With `source.expression` it **leaks** to the backend: use `header`.
