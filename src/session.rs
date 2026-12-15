@@ -6,7 +6,8 @@ use std::time::{Instant, SystemTime};
 use gpui::{Context, EventEmitter, ScrollHandle, Task};
 use serde_json::Value;
 
-use crate::backend::{self, BackendKind, SessionCommand, SessionConfig, SessionEvent};
+use crate::backend::hitl::{self, Parked, Request};
+use crate::backend::{self, BackendKind, QuestionState, SessionCommand, SessionConfig, SessionEvent};
 use crate::history;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Status {
     Working,
     /// Blocked on a permission decision from us.
     NeedsInput,
+    /// The agent asked you something (a question card) and waits for your answer.
+    Asked,
     /// The last turn or the process failed.
     Error,
 }
@@ -30,6 +33,7 @@ impl Status {
             Status::Idle => "idle",
             Status::Working => "working",
             Status::NeedsInput => "needs you",
+            Status::Asked => "waiting for your answer",
             Status::Error => "error",
         }
     }
@@ -44,6 +48,8 @@ pub enum Entry {
         summary: String,
         result: Option<(bool, String)>,
     },
+    /// The agent's question (or a tool call it wants approved), answered right here.
+    Question(QuestionCard),
     Notice(String),
     Error(String),
     TurnEnd {
@@ -51,6 +57,89 @@ pub enum Entry {
         cost_usd: Option<f64>,
         duration_ms: Option<u64>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardState {
+    Open,
+    /// The answer is on its way.
+    Sending,
+    Answered,
+    /// Cancelled, or the task ended without the answer.
+    Closed,
+}
+
+/// A question card: the parked request, and what the person has picked so far.
+#[derive(Clone, Debug)]
+pub struct QuestionCard {
+    pub parked: Parked,
+    pub state: CardState,
+    /// Per question: the choices picked (the agent's own text).
+    pub picks: Vec<Vec<String>>,
+    /// Per question: "Other…" is on (its text is in the card's input).
+    pub other: Vec<bool>,
+    /// What was sent, once it was.
+    pub answer: Option<String>,
+    /// Why the last answer didn't go.
+    pub error: Option<String>,
+}
+
+impl QuestionCard {
+    pub fn new(parked: Parked) -> Self {
+        let n = match &parked.request {
+            Request::Ask { questions, .. } => questions.len(),
+            _ => 0,
+        };
+        Self { parked, state: CardState::Open, picks: vec![Vec::new(); n], other: vec![false; n], answer: None, error: None }
+    }
+
+    /// Picks or unpicks a choice: a single-choice question keeps only the latest (and turns
+    /// "Other…" off); a multiple-choice question toggles it.
+    pub fn toggle(&mut self, question: usize, value: &str) {
+        let Request::Ask { questions, .. } = &self.parked.request else { return };
+        let Some(q) = questions.get(question) else { return };
+        let picks = &mut self.picks[question];
+        if let Some(at) = picks.iter().position(|p| p == value) {
+            picks.remove(at);
+        } else if q.multiple {
+            picks.push(value.to_owned());
+        } else {
+            *picks = vec![value.to_owned()];
+            self.other[question] = false;
+        }
+        self.error = None;
+    }
+
+    /// Turns "Other…" on or off; on a single-choice question it replaces the picked choice.
+    pub fn toggle_other(&mut self, question: usize) {
+        let Request::Ask { questions, .. } = &self.parked.request else { return };
+        let Some(q) = questions.get(question) else { return };
+        self.other[question] = !self.other[question];
+        if self.other[question] && !q.multiple {
+            self.picks[question].clear();
+        }
+        self.error = None;
+    }
+
+    /// The answer from the picks and each question's "Other…" text (`others`, by question).
+    pub fn response(&self, others: &[String]) -> Option<hitl::Response> {
+        let Request::Ask { id, .. } = &self.parked.request else { return None };
+        let answers = self
+            .picks
+            .iter()
+            .enumerate()
+            .map(|(i, picks)| {
+                let mut a = picks.clone();
+                if self.other[i]
+                    && let Some(text) = others.get(i).map(|t| t.trim()).filter(|t| !t.is_empty())
+                {
+                    a.push(text.to_owned());
+                }
+                a
+            })
+            .collect();
+        Some(hitl::Response::Ask { id: id.clone(), answers })
+    }
 }
 
 pub struct PermissionRequest {
@@ -170,6 +259,10 @@ impl Session {
                 times.append(&mut s.times);
                 s.transcript = merged;
                 s.times = times;
+                // A restored question still waiting for you.
+                if s.inflight == 0 && s.open_question().is_some() {
+                    s.status = Status::Asked;
+                }
                 s.scroll.scroll_to_bottom();
                 cx.notify();
             });
@@ -226,16 +319,24 @@ impl Session {
 
     /// Sends `sent` to the agent and shows `shown` in the transcript (they differ when Botabot
     /// adds the conversation's catch-up to the person's message).
-    pub fn send_prompt_with(&mut self, shown: String, sent: String, cx: &mut Context<Self>) {
+    /// Not sent while the agent waits for the answer to its question (kagent would fail the
+    /// task): a note says to answer the card or Interrupt. False when not sent.
+    pub fn send_prompt_with(&mut self, shown: String, sent: String, cx: &mut Context<Self>) -> bool {
+        if self.open_question().is_some() {
+            self.push(Entry::Notice(backend::kagent::WAITING_FOR_ANSWER.to_owned()), cx);
+            return false;
+        }
         if !self.is_running() {
             self.start(cx);
         }
-        let Some(tx) = &self.commands else { return };
+        let Some(tx) = &self.commands else { return false };
         if tx.try_send(SessionCommand::Prompt(sent)).is_ok() {
             self.status = Status::Working;
             self.inflight += 1;
             self.push(Entry::User(shown), cx);
+            return true;
         }
+        false
     }
 
     /// Sends Botabot's own message (shown like the person's): a refusal because a turn is still
@@ -265,10 +366,77 @@ impl Session {
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() && self.open_question().is_some() {
+            self.start(cx);
+        }
+        let open = self.open_question().map(|i| match &self.transcript[i] {
+            Entry::Question(card) => card.parked.clone(),
+            _ => unreachable!(),
+        });
         if let Some(tx) = &self.commands {
-            let _ = tx.try_send(SessionCommand::Interrupt);
+            // A parked question has no turn running: cancel its task.
+            let command = match open {
+                Some(parked) => SessionCommand::CancelQuestion(parked),
+                None => SessionCommand::Interrupt,
+            };
+            let _ = tx.try_send(command);
             self.push(Entry::Notice("Interrupt requested".into()), cx);
         }
+    }
+
+    /// The transcript index of the question card still waiting for an answer, if any.
+    pub fn open_question(&self) -> Option<usize> {
+        self.transcript
+            .iter()
+            .rposition(|e| matches!(e, Entry::Question(c) if matches!(c.state, CardState::Open | CardState::Sending)))
+    }
+
+    /// Changes the card at `ix` (a pick, "Other…").
+    pub fn edit_card(&mut self, ix: usize, cx: &mut Context<Self>, edit: impl FnOnce(&mut QuestionCard)) {
+        if let Some(Entry::Question(card)) = self.transcript.get_mut(ix)
+            && card.state == CardState::Open
+        {
+            edit(card);
+            cx.notify();
+        }
+    }
+
+    /// Sends the answer on the card at `ix`: its picks and "Other…" texts for a question, or
+    /// `approve` for a tool approval. A card that can't be answered says why.
+    pub fn answer_card(&mut self, ix: usize, others: Vec<String>, approve: Option<bool>, cx: &mut Context<Self>) {
+        let Some(Entry::Question(card)) = self.transcript.get(ix) else { return };
+        if card.state != CardState::Open {
+            return;
+        }
+        let response = match (&card.parked.request, approve) {
+            (Request::Approve { tools, .. }, Some(approved)) => {
+                Some(hitl::Response::Approve { ids: tools.iter().map(|t| t.id.clone()).collect(), approved })
+            }
+            (Request::Ask { .. }, None) => card.response(&others),
+            _ => None,
+        };
+        let Some(response) = response else { return };
+        let parked = card.parked.clone();
+        let checked = hitl::validate(&parked.request, &response);
+        if !self.is_running() {
+            self.start(cx);
+        }
+        let Some(Entry::Question(card)) = self.transcript.get_mut(ix) else { return };
+        if let Err(e) = checked {
+            card.error = Some(e);
+            cx.notify();
+            return;
+        }
+        let Some(tx) = &self.commands else { return };
+        card.answer = Some(hitl::summary(&parked, &response));
+        if tx.try_send(SessionCommand::Answer { parked, response }).is_ok() {
+            card.state = CardState::Sending;
+            card.error = None;
+            self.status = Status::Working;
+            self.inflight += 1;
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
     }
 
     pub fn answer_permission(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -349,6 +517,38 @@ impl Session {
                 self.scroll.scroll_to_bottom();
                 cx.notify();
             }
+            SessionEvent::Question(parked) => {
+                let key = parked.key();
+                let known = self.transcript.iter_mut().rev().find_map(|e| match e {
+                    Entry::Question(c) if c.parked.key() == key => Some(c),
+                    _ => None,
+                });
+                match known {
+                    Some(card) => card.state = CardState::Open,
+                    None => self.push(Entry::Question(QuestionCard::new(parked)), cx),
+                }
+                self.unread = true;
+                cx.notify();
+            }
+            SessionEvent::QuestionUpdate { key, state } => {
+                for e in self.transcript.iter_mut().rev() {
+                    if let Entry::Question(card) = e
+                        && card.parked.key() == key
+                    {
+                        card.state = match state {
+                            QuestionState::Open => CardState::Open,
+                            QuestionState::Answered => CardState::Answered,
+                            QuestionState::Closed => CardState::Closed,
+                        };
+                        if state == QuestionState::Open {
+                            card.error = Some("kagent didn't take the answer (see the error below); try again, or Interrupt.".into());
+                        }
+                        break;
+                    }
+                }
+                self.status = self.settled(self.status);
+                cx.notify();
+            }
             SessionEvent::Notice(text) => self.push(Entry::Notice(text), cx),
             SessionEvent::Stderr(text) if self.auto.is_some() && is_conflict(&text) => {
                 log::debug!("[{}] auto message refused while a turn runs: {text}", self.config.name);
@@ -399,7 +599,7 @@ impl Session {
                 }
                 self.turns += 1;
                 self.pending.clear();
-                self.status = if is_error { Status::Error } else { Status::Idle };
+                self.status = self.settled(if is_error { Status::Error } else { Status::Idle });
                 self.push(Entry::TurnEnd { is_error, cost_usd, duration_ms }, cx);
                 if resend {
                     // The turn that refused Botabot's message is over: send it again.
@@ -420,6 +620,17 @@ impl Session {
                     None => "Process exited".into(),
                 }), cx);
             }
+        }
+    }
+
+    /// A status that isn't "working": waiting for your answer while a question card is open.
+    fn settled(&self, status: Status) -> Status {
+        if self.open_question().is_some() && self.inflight == 0 {
+            Status::Asked
+        } else if status == Status::Asked {
+            if self.inflight > 0 { Status::Working } else { Status::Idle }
+        } else {
+            status
         }
     }
 

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::backend::SessionEvent;
 use crate::backend::stream_json::{expand_home, translate};
-use crate::session::{Entry, tool_display};
+use crate::session::{Entry, QuestionCard, tool_display};
 
 #[derive(Clone, Debug)]
 pub struct PastSession {
@@ -100,7 +100,7 @@ pub fn list(cwd: &str) -> Vec<PastSession> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .filter_map(|e| scan(&e.path()))
         .collect();
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.sort_by_key(|s| std::cmp::Reverse(s.modified));
     out
 }
 
@@ -234,6 +234,7 @@ fn replay(entries: &mut Vec<Entry>, ev: SessionEvent) {
             }
         }
         SessionEvent::Notice(t) => entries.push(Entry::Notice(t)),
+        SessionEvent::Question(parked) => entries.push(Entry::Question(QuestionCard::new(parked))),
         _ => {}
     }
 }

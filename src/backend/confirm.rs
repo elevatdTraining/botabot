@@ -39,7 +39,7 @@ pub struct Pending {
 /// Unicode General_Category Cf (format): bidi embeddings, overrides and isolates, zero-width
 /// joiners and spaces, word joiners, the BOM, interlinear annotation and tag characters. They are
 /// invisible, so they could make a call read as something it isn't.
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
@@ -72,7 +72,7 @@ fn words(raw: &str) -> String {
 /// One line (the text comes, in the end, from an agent that read untrusted content, so line
 /// breaks, control and format characters can't draw text that looks like the app's own), at most
 /// `max` characters and an ellipsis.
-fn one_line(raw: &str, max: usize) -> String {
+pub(crate) fn one_line(raw: &str, max: usize) -> String {
     let line = words(raw);
     if line.chars().count() <= max {
         return line;

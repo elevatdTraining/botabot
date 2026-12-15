@@ -9,7 +9,8 @@ use gpui::{
 };
 
 use crate::backend::{BackendKind, PermissionMode, SessionConfig};
-use crate::session::{Entry, Session, Status, truncate};
+use crate::backend::hitl::Request;
+use crate::session::{CardState, Entry, QuestionCard, Session, Status, truncate};
 use crate::history::{self, PastSession};
 use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -875,7 +876,10 @@ impl Fleet {
                     Some(context) => format!("{context}{text}"),
                     None => text.clone(),
                 };
-                self.sessions[ix].update(cx, |s, cx| s.send_prompt_with(text, sent, cx));
+                // Refused while the agent waits for the answer to its question: keep the line.
+                if !self.sessions[ix].update(cx, |s, cx| s.send_prompt_with(text, sent, cx)) {
+                    return;
+                }
             }
             Parsed::Add(agent) if agent.is_empty() => {
                 self.adding = true;
@@ -991,7 +995,7 @@ fn status_color(status: Status) -> Rgba {
         Status::Stopped => theme::text_faint(),
         Status::Idle => theme::green(),
         Status::Working => theme::blue(),
-        Status::NeedsInput => theme::yellow(),
+        Status::NeedsInput | Status::Asked => theme::yellow(),
         Status::Error => theme::red(),
     }
 }
@@ -999,7 +1003,7 @@ fn status_color(status: Status) -> Rgba {
 /// Which status a conversation shows: the one that most needs you.
 fn status_rank(status: Status) -> u8 {
     match status {
-        Status::NeedsInput => 4,
+        Status::NeedsInput | Status::Asked => 4,
         Status::Error => 3,
         Status::Working => 2,
         Status::Idle => 1,
@@ -1043,7 +1047,7 @@ impl Fleet {
             if s.is_running() {
                 running += 1;
             }
-            if s.status == Status::NeedsInput {
+            if matches!(s.status, Status::NeedsInput | Status::Asked) {
                 waiting += 1;
             }
             total_cost += s.cost_usd;
@@ -1497,9 +1501,10 @@ impl Fleet {
             let member = self.sessions[i].clone();
             let sid = member.entity_id().as_u64();
             member.update(cx, |s, cx| {
+                let me = cx.entity();
                 for (ix, e) in s.transcript.iter().enumerate() {
                     let at = s.times.get(ix).copied().unwrap_or(SystemTime::UNIX_EPOCH);
-                    timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, window, cx)));
+                    timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, &me, window, cx)));
                 }
             });
         }
@@ -1801,7 +1806,7 @@ const TOOL_RESULT_LIMIT: usize = 8_000;
 
 /// `sid` and `ix` key each entry's element state (an open tool card stays open) per session.
 /// Messages are selectable text views: one selection can run across the whole transcript.
-fn render_entry(sid: u64, ix: usize, entry: &Entry, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_entry(sid: u64, ix: usize, entry: &Entry, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
     let id = SharedString::from(format!("entry-{sid}-{ix}"));
     let text_view = |key: &str, text: &str| {
         TextView::markdown(SharedString::from(format!("{id}-{key}")), text.to_owned()).selectable(true)
@@ -1838,6 +1843,7 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry, window: &mut Window, cx: &mu
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
         Entry::Tool { name, summary, result, .. } => tool_card(&id, name, summary, result.as_ref(), window, cx),
+        Entry::Question(card) => question_card(&id, ix, card, session, window, cx),
         Entry::Notice(text) => div()
             .text_xs()
             .text_color(theme::text_faint())
@@ -1872,6 +1878,122 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry, window: &mut Window, cx: &mu
                 .into_any_element()
         }
     }
+}
+
+/// The agent's question, answered here: each question with its choices as buttons (several may
+/// be picked when it allows), "Other…" for your own words, then Send. A tool approval has Approve
+/// and Deny. Everything on it comes from the agent, so it is plain text (never markdown), already
+/// one capped line each (`hitl::parse`). Once answered it shows what you sent.
+fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let open = card.state == CardState::Open;
+    let (title, color) = match card.state {
+        CardState::Open => ("The agent is asking you", theme::yellow()),
+        CardState::Sending => ("Sending your answer…", theme::text_muted()),
+        CardState::Answered => ("You answered", theme::green()),
+        CardState::Closed => ("Question closed", theme::text_faint()),
+    };
+    let mut body = div().flex().flex_col().gap_2();
+    let mut others: Vec<Entity<InputState>> = Vec::new();
+    match &card.parked.request {
+        Request::Ask { questions, .. } => {
+            for (q, question) in questions.iter().enumerate() {
+                let picks = card.picks.get(q).cloned().unwrap_or_default();
+                let other_on = card.other.get(q).copied().unwrap_or(false);
+                let input = window.use_keyed_state(SharedString::from(format!("{id}-other-{q}")), cx, |window, cx| {
+                    InputState::new(window, cx).placeholder("Your answer")
+                });
+                others.push(input.clone());
+                let mut row = div().flex().flex_wrap().gap_2();
+                for (c, choice) in question.choices.iter().enumerate() {
+                    let picked = picks.contains(&choice.value);
+                    let (s, value) = (session.clone(), choice.value.clone());
+                    row = row.child(
+                        chip(SharedString::from(format!("{id}-q{q}-c{c}")), choice.label.clone(), picked).when(open, |d| {
+                            d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(ix, cx, |card| card.toggle(q, &value))))
+                        }),
+                    );
+                }
+                let s = session.clone();
+                row = row.child(
+                    chip(SharedString::from(format!("{id}-q{q}-other")), "Other…", other_on)
+                        .when(open, |d| d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(ix, cx, |card| card.toggle_other(q))))),
+                );
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(question.text.clone())
+                            .when(question.multiple, |d| d.child(div().text_color(theme::text_faint()).child("(pick any)"))),
+                    )
+                    .when(open, |d| d.child(row))
+                    .when(open && other_on, |d| d.child(Input::new(&input)));
+            }
+        }
+        Request::Approve { hint, tools } => {
+            if !hint.is_empty() {
+                body = body.child(div().text_sm().child(hint.clone()));
+            }
+            for tool in tools {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(tool.name.clone()))
+                        .child(div().flex_1().min_w(px(0.)).font_family(theme::mono()).text_xs().text_color(theme::text_muted()).child(tool.args.clone())),
+                );
+            }
+        }
+        Request::Unsupported(why) => {
+            body = body.child(div().text_sm().child(format!("{why} Interrupt cancels it.")));
+        }
+    }
+    let answer = card.answer.clone().filter(|_| card.state != CardState::Open);
+    let actions = open.then(|| {
+        let mut row = div().flex().gap_2().items_center();
+        match &card.parked.request {
+            Request::Ask { .. } => {
+                let s = session.clone();
+                row = row.child(button(SharedString::from(format!("{id}-send")), "Send answer", Kind::Primary).on_click(move |_, _, cx| {
+                    let texts: Vec<String> = others.iter().map(|i| i.read(cx).value().to_string()).collect();
+                    s.update(cx, |s, cx| s.answer_card(ix, texts, None, cx))
+                }));
+            }
+            Request::Approve { .. } => {
+                let (a, d) = (session.clone(), session.clone());
+                row = row
+                    .child(button(SharedString::from(format!("{id}-approve")), "Approve", Kind::Primary).on_click(move |_, _, cx| {
+                        a.update(cx, |s, cx| s.answer_card(ix, Vec::new(), Some(true), cx))
+                    }))
+                    .child(button(SharedString::from(format!("{id}-deny")), "Deny", Kind::Danger).on_click(move |_, _, cx| {
+                        d.update(cx, |s, cx| s.answer_card(ix, Vec::new(), Some(false), cx))
+                    }));
+            }
+            Request::Unsupported(_) => {}
+        }
+        let s = session.clone();
+        row.child(button(SharedString::from(format!("{id}-cancel")), "Interrupt", Kind::Ghost).on_click(move |_, _, cx| {
+            s.update(cx, |s, cx| s.interrupt(cx))
+        }))
+    });
+    div()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(if open { theme::yellow() } else { theme::border() })
+        .bg(if open { theme::with_alpha(theme::yellow(), 0.08) } else { theme::tool_bg().into() })
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(color).child(title))
+        .child(body)
+        .when_some(answer, |d, a| d.child(div().text_sm().text_color(theme::text_muted()).child(a)))
+        .when_some(card.error.clone().filter(|_| open), |d, e| d.child(div().text_sm().text_color(theme::red()).child(e)))
+        .children(actions)
+        .into_any_element()
 }
 
 /// A copy button that shows while the pointer is over its message (the `group` named `id`).

@@ -5,6 +5,7 @@
 //! receives normalized [`SessionEvent`]s. The UI never knows which transport
 //! is underneath.
 
+pub mod hitl;
 pub mod kagent;
 pub mod schedules;
 pub mod github_link;
@@ -116,7 +117,25 @@ pub enum SessionCommand {
         input: Value,
     },
     Interrupt,
+    /// Answer a kagent task parked on a question or an approval (kagent only).
+    Answer {
+        parked: hitl::Parked,
+        response: hitl::Response,
+    },
+    /// Cancel a kagent task parked on a question (kagent only).
+    CancelQuestion(hitl::Parked),
     Stop,
+}
+
+/// Where a parked request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionState {
+    /// Waiting for the person (again, after an answer kagent didn't take).
+    Open,
+    /// The answer was taken: the turn went on.
+    Answered,
+    /// The task was cancelled (Interrupt) or ended without the answer.
+    Closed,
 }
 
 /// Normalized events from any backend to the UI.
@@ -150,6 +169,14 @@ pub enum SessionEvent {
         tool_name: String,
         input: Value,
         description: Option<String>,
+    },
+    /// The agent asked the person something (or wants a tool call approved) and its task is
+    /// parked until the answer: kagent's HITL extension.
+    Question(hitl::Parked),
+    /// A parked request, by [`hitl::Parked::key`], changed state.
+    QuestionUpdate {
+        key: String,
+        state: QuestionState,
     },
     Notice(String),
     TurnFinished {

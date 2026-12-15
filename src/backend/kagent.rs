@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, anyhow};
 use serde_json::{Value, json};
 
-use super::{SessionCommand, SessionConfig, SessionEvent, SessionHandle};
+use super::hitl::{self, Parked};
+use super::{QuestionState, SessionCommand, SessionConfig, SessionEvent, SessionHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Proto {
@@ -36,6 +37,58 @@ struct Shared {
     task_id: Option<String>,
     /// Learned from the agent card on first contact.
     proto: Option<Proto>,
+    /// The task is parked on a question or an approval: kagent takes only its answer (with this
+    /// task's id) or a CancelTask, so `task_id` is kept when the turn ends.
+    parked: Option<Parked>,
+    /// Replaying history: a parked request is only shown for the last turn.
+    replaying: bool,
+    /// The latest task state seen (0.3 spelling: `working`, `failed`, ...).
+    last_state: Option<String>,
+}
+
+/// Claude Code's question tool: kagent turns it into a HITL request, shown as a card, so the
+/// call itself (and its result) isn't shown as a step.
+const ASK_TOOL: &str = "AskUserQuestion";
+
+/// Why a typed message isn't sent while the agent waits for an answer: kagent would fail the
+/// task (its harness takes only the answer).
+pub const WAITING_FOR_ANSWER: &str =
+    "The agent is waiting for your answer to its question above. Answer it there (\"Other…\" takes your own words), or Interrupt to cancel the question.";
+
+/// A turn has ended: the task is forgotten unless it is parked on a request.
+fn end_turn(shared: &Mutex<Shared>) {
+    let mut s = shared.lock().unwrap();
+    if s.parked.is_none() {
+        s.task_id = None;
+    }
+}
+
+/// The message for a typed prompt, in the conversation's context. Refused while a task is parked
+/// on a request.
+fn prompt_message(proto: Proto, text: &str, shared: &Mutex<Shared>) -> anyhow::Result<Value> {
+    let s = shared.lock().unwrap();
+    if s.parked.is_some() {
+        return Err(anyhow!(WAITING_FOR_ANSWER));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut message = match proto {
+        Proto::V0 => json!({"kind": "message", "role": "user", "messageId": id, "parts": [{"kind": "text", "text": text}]}),
+        Proto::V1 => json!({"role": "ROLE_USER", "messageId": id, "parts": [{"text": text}]}),
+    };
+    if let Some(ctx) = s.context_id.clone() {
+        message["contextId"] = json!(ctx);
+    }
+    Ok(message)
+}
+
+/// The message answering a parked request; from here on the task is the one this session follows
+/// (also after a restart, when the request came from history).
+fn answer_message(proto: Proto, parked: &Parked, response: &hitl::Response, shared: &Mutex<Shared>) -> anyhow::Result<Value> {
+    hitl::validate(&parked.request, response).map_err(|e| anyhow!(e))?;
+    let mut s = shared.lock().unwrap();
+    s.task_id = Some(parked.task_id.clone());
+    s.parked = Some(parked.clone());
+    Ok(hitl::message(proto == Proto::V1, parked, response))
 }
 
 /// Where an agent lives: controller base URL, namespace and name.
@@ -106,6 +159,9 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
         context_id: config.resume.clone().filter(|s| !s.is_empty()),
         task_id: None,
         proto: None,
+        parked: None,
+        replaying: false,
+        last_state: None,
     }));
 
     // Fetch the agent card up front so a bad URL fails visibly and early.
@@ -143,38 +199,64 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
         while let Ok(command) = cmd_rx.recv_blocking() {
             match command {
                 SessionCommand::Prompt(text) => {
-                    let target = target.clone();
-                    let ev_tx = ev_tx.clone();
-                    let shared = shared.clone();
-                    let agent_ref = agent_ref.clone();
+                    let (target, ev_tx, shared, agent_ref) = (target.clone(), ev_tx.clone(), shared.clone(), agent_ref.clone());
                     std::thread::spawn(move || {
-                        let started = std::time::Instant::now();
-                        let result = bearer(&agent_ref).and_then(|t| {
-                            let proto = proto(&shared, &target, t.as_deref())?;
-                            stream_message(&target, proto, &text, &shared, &ev_tx, t.as_deref())
-                        });
-                        if let Err(e) = &result {
-                            let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("{e:#}")));
-                        }
-                        shared.lock().unwrap().task_id = None;
-                        let _ = ev_tx.send_blocking(SessionEvent::TurnFinished {
-                            is_error: result.is_err(),
-                            cost_usd: None,
-                            duration_ms: Some(started.elapsed().as_millis() as u64),
-                        });
+                        run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| prompt_message(proto, &text, shared));
                     });
+                }
+                SessionCommand::Answer { parked, response } => {
+                    let (target, ev_tx, shared, agent_ref) = (target.clone(), ev_tx.clone(), shared.clone(), agent_ref.clone());
+                    std::thread::spawn(move || {
+                        let key = parked.key();
+                        run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| {
+                            answer_message(proto, &parked, &response, shared)
+                        });
+                        let state = answered_state(&shared.lock().unwrap(), &key);
+                        let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key, state });
+                    });
+                }
+                SessionCommand::CancelQuestion(parked) => {
+                    let cancel = |t: Option<&str>| -> anyhow::Result<()> {
+                        let proto = proto(&shared, &target, t)?;
+                        cancel_task(&target, proto, &parked.task_id, t)
+                    };
+                    match bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
+                        Ok(()) => {
+                            let mut s = shared.lock().unwrap();
+                            if s.parked.as_ref().is_none_or(|p| p.task_id == parked.task_id) {
+                                s.parked = None;
+                                s.task_id = None;
+                            }
+                            drop(s);
+                            let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state: QuestionState::Closed });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
+                        }
+                    }
                 }
                 SessionCommand::Interrupt => {
                     let task = shared.lock().unwrap().task_id.clone();
                     if let Some(task_id) = task {
                         let cancel = |t: Option<&str>| -> anyhow::Result<()> {
                             let proto = proto(&shared, &target, t)?;
-                            let method = if proto == Proto::V1 { "CancelTask" } else { "tasks/cancel" };
-                            post(&target.endpoint(proto), &rpc(method, json!({"id": task_id})), false, t, proto)?;
-                            Ok(())
+                            cancel_task(&target, proto, &task_id, t)
                         };
-                        if let Err(e) = bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
-                            let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
+                        match bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
+                            Ok(()) => {
+                                // A parked task has no stream to say it ended: forget it here.
+                                let mut s = shared.lock().unwrap();
+                                if s.task_id.as_deref() == Some(task_id.as_str())
+                                    && let Some(parked) = s.parked.take()
+                                {
+                                    s.task_id = None;
+                                    drop(s);
+                                    let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state: QuestionState::Closed });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
+                            }
                         }
                     }
                 }
@@ -192,6 +274,54 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
         commands: cmd_tx,
         events: ev_rx,
     })
+}
+
+/// Where a request stands after the turn its answer started: still parked on it (kagent didn't
+/// take the answer), ended without it (failed, cancelled), or answered.
+fn answered_state(s: &Shared, key: &str) -> QuestionState {
+    if s.parked.as_ref().is_some_and(|p| p.key() == key) {
+        QuestionState::Open
+    } else if matches!(s.last_state.as_deref(), Some("failed" | "rejected" | "canceled")) {
+        QuestionState::Closed
+    } else {
+        QuestionState::Answered
+    }
+}
+
+/// One turn: the message `build` makes, streamed to its end, then `TurnFinished`.
+fn run_turn(
+    target: &Target,
+    agent_ref: &str,
+    shared: &Arc<Mutex<Shared>>,
+    ev_tx: &async_channel::Sender<SessionEvent>,
+    build: impl FnOnce(Proto, &Mutex<Shared>) -> anyhow::Result<Value>,
+) {
+    let started = std::time::Instant::now();
+    let result = bearer(agent_ref).and_then(|t| {
+        let proto = proto(shared, target, t.as_deref())?;
+        let message = build(proto, shared)?;
+        stream_message(target, proto, message, shared, ev_tx, t.as_deref())
+    });
+    if let Err(e) = &result {
+        let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("{e:#}")));
+    }
+    end_turn(shared);
+    let _ = ev_tx.send_blocking(SessionEvent::TurnFinished {
+        is_error: result.is_err(),
+        cost_usd: None,
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+    });
+}
+
+/// `CancelTask` (`tasks/cancel` in 0.3); an A2A error in the reply is a failure.
+fn cancel_task(target: &Target, proto: Proto, task_id: &str, token: Option<&str>) -> anyhow::Result<()> {
+    let method = if proto == Proto::V1 { "CancelTask" } else { "tasks/cancel" };
+    let mut resp = post(&target.endpoint(proto), &rpc(method, json!({"id": task_id})), false, token, proto)?;
+    let reply: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if let Some(err) = reply.get("error") {
+        return Err(anyhow!("A2A error: {err}"));
+    }
+    Ok(())
 }
 
 /// The agents a kagent 1.x controller offers, as `namespace/name`, from its MCP endpoint's
@@ -274,7 +404,7 @@ pub fn list_sessions(kagent_url: &str, agent_ref: &str) -> anyhow::Result<Vec<Pa
         .ok_or_else(|| anyhow!("agent should be namespace/name, got {agent_ref:?}"))?;
     let text = mcp_call(kagent_url, "list_sessions", json!({"agent": {"namespace": ns, "name": name}, "page_size": 50}))?;
     let mut sessions = parse_session_list(&text)?;
-    sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
     sessions.truncate(12);
     // Prompts make the list recognisable; a session whose turns can't be read still shows.
     let target = Target { base: base_url(kagent_url).to_owned(), ns: ns.to_owned(), name: name.to_owned() };
@@ -398,10 +528,11 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
 fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
     let when = |t: &Value| t.pointer("/status/timestamp").and_then(Value::as_str).unwrap_or_default().to_owned();
     tasks.sort_by_key(when);
-    let shared = Arc::new(Mutex::new(Shared::default()));
+    let shared = Arc::new(Mutex::new(Shared { replaying: true, ..Shared::default() }));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for task in tasks {
+    let last = tasks.len().saturating_sub(1);
+    for (n, task) in tasks.into_iter().enumerate() {
         if let Some(at) = task.pointer("/status/timestamp").and_then(Value::as_str).and_then(parse_rfc3339) {
             out.push(SessionEvent::At(at));
         }
@@ -430,6 +561,15 @@ fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
         // Say how a turn ended when it didn't finish normally.
         let mut status = ids.clone();
         status["status"] = json!({"state": task.pointer("/status/state").cloned().unwrap_or(Value::Null)});
+        // The last turn may still be parked on a question: its status message carries it, so the
+        // card comes back after a restart.
+        let state = task.pointer("/status/state").and_then(Value::as_str).unwrap_or_default();
+        if n == last
+            && matches!(state, "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED")
+            && let Some(message) = task.pointer("/status/message")
+        {
+            status["status"]["message"] = message.clone();
+        }
         out.extend(translate(&from_v1(&json!({"statusUpdate": status})), &shared, &mut seen, true));
         // A turn that ended mid-handoff never got the answer that closes the card.
         seen.retain(|k| !k.starts_with(SUBAGENT_OPEN));
@@ -489,11 +629,13 @@ pub(crate) fn explain_status(status: ureq::http::StatusCode, body: &str) -> anyh
     }
 }
 
-/// Every A2A 1.0 request names the protocol version; without it kagent 1.x answers as 0.3.
+/// Every A2A 1.0 request names the protocol version; without it kagent 1.x answers as 0.3. Every
+/// request also asks for kagent's HITL extension, so a question or an approval the agent needs
+/// arrives as a request the app can answer (0.3 names the header `X-A2A-Extensions`).
 fn versioned<B>(req: ureq::RequestBuilder<B>, proto: Proto) -> ureq::RequestBuilder<B> {
     match proto {
-        Proto::V1 => req.header("A2A-Version", "1.0"),
-        Proto::V0 => req,
+        Proto::V1 => req.header("A2A-Version", "1.0").header("A2A-Extensions", hitl::EXTENSION),
+        Proto::V0 => req.header("X-A2A-Extensions", hitl::EXTENSION),
     }
 }
 
@@ -529,25 +671,15 @@ fn post(
 fn stream_message(
     target: &Target,
     proto: Proto,
-    text: &str,
+    message: Value,
     shared: &Arc<Mutex<Shared>>,
     ev_tx: &async_channel::Sender<SessionEvent>,
     token: Option<&str>,
 ) -> anyhow::Result<()> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let (mut message, method) = match proto {
-        Proto::V0 => (
-            json!({"kind": "message", "role": "user", "messageId": id, "parts": [{"kind": "text", "text": text}]}),
-            "message/stream",
-        ),
-        Proto::V1 => (
-            json!({"role": "ROLE_USER", "messageId": id, "parts": [{"text": text}]}),
-            "SendStreamingMessage",
-        ),
+    let method = match proto {
+        Proto::V0 => "message/stream",
+        Proto::V1 => "SendStreamingMessage",
     };
-    if let Some(ctx) = shared.lock().unwrap().context_id.clone() {
-        message["contextId"] = json!(ctx);
-    }
     let body = rpc(method, json!({"message": message}));
     let resp = post(&target.endpoint(proto), &body, true, token, proto)?;
     let is_sse = resp
@@ -672,7 +804,7 @@ fn translate(
             if let Some(id) = result.get("id").and_then(Value::as_str) {
                 shared.lock().unwrap().task_id = Some(id.to_owned());
             }
-            push_status(result.get("status"), &mut out, seen);
+            push_status(result.get("status"), result.get("id"), result, shared, &mut out, seen);
             for artifact in result.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
                 let streamed = artifact
                     .get("artifactId")
@@ -687,7 +819,7 @@ fn translate(
             if let Some(id) = result.get("taskId").and_then(Value::as_str) {
                 shared.lock().unwrap().task_id = Some(id.to_owned());
             }
-            push_status(result.get("status"), &mut out, seen);
+            push_status(result.get("status"), result.get("taskId"), result, shared, &mut out, seen);
         }
         "artifact-update" if chunked => {
             if let Some(id) = result.pointer("/artifact/artifactId").and_then(Value::as_str) {
@@ -703,28 +835,66 @@ fn translate(
             }
         }
         "artifact-update" => push_parts(result.pointer("/artifact/parts"), &mut out, seen),
-        "message" => {
-            if result.get("role").and_then(Value::as_str) != Some("user") {
-                push_parts(result.get("parts"), &mut out, seen);
-            }
+        "message" if result.get("role").and_then(Value::as_str) != Some("user") => {
+            push_parts(result.get("parts"), &mut out, seen);
         }
         _ => {}
     }
     out
 }
 
-fn push_status(status: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut HashSet<String>) {
+/// A task's status: its message's parts, and how the turn ended when that's not "completed". A
+/// task parked on a request (`input-required`, `auth-required`) becomes a question card (or a
+/// note saying it can't be answered here) and is remembered; any other state forgets it.
+fn push_status(
+    status: Option<&Value>,
+    task_id: Option<&Value>,
+    result: &Value,
+    shared: &Mutex<Shared>,
+    out: &mut Vec<SessionEvent>,
+    seen: &mut HashSet<String>,
+) {
     let Some(status) = status else { return };
     if let Some(msg) = status.get("message")
         && msg.get("role").and_then(Value::as_str) != Some("user")
     {
         push_parts(msg.get("parts"), out, seen);
     }
-    match status.get("state").and_then(Value::as_str) {
-        Some(s @ ("input-required" | "auth-required" | "failed" | "rejected" | "canceled")) => {
-            out.push(SessionEvent::Notice(format!("task {s}")));
+    let state = status.get("state").and_then(Value::as_str);
+    let mut s = shared.lock().unwrap();
+    if let Some(st) = state {
+        s.last_state = Some(st.to_owned());
+    }
+    // An earlier turn of a restored conversation: only how it ended.
+    if s.replaying && status.get("message").is_none() {
+        if let Some(st @ ("input-required" | "auth-required" | "failed" | "rejected" | "canceled")) = state {
+            out.push(SessionEvent::Notice(format!("task {st}")));
         }
-        _ => {}
+        return;
+    }
+    match state {
+        Some("input-required" | "auth-required") => {
+            let task_id = task_id.and_then(Value::as_str).map(str::to_owned).or_else(|| s.task_id.clone());
+            let context_id = result.get("contextId").and_then(Value::as_str).map(str::to_owned).or_else(|| s.context_id.clone());
+            let (Some(task_id), Some(context_id)) = (task_id, context_id) else {
+                out.push(SessionEvent::Notice(format!("task {}", state.unwrap_or_default())));
+                return;
+            };
+            let request = hitl::parse(status.get("message")).unwrap_or_else(|| {
+                hitl::Request::Unsupported("The agent is waiting for input it didn't describe, so Botabot can't show it.".into())
+            });
+            let parked = Parked { task_id, context_id, request };
+            if seen.insert(format!("hitl:{}", parked.key())) {
+                out.push(SessionEvent::Question(parked.clone()));
+            }
+            s.parked = Some(parked);
+        }
+        Some(st @ ("failed" | "rejected" | "canceled")) => {
+            s.parked = None;
+            out.push(SessionEvent::Notice(format!("task {st}")));
+        }
+        Some(_) => s.parked = None,
+        None => {}
     }
 }
 
@@ -751,16 +921,19 @@ fn push_parts(parts: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut Has
         }
         match part.get("kind").and_then(Value::as_str) {
             Some("text") => {
-                if let Some(t) = part.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
-                    if seen.insert(format!("text:{t}")) {
-                        out.push(SessionEvent::AssistantText(t.to_owned()));
-                    }
+                if let Some(t) = part.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty())
+                    && seen.insert(format!("text:{t}"))
+                {
+                    out.push(SessionEvent::AssistantText(t.to_owned()));
                 }
             }
             Some("data") => {
                 let data = part.get("data").cloned().unwrap_or(Value::Null);
                 // kagent (ADK) encodes tool calls as data parts.
                 if let Some(name) = data.get("name").and_then(Value::as_str) {
+                    if name == ASK_TOOL {
+                        continue;
+                    }
                     let id = data.get("id").and_then(Value::as_str).unwrap_or(name).to_owned();
                     // A handoff to a subagent (Claude Code's `Agent` tool) is one card. kagent
                     // streams the subagent's own tool calls between the handoff and its answer
@@ -1088,8 +1261,130 @@ mod tests {
             "artifacts":[{"artifactId":"a1","parts":[{"text":"Nine Nine "}]}]}}"#, &mut seen);
         assert!(evs.is_empty(), "the streamed artifact isn't repeated");
 
+        // Parked on input it doesn't describe: a card saying it can't be answered here.
         let evs = run(r#"{"statusUpdate":{"taskId":"t1","contextId":"c1","status":{"state":"TASK_STATE_INPUT_REQUIRED"}}}"#, &mut seen);
-        assert!(matches!(evs.as_slice(), [SessionEvent::Notice(n)] if n == "task input-required"));
+        assert!(matches!(evs.as_slice(), [SessionEvent::Question(Parked { request: hitl::Request::Unsupported(_), .. })]), "{evs:?}");
+        let evs = run(r#"{"statusUpdate":{"taskId":"t1","contextId":"c1","status":{"state":"TASK_STATE_FAILED"}}}"#, &mut seen);
+        assert!(matches!(evs.as_slice(), [SessionEvent::Notice(n)] if n == "task failed"));
+        assert!(shared.lock().unwrap().parked.is_none());
+    }
+
+    /// The AskUserQuestion turn as kagent 1.0.1 streamed it (recorded live, HITL requested): the
+    /// tool call, then the final Task parked input-required with the ask_user request.
+    const ASK_STREAM: [&str; 3] = [
+        r#"{"statusUpdate":{"contextId":"c1","status":{"state":"TASK_STATE_WORKING"},"taskId":"t1"}}"#,
+        r#"{"artifactUpdate":{"artifact":{"artifactId":"a1","parts":[{"data":{"args":{"questions":[{"header":"Colour","multiSelect":false,
+            "options":[{"description":"Red","label":"Red"},{"description":"Green","label":"Green"}],"question":"Which colour?"}]},
+            "id":"toolu_1","name":"AskUserQuestion"},"metadata":{"kagent.dev/a2a/part-type":"function_call"}}]},"contextId":"c1","taskId":"t1"}}"#,
+        r#"{"task":{"id":"t1","contextId":"c1","artifacts":[{"artifactId":"a1","parts":[{"data":{"args":{},"id":"toolu_1","name":"AskUserQuestion"},
+            "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]}],
+            "status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"m1","contextId":"c1","taskId":"t1","role":"ROLE_AGENT",
+              "extensions":["https://kagent.dev/extensions/hitl/v1"],
+              "metadata":{"https://kagent.dev/extensions/hitl/v1":{"id":"req-1","type":"ask_user_request",
+                "questions":[{"choices":["Red","Green"],"multiple":false,"question":"Which colour?"}]}},
+              "parts":[{"text":""}]}}}}"#,
+    ];
+
+    fn run_ask_stream(shared: &Arc<Mutex<Shared>>) -> Vec<SessionEvent> {
+        let mut seen = HashSet::new();
+        let mut events = Vec::new();
+        for raw in ASK_STREAM {
+            events.extend(translate(&from_v1(&serde_json::from_str(raw).unwrap()), shared, &mut seen, true));
+        }
+        events
+    }
+
+    /// An input-required status with an ask_user request is a question, not a raw step or a
+    /// "task input-required" note, and the parked task is kept when the turn ends.
+    #[test]
+    fn input_required_ask_is_a_question_and_keeps_the_task() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let events = run_ask_stream(&shared);
+        assert!(!events.iter().any(|e| matches!(e, SessionEvent::ToolUse { .. } | SessionEvent::ToolResult { .. })), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, SessionEvent::Notice(_))), "{events:?}");
+        let questions: Vec<&Parked> = events.iter().filter_map(|e| if let SessionEvent::Question(p) = e { Some(p) } else { None }).collect();
+        assert_eq!(questions.len(), 1);
+        let p = questions[0];
+        assert_eq!((p.task_id.as_str(), p.context_id.as_str()), ("t1", "c1"));
+        let hitl::Request::Ask { id, questions } = &p.request else { panic!("an ask: {p:?}") };
+        assert_eq!(id, "req-1");
+        assert_eq!(questions[0].text, "Which colour?");
+        end_turn(&shared);
+        let s = shared.lock().unwrap();
+        assert_eq!(s.task_id.as_deref(), Some("t1"), "the parked task is kept");
+        assert_eq!(s.parked.as_ref(), Some(p));
+    }
+
+    /// A turn that ends any other way forgets its task.
+    #[test]
+    fn a_finished_turn_forgets_its_task() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut seen = HashSet::new();
+        translate(&from_v1(&json!({"statusUpdate": {"taskId": "t9", "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}})), &shared, &mut seen, true);
+        end_turn(&shared);
+        assert_eq!(shared.lock().unwrap().task_id, None);
+    }
+
+    /// While parked, a typed prompt is refused here (kagent would fail the task); the answer
+    /// goes with the parked taskId and contextId. Once the task works again, prompts flow.
+    #[test]
+    fn next_message_while_parked_carries_the_task_id() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        run_ask_stream(&shared);
+        end_turn(&shared);
+        let err = prompt_message(Proto::V1, "Green", &shared).unwrap_err();
+        assert_eq!(format!("{err}"), WAITING_FOR_ANSWER);
+        let parked = shared.lock().unwrap().parked.clone().unwrap();
+        let response = hitl::Response::Ask { id: "req-1".into(), answers: vec![vec!["Green".into()]] };
+        let m = answer_message(Proto::V1, &parked, &response, &shared).unwrap();
+        assert_eq!(m["taskId"], "t1");
+        assert_eq!(m["contextId"], "c1");
+        assert_eq!(m["extensions"], json!([hitl::EXTENSION]));
+        assert_eq!(m["metadata"][hitl::EXTENSION]["answers"], json!([{"answer": ["Green"]}]));
+        // A wrong answer isn't sent.
+        let bad = hitl::Response::Ask { id: "req-1".into(), answers: vec![vec!["Red".into(), "Green".into()]] };
+        assert!(answer_message(Proto::V1, &parked, &bad, &shared).is_err());
+        // kagent resumes the task: the request is answered and prompts go again, in the context.
+        let mut seen = HashSet::new();
+        translate(&from_v1(&json!({"statusUpdate": {"taskId": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_WORKING"}}})), &shared, &mut seen, true);
+        assert_eq!(answered_state(&shared.lock().unwrap(), &parked.key()), QuestionState::Answered);
+        translate(&from_v1(&json!({"statusUpdate": {"taskId": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_COMPLETED"}}})), &shared, &mut seen, true);
+        end_turn(&shared);
+        let m = prompt_message(Proto::V1, "thanks", &shared).unwrap();
+        assert_eq!(m["contextId"], "c1");
+        assert!(m.get("taskId").is_none(), "{m}");
+    }
+
+    /// An answer kagent refused leaves the card open; one whose task then failed closes it.
+    #[test]
+    fn answer_outcomes() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        run_ask_stream(&shared);
+        let key = shared.lock().unwrap().parked.as_ref().unwrap().key();
+        assert_eq!(answered_state(&shared.lock().unwrap(), &key), QuestionState::Open);
+        let mut seen = HashSet::new();
+        translate(&from_v1(&json!({"task": {"id": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_FAILED"}}})), &shared, &mut seen, true);
+        assert_eq!(answered_state(&shared.lock().unwrap(), &key), QuestionState::Closed);
+    }
+
+    /// After a restart, a conversation whose last turn is parked gets its card back; an earlier
+    /// turn that was parked only says so.
+    #[test]
+    fn replay_restores_a_parked_question() {
+        let parked_task: Value = serde_json::from_str(&ASK_STREAM[2].replace(r#""status":{"state""#, r#""status":{"timestamp":"2026-12-15T11:24:01Z","state""#)).unwrap();
+        let mut parked_task = parked_task["task"].clone();
+        parked_task["history"] = json!([{"role": "ROLE_USER", "parts": [{"text": "ask me"}]}]);
+        let mut earlier = parked_task.clone();
+        earlier["id"] = json!("t0");
+        earlier["status"]["timestamp"] = json!("2026-12-15T10:00:00Z");
+        let events = replay_tasks(vec![parked_task.clone(), earlier]);
+        let questions = events.iter().filter(|e| matches!(e, SessionEvent::Question(_))).count();
+        assert_eq!(questions, 1, "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice(n) if n == "task input-required")), "the earlier turn");
+        let entries = crate::history::entries_from_events(events, 100);
+        use crate::session::Entry;
+        assert!(matches!(entries.last(), Some(Entry::Question(card)) if card.parked.task_id == "t1"), "the card is last");
+        assert!(!entries.iter().any(|e| matches!(e, Entry::Tool { .. })), "no raw AskUserQuestion step");
     }
 
     #[test]
