@@ -9,6 +9,11 @@
 # proof's mail_no_shell check reads this image's managed settings, the tools the live mail session
 # offered the model, and the image atelet ran for it (lab/isolation.sh).
 #
+# With hooks off, kagent's approval hooks don't run, so an agent here can't use an MCP tool marked
+# requireApproval: such a call is refused (no allow rule, dontAsk), never auto-run. Nor can it ask
+# the person (AskUserQuestion is denied). A cancelled turn isn't stopped mid-tool by kagent's hook
+# either; the mail tools are read-only and short.
+#
 # Image: kagent wants a digest, and Substrate's atelet pulls from a registry itself (a `kind load`ed
 # image isn't seen), so it's built on the VM and pushed to the lab registry on the kind network
 # (`kind-registry`, a registry:2 container at the fixed address 172.18.0.250; see
