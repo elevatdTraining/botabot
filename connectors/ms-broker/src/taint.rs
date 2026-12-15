@@ -72,7 +72,9 @@ use crate::{Broker, bearer, error_json};
 /// The tools whose arguments leave the person's control (MCP tool names, exact).
 pub const GATED_TOOLS: [&str; 4] = ["web_fetch_exa", "web_search_exa", "save_issue", "save_comment"];
 /// The path the charts route's ext_authz asks on (charts.yaml): every request there is checked
-/// against `CHARTS_FROM`.
+/// against `CHARTS_FROM`, and never for taint. It must stay unique to the charts route: no other
+/// route may reach `:8084` with this path, so no catch-all route on the tools gateway may send
+/// the original path here (a gated call sent to `/charts` would skip D1).
 pub const CHARTS_PATH: &str = "/charts";
 /// git-broker ops that are gated (prefixes of `op`).
 pub const GATED_OPS: [&str; 2] = ["git push ", "pull request "];
@@ -1262,6 +1264,7 @@ async fn tools_check<S: LinkStore>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Only the charts route's ext_authz asks on this path (see CHARTS_PATH: keep it unique).
     if uri.path() == CHARTS_PATH {
         return charts_check(&b, &method, &headers, &body).await;
     }

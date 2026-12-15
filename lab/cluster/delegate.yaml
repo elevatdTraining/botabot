@@ -332,13 +332,6 @@ spec:
           kind: RemoteMCPServer
           name: delegate
         tools: [ask_agent]
-    # show_chart too, so its call gets past Substrate's egress to the tools gateway and the
-    # broker's CHARTS_FROM must refuse it (isolation.sh: charts_only_assistant).
-    - mcp:
-        server:
-          kind: RemoteMCPServer
-          name: charts
-        tools: [show_chart]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

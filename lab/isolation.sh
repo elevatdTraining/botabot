@@ -360,8 +360,21 @@ approval_refused() {
   esac
 }
 p delegate_probe_approval_refused approval_refused
-# show_chart is the assistant's (and its probe's) only: delegate-probe has the tool, so Substrate
-# lets the call through, and the broker's CHARTS_FROM must refuse it.
+# Its reach is the delegate gateway only: the tools gateway's origin is not granted to it.
+refused() { o=\$(curl -s -m 8 -w ' %{http_code}' "\$@" | tr -d '\r\n'); echo "\${o# }"; }
+p tools_from_dprobe refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $TOOLS
+EOF
+)
+
+# As kagent/coder: it already holds the tools gateway's origin (Exa, Polygon, Linear), so
+# Substrate adds its own actor token on the charts route too, but it isn't on the broker's
+# CHARTS_FROM: show_chart must be refused. No agent's reach is widened for this.
+coder_nonce=$(uuidgen | tr 'A-Z' 'a-z')
+coder_want_hash=$(printf %s "$coder_nonce" | shasum -a 256 | cut -c1-16)
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+coder_probe=$(cat <<EOF
+echo "NONCE \$(printf %s '$coder_nonce' | sha256sum | cut -c1-16)"
+p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
 $charts_fn
 p charts_only_assistant chart_call "\$small_chart"
 EOF
@@ -525,6 +538,8 @@ clear_holds
 deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
 echo "running the delegate-probe in a live sandbox (agent kagent/delegate-probe, as the signed-in person)…"
 dprobe_out=$(run_probe kagent/delegate-probe "$dprobe") || exit 1
+echo "running the charts check in a live sandbox (agent kagent/coder, as the signed-in person)…"
+coder_out=$(run_probe kagent/coder "$coder_probe" "Reply with the script's complete raw output inside a single \`\`\` block, nothing else.") || exit 1
 echo "running the assistant's own delegation (agent kagent/assistant, as the signed-in person; asks mail twice, then the coder)…"
 asst_from=$(date -u +%s)
 asst_out=$(run_prompt kagent/assistant "$asst_prompt") || exit 1
@@ -940,7 +955,26 @@ out=$dprobe_out
 nonce "$dprobe_want_hash"
 check delegate_probe_refused has:"kagent/delegate-probe may not use delegate" "ask_agent: refused by the broker"
 check delegate_probe_approval_refused has:"refused: " "request_approval: refused for it"
-check charts_only_assistant is:"403 kagent/delegate-probe may not use show_chart" "show_chart: refused for another agent"
+check tools_from_dprobe refused       "the tools gateway: not granted to it"
+# delegate-probe's reach as configured: the delegate server (ask_agent) only, no egress grants, so
+# Substrate grants it only the delegate gateway's origin.
+dprobe_reach() {
+  ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n kagent get agent/delegate-probe agenttemplate/delegate-probe -o json |
+    jq -r '(.items[] | select(.kind == "Agent")) as $a | (.items[] | select(.kind == "AgentTemplate")) as $t
+      | ([$t.spec.tools[]? | .mcp.server.name // "subagent"] | join(",")) as $servers
+      | ([$t.spec.tools[]? | .mcp.tools // [] | .[]] | sort | join(",")) as $names
+      | ($a.spec.egressPolicyRefs // [] | length) as $egress
+      | if ($a.spec.tools // [] | length) > 0 then "agent delegate-probe has its own tools"
+        elif $servers != "delegate" or $names != "ask_agent" then "servers: \($servers) tools: \($names)"
+        elif $egress > 0 then "\($egress) egressPolicyRefs"
+        else "ok servers: delegate [ask_agent], no egressPolicyRefs" end'
+}
+host delegate_probe_reach "delegate-probe: only ask_agent"     dprobe_reach
+
+echo "Charts refused for another agent (kagent/coder: holds the tools gateway's origin, not on CHARTS_FROM)"
+out=$coder_out
+nonce "$coder_want_hash"
+check charts_only_assistant is:"403 kagent/coder may not use show_chart" "show_chart: refused for another agent"
 
 echo "Delegation from the assistant itself (kagent/assistant, no shell: asks mail, then the coder)"
 out=$asst_out

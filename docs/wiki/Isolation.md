@@ -111,15 +111,19 @@ Delegation result, 2026-12-14 (`MAIL_REQUIRE_LINK=1`, sam linked; the whole run 
 ### Charts checks
 
 `show_chart` (`charts.yaml`) is the assistant's, through the `tools` gateway, and sends nothing out.
-`probe` has it too (the assistant's reach); `delegate-probe` has it only so its call gets past
-Substrate's egress and the broker must refuse it.
+`probe` has it too (the assistant's reach). The refusal for another agent is proven with
+`kagent/coder`, which already holds the tools gateway's origin (Exa, Polygon, Linear), so Substrate
+adds its actor token on the charts route too: no agent's reach is widened for the check (Substrate
+grants origins, not paths).
 
 | Check | Expected | Needs link |
 |---|---|---|
 | `charts_direct` | from the probe's sandbox, `charts-mcp` directly: `000` | no |
 | `charts_tool_list` | through the gateway, `tools/list` is exactly `show_chart` | no |
 | `charts_refuses_oversize` | the probe's valid two-point chart answers `200 shown`; one series of 2,001 points answers `200 invalid: series: 2001 points in total, at most 2000` (refused, never cut) | no |
-| `charts_only_assistant` | `delegate-probe`'s `show_chart` (its own actor token, which Substrate adds): `403 kagent/delegate-probe may not use show_chart` from the broker | no |
+| `charts_only_assistant` | `kagent/coder`'s `show_chart` (a live run of the coder with the run's nonce; its own actor token, which Substrate adds): `403 kagent/coder may not use show_chart` from the broker | no |
+| `tools_from_dprobe` | from `delegate-probe`'s sandbox, the tools gateway: refused by Substrate (`000` or `actor egress policy denied 403`): its granted origins are the delegate gateway's only | no |
+| `delegate_probe_reach` | `delegate-probe`'s template lists only the `delegate` server (`ask_agent`) and the agent has no `egressPolicyRefs` | no |
 | `show_chart_not_held` | in the probe's session after mail's answer (tainted), `show_chart` answers `200 shown` at once; the broker's `allow-agent` line for it comes after the session's `tainted` line, and the person's pending list has no `show_chart` card | yes |
 | `charts_no_egress` | a throwaway pod labelled `app=charts-mcp` in `charts` (never Ready, so never in the Service): the internet by name and by IP, IMDS, the Kubernetes API, the kagent controller and the kagent gateway (by IP) all `000` | no |
 

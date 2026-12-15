@@ -162,6 +162,9 @@ spec:
       forwardBody:
         maxSize: 1048576   # 1 MiB; a chart at the caps is far smaller, larger is refused
       http:
+        # Fixed, and unique to this route: the broker treats /charts as "the charts route" and
+        # skips the D1 taint check there. No other policy on :8084 may send this path, and no
+        # catch-all route on the tools gateway may forward original paths to :8084.
         path: '"/charts"'
         allowedRequestHeaders: [authorization]
 ---
