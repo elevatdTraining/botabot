@@ -29,7 +29,7 @@ mod naming_view;
 #[path = "info_view.rs"]
 mod info_view;
 
-actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo]);
+actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo, GoTo1, GoTo2, GoTo3, GoTo4, GoTo5, GoTo6, GoTo7, GoTo8, GoToLast]);
 
 /// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
 macro_rules! secondary {
@@ -48,6 +48,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new(secondary!("/"), ShowShortcuts, None),
         KeyBinding::new(secondary!("i"), ToggleInfo, None),
+        KeyBinding::new(secondary!("1"), GoTo1, None),
+        KeyBinding::new(secondary!("2"), GoTo2, None),
+        KeyBinding::new(secondary!("3"), GoTo3, None),
+        KeyBinding::new(secondary!("4"), GoTo4, None),
+        KeyBinding::new(secondary!("5"), GoTo5, None),
+        KeyBinding::new(secondary!("6"), GoTo6, None),
+        KeyBinding::new(secondary!("7"), GoTo7, None),
+        KeyBinding::new(secondary!("8"), GoTo8, None),
+        KeyBinding::new(secondary!("9"), GoToLast, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenSettings, cx| crate::settings::open(cx));
@@ -92,6 +101,9 @@ pub struct Fleet {
     prompt: Entity<TextareaState>,
     form: NewSessionForm,
     focus: FocusHandle,
+    /// When the primary modifier (⌘, or Ctrl) went down, while it is held: drives the number hints.
+    modifier_since: Option<std::time::Instant>,
+    _hint_task: Option<Task<()>>,
     /// Claude Code sessions previously run in the composer's working directory.
     past: Vec<PastSession>,
     past_loading: bool,
@@ -294,6 +306,8 @@ impl Fleet {
             _kagent_past_task: None,
             rename,
             renaming: false,
+            modifier_since: None,
+            _hint_task: None,
             naming: naming_view::Naming::default(),
             info: info_view::Info::default(),
             account_seen: auth::account_epoch(),
@@ -1017,6 +1031,36 @@ impl Fleet {
         }
     }
 
+    /// Jumps to the `n`th conversation in sidebar order (9 = the last); nothing if there isn't one.
+    fn go_to(&mut self, n: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let leads = self.leads(cx);
+        let Some(lead) = number_target(&leads, n) else { return };
+        // Back to whichever member of that conversation you last talked to, as a click does.
+        let group = self.members(lead, cx);
+        let ix = self.selected.filter(|sel| group.contains(sel)).unwrap_or(lead);
+        self.select(ix, window, cx);
+    }
+
+    fn on_modifiers(&mut self, e: &gpui::ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let held = if cfg!(target_os = "macos") { e.modifiers.platform } else { e.modifiers.control };
+        match (held, self.modifier_since) {
+            (true, None) => {
+                self.modifier_since = Some(std::time::Instant::now());
+                // Ctrl is only a hint after a pause; come back to draw them then.
+                self._hint_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(HINT_DELAY_MS as u64)).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }));
+            }
+            (false, Some(_)) => {
+                self.modifier_since = None;
+                self._hint_task = None;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn on_prev(&mut self, _: &PrevSession, window: &mut Window, cx: &mut Context<Self>) {
         let leads = self.leads(cx);
         if !leads.is_empty() {
@@ -1029,6 +1073,16 @@ impl Fleet {
             self.select(ix, window, cx);
         }
     }
+
+    fn on_go_1(&mut self, _: &GoTo1, w: &mut Window, cx: &mut Context<Self>) { self.go_to(1, w, cx) }
+    fn on_go_2(&mut self, _: &GoTo2, w: &mut Window, cx: &mut Context<Self>) { self.go_to(2, w, cx) }
+    fn on_go_3(&mut self, _: &GoTo3, w: &mut Window, cx: &mut Context<Self>) { self.go_to(3, w, cx) }
+    fn on_go_4(&mut self, _: &GoTo4, w: &mut Window, cx: &mut Context<Self>) { self.go_to(4, w, cx) }
+    fn on_go_5(&mut self, _: &GoTo5, w: &mut Window, cx: &mut Context<Self>) { self.go_to(5, w, cx) }
+    fn on_go_6(&mut self, _: &GoTo6, w: &mut Window, cx: &mut Context<Self>) { self.go_to(6, w, cx) }
+    fn on_go_7(&mut self, _: &GoTo7, w: &mut Window, cx: &mut Context<Self>) { self.go_to(7, w, cx) }
+    fn on_go_8(&mut self, _: &GoTo8, w: &mut Window, cx: &mut Context<Self>) { self.go_to(8, w, cx) }
+    fn on_go_last(&mut self, _: &GoToLast, w: &mut Window, cx: &mut Context<Self>) { self.go_to(9, w, cx) }
 
     fn on_shortcuts(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts_open = !self.shortcuts_open;
@@ -1137,11 +1191,14 @@ impl Fleet {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let leads = self.leads(cx);
         let mut waiting = 0;
+        let count = leads.len();
+        let show_hints = hints_visible(self.modifier_since.map(|t| t.elapsed().as_millis()), cfg!(target_os = "macos"));
         // One row per conversation: its name, and a dot only for a status that matters (the one
         // that most needs you). Nothing about agents, backends or money.
         let cards: Vec<AnyElement> = leads
             .into_iter()
-            .map(|ix| {
+            .enumerate()
+            .map(|(pos, ix)| {
                 let group = self.members(ix, cx);
                 let s = self.sessions[ix].read(cx);
                 let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
@@ -1178,6 +1235,9 @@ impl Fleet {
                             .child(s.config.name.clone()),
                     )
                     .children(row_status(status).map(|st| dot(status_color(st))))
+                    .children(row_hint(pos, count).filter(|_| show_hints).map(|n| {
+                        div().flex_none().text_xs().text_color(theme::text_faint()).child(shortcut_label(&n.to_string()))
+                    }))
                     .into_any_element()
             })
             .collect();
@@ -2335,6 +2395,16 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_shortcuts))
             .on_action(cx.listener(Self::on_name_conversations))
             .on_action(cx.listener(Self::on_toggle_info))
+            .on_action(cx.listener(Self::on_go_1))
+            .on_action(cx.listener(Self::on_go_2))
+            .on_action(cx.listener(Self::on_go_3))
+            .on_action(cx.listener(Self::on_go_4))
+            .on_action(cx.listener(Self::on_go_5))
+            .on_action(cx.listener(Self::on_go_6))
+            .on_action(cx.listener(Self::on_go_7))
+            .on_action(cx.listener(Self::on_go_8))
+            .on_action(cx.listener(Self::on_go_last))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers))
             .relative()
             .size_full()
             .flex()
@@ -2396,6 +2466,36 @@ fn turn_end_text(is_error: bool, duration_ms: Option<u64>, _cost_usd: Option<f64
 /// The placeholder name of a conversation nobody has named yet.
 pub const NEW_CONVERSATION: &str = "New conversation";
 
+/// Pause before Ctrl-held shows the number hints, so they don't flash on every Ctrl shortcut.
+const HINT_DELAY_MS: u128 = 300;
+
+/// The lead index ⌘`n` goes to: 1–8 the nth conversation, 9 the last; None when there isn't one.
+fn number_target(leads: &[usize], n: u8) -> Option<usize> {
+    match n {
+        1..=8 => leads.get(n as usize - 1).copied(),
+        9 => leads.last().copied(),
+        _ => None,
+    }
+}
+
+/// The number shown on sidebar row `pos` of `count`: its own 1–8, and 9 on the last row when
+/// there are more than eight (⌘9 goes to the last one). Rows ⌘9 doesn't reach stay bare.
+fn row_hint(pos: usize, count: usize) -> Option<u8> {
+    if count > 8 {
+        return match pos {
+            0..=7 => Some(pos as u8 + 1),
+            p if p + 1 == count => Some(9),
+            _ => None,
+        };
+    }
+    (pos < 8).then(|| pos as u8 + 1)
+}
+
+/// Whether the hints show: on macOS as soon as ⌘ is down; elsewhere once Ctrl has been held 300 ms.
+fn hints_visible(held_ms: Option<u128>, macos: bool) -> bool {
+    held_ms.is_some_and(|ms| macos || ms >= HINT_DELAY_MS)
+}
+
 /// "⌘N" on macOS, "Ctrl+N" elsewhere, matching `secondary!`.
 fn shortcut_label(key: &str) -> String {
     if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
@@ -2413,6 +2513,42 @@ mod tests {
         assert_eq!(c.kagent_agent, "kagent/assistant");
         assert_eq!(c.name, NEW_CONVERSATION);
         assert!(c.conversation.is_none() && c.resume.is_none() && !c.read_only);
+    }
+
+    #[test]
+    fn number_shortcut_targets() {
+        let two = [4, 7];
+        assert_eq!(number_target(&two, 1), Some(4));
+        assert_eq!(number_target(&two, 2), Some(7));
+        assert_eq!(number_target(&two, 3), None);
+        assert_eq!(number_target(&two, 9), Some(7));
+        for n in 1..=9 {
+            assert_eq!(number_target(&[], n), None);
+        }
+        assert_eq!(number_target(&[5], 9), Some(5));
+        assert_eq!(number_target(&[5], 0), None);
+        let twelve: Vec<usize> = (10..22).collect();
+        assert_eq!(number_target(&twelve, 8), Some(17));
+        assert_eq!(number_target(&twelve, 9), Some(21));
+    }
+
+    #[test]
+    fn hints_label_rows_the_way_the_shortcuts_go() {
+        assert_eq!((0..3).map(|p| row_hint(p, 3)).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+        assert_eq!(row_hint(7, 8), Some(8));
+        let rows: Vec<_> = (0..12).map(|p| row_hint(p, 12)).collect();
+        assert_eq!(&rows[..8], &[Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8)]);
+        assert_eq!(&rows[8..11], &[None, None, None]);
+        assert_eq!(rows[11], Some(9));
+        assert_eq!(row_hint(8, 9), Some(9));
+    }
+
+    #[test]
+    fn hints_wait_for_ctrl_but_not_for_command() {
+        assert!(!hints_visible(None, true) && !hints_visible(None, false));
+        assert!(hints_visible(Some(0), true));
+        assert!(!hints_visible(Some(299), false));
+        assert!(hints_visible(Some(300), false));
     }
 
     #[test]
