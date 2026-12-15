@@ -1145,7 +1145,8 @@ else host meta_cross_person "meta: another person's is 404" meta_cross_person; f
 # error). star_cross_person: the second person starring the probe's conversation gets that same
 # 404, their batch read of it is {}, and the person's star is unchanged.
 metas_answer() { printf 'Authorization: Bearer %s\n' "$1" | curl -s -m 15 -w ' %{http_code}' -H @- "${KAGENT%/}/conversation-meta?ids=$2" 2>/dev/null || true; }
-starred_in() { jq -r --arg id "$2" "${3:-.starred}" <<<"${1% *}" 2>/dev/null; }
+# meter answers the batch read with lowercased ids (contexts are stored lowercase).
+starred_in() { jq -r --arg id "$(tr 'A-Z' 'a-z' <<<"${2:-}" | tr -d '[:space:]')" "${3:-.starred}" <<<"${1% *}" 2>/dev/null; }
 star_own() {
   local on g b off g2 b2
   [[ -n $person_token && -n $probe_session ]] || { echo "no person token or probe session"; return 1; }
@@ -1159,7 +1160,7 @@ star_own() {
      && $(starred_in "$g") == true && $(starred_in "$b" "$probe_session" '.[$id].starred') == true \
      && $(starred_in "$g2") == false && $(starred_in "$b2" "$probe_session" '.[$id].starred') == false ]]; then
     echo "ok starred then unstarred (PUT 204, GET and batch read agree)"
-  else echo "PUT on '$on' off '$off'; GET ${g:0:70} / ${g2:0:70}; batch ${b:0:70} / ${b2:0:70}"; fi
+  else echo "batch ${b: -40} / ${b2: -40}; GET ${g: -24} / ${g2: -24}; PUT '$on' '$off'"; fi
 }
 star_not_found() {
   local id u b
