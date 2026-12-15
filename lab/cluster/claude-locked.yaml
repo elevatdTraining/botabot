@@ -1,5 +1,5 @@
 # A Claude Code harness for Botabot's agents: kagent's own Claude runtime plus Claude Code managed
-# settings that deny WebSearch and WebFetch (lab/harness/). Agents on it can search and read the
+# settings that deny WebSearch and WebFetch and let an MCP tool call run 330 s (lab/harness/). Agents on it can search and read the
 # web only through the Exa tools behind agentgateway (exa.yaml), never through Anthropic's
 # server-side web search. Same Substrate placement and snapshots as `claude-default`.
 #
@@ -8,8 +8,8 @@
 # (`kind-registry`, a registry:2 container at the fixed address 172.18.0.250; see
 # lab/cluster/README.md). A private-range address makes atelet pull over plain HTTP; a name like
 # kind-registry:5000 makes it try HTTPS and fail:
-#   docker build -t localhost:5001/botabot/claude-locked:0.1 lab/harness
-#   docker push localhost:5001/botabot/claude-locked:0.1   # prints the digest to use below
+#   docker build -t localhost:5001/botabot/claude-locked:0.2 lab/harness
+#   docker push localhost:5001/botabot/claude-locked:0.2   # prints the digest to use below
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -18,7 +18,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-locked@sha256:f325d19b7030d6477187513badfbde28527b9a74d6a764bf9a8b72b890b2f89b
+    image: 172.18.0.250:5000/botabot/claude-locked@sha256:95fd99a4656503d51ab0f0d922af6b137939d3a4c861da8ebaebc94bcdc19785
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

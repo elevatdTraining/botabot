@@ -2,5 +2,8 @@
   "permissions": {
     "deny": ["WebSearch", "WebFetch"],
     "disableBypassPermissionsMode": "disable"
+  },
+  "env": {
+    "MCP_TOOL_TIMEOUT": "330000"
   }
 }
