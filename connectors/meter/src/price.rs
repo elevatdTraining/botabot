@@ -29,11 +29,10 @@ pub struct Price {
 }
 
 impl Price {
-    /// The cost of a call (or a sum of calls). `input` is the TOTAL input including
-    /// `cache_read` and `cache_write`, as the gateway reports it; its uncached part is priced at
-    /// `self.input`.
-    pub fn cost(&self, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
-        let uncached = input.saturating_sub(cache_read).saturating_sub(cache_write);
+    /// The cost of some tokens. `uncached` is the input that was neither read from nor written
+    /// to the cache: the gateway's total input minus `cache_read` and `cache_write`, computed
+    /// per record (summing first would hide a malformed record).
+    pub fn cost(&self, uncached: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
         let per_million = |tokens: u64, usd: f64| tokens as f64 * usd / 1_000_000.0;
         per_million(uncached, self.input)
             + per_million(output, self.output)
@@ -110,10 +109,8 @@ mod tests {
     #[test]
     fn cost_splits_uncached_input() {
         let p = Price { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 };
-        // total input 4M = 1M uncached + 2M read + 1M write; 1M output.
-        let c = p.cost(4_000_000, 1_000_000, 2_000_000, 1_000_000);
+        // 1M uncached + 2M read + 1M write; 1M output.
+        let c = p.cost(1_000_000, 1_000_000, 2_000_000, 1_000_000);
         assert!((c - 22.35).abs() < 1e-9, "{c}");
-        // A malformed record (cache larger than total) never goes negative.
-        assert!(p.cost(10, 0, 20, 0) >= 0.0);
     }
 }

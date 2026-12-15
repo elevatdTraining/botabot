@@ -2,21 +2,39 @@
 //! may have been lost. Attribution happens on read: a child's records roll into its parent from
 //! the moment the link is stored, whichever arrived first.
 //!
-//! Tables (counts and ids only, never prompt, reply, tool-argument or title text):
+//! Tables (counts and ids only, never prompt, reply, tool-argument or title text; every text
+//! value is checked against an id charset and [`crate::MAX_NAME_LEN`] before it is stored):
 //! - `usage(session, model, input, output, cache_read, cache_write, at, response_id, partial)`
-//! - `children(parent, child, agent)`: one parent per child (the first link wins)
+//! - `children(parent, child, agent)`: one parent per child (the first link wins), no cycles
 //! - `meta(context, manual_name, named_turns)`
 //! - `gaps(at, n)`: `n` records known lost around `at`
 //! - `runs(id, started, heartbeat)`: meter's own up-intervals; between one run's last heartbeat
 //!   and the next run's start meter was down, and any record sent then is lost
+//!
+//! The schema version is kept in SQLite's `user_version`; a database from a newer meter is
+//! refused rather than misread.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{ChildLine, Meta, ModelLine, Prices, Summary, UsageRecord, naming_session};
+use crate::{
+    ChildLine, Meta, ModelLine, Prices, Summary, UsageRecord, is_agent_name, is_id, is_model_name, is_response_id,
+    naming_session,
+};
+
+/// The schema this build writes and reads (SQLite `user_version`).
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Each token count is clamped to this at record time (about 1.1e12), so sums over billions of
+/// records can't overflow SQLite's 64-bit integers.
+pub const MAX_COUNT: u64 = 1 << 40;
+
+/// Default slack around the activity window when checking gaps: gateway and meter clocks, and the
+/// gateway's export delay, can put a lost record's gap a little after the last stored record.
+pub const DEFAULT_GAP_SLACK_SECS: i64 = 120;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS usage (
@@ -57,40 +75,92 @@ CREATE TABLE IF NOT EXISTS runs (
 /// one connection.
 pub struct Store {
     conn: Mutex<Connection>,
+    slack: i64,
 }
 
-fn int(v: u64) -> Result<i64> {
-    i64::try_from(v).map_err(|_| anyhow!("token count {v} out of range"))
+/// A token count as stored: clamped to [`MAX_COUNT`].
+fn count(v: u64) -> i64 {
+    v.min(MAX_COUNT) as i64
+}
+
+/// A conversation context: lowercased, and a plain id.
+fn context_id(context: &str) -> Result<String> {
+    let c = context.to_lowercase();
+    ensure!(is_id(&c), "not a conversation id");
+    Ok(c)
+}
+
+/// A record's session: a plain id or `naming:<id>`, lowercased.
+fn session_key(session: &str) -> Result<String> {
+    let s = session.to_lowercase();
+    let ok = match s.strip_prefix("naming:") {
+        Some(ctx) => is_id(ctx),
+        None => is_id(&s),
+    };
+    ensure!(ok, "not a session id or naming:<id>");
+    Ok(s)
 }
 
 impl Store {
-    /// Opens (creating if needed) the database at `path`.
+    /// Opens (creating if needed) the database at `path`. The parent directory must exist. Fails
+    /// on a file that isn't a meter database or is from a newer schema.
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(SCHEMA).context("creating the meter schema")?;
-        Ok(Store { conn: Mutex::new(conn) })
+        let init = || -> Result<()> {
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version > SCHEMA_VERSION {
+                bail!("schema version {version} is newer than this meter's {SCHEMA_VERSION}");
+            }
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            Ok(())
+        };
+        init().with_context(|| format!("opening the meter database {}", path.display()))?;
+        Ok(Store { conn: Mutex::new(conn), slack: DEFAULT_GAP_SLACK_SECS })
+    }
+
+    /// Sets the slack (seconds) added on both sides of a conversation's activity window when
+    /// checking gaps (default [`DEFAULT_GAP_SLACK_SECS`]).
+    pub fn with_gap_slack(mut self, secs: i64) -> Store {
+        self.slack = secs.max(0);
+        self
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| anyhow!("meter store lock poisoned"))
     }
 
-    /// Stores one call's usage. The session is lowercased. A record whose `response_id` is
-    /// already stored is ignored (the gateway shouldn't send one twice; this is a precaution).
+    /// Stores one call's usage.
+    ///
+    /// The session is lowercased and must be a plain id or `naming:<id>`; the response id, when
+    /// present, must be a non-empty id. A model name that isn't an id is stored as `unknown`
+    /// (its tokens still count, unpriced). Counts are clamped to [`MAX_COUNT`]. A record whose
+    /// response id is already stored is ignored (precaution: the gateway shouldn't send one
+    /// twice), except that a complete record replaces a partial one.
     pub fn record(&self, r: &UsageRecord) -> Result<()> {
+        let session = session_key(&r.session)?;
+        if let Some(id) = &r.response_id {
+            ensure!(is_response_id(id), "response id must be None or a non-empty id");
+        }
+        let model = if is_model_name(&r.model) { r.model.as_str() } else { "unknown" };
         self.conn()?.execute(
-            "INSERT OR IGNORE INTO usage
+            "INSERT INTO usage
              (session, model, input, output, cache_read, cache_write, at, response_id, partial)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(response_id) DO UPDATE SET
+                 session = excluded.session, model = excluded.model, input = excluded.input,
+                 output = excluded.output, cache_read = excluded.cache_read,
+                 cache_write = excluded.cache_write, at = excluded.at, partial = 0
+             WHERE usage.partial = 1 AND excluded.partial = 0",
             params![
-                r.session.to_lowercase(),
-                r.model,
-                int(r.input)?,
-                int(r.output)?,
-                int(r.cache_read)?,
-                int(r.cache_write)?,
+                session,
+                model,
+                count(r.input),
+                count(r.output),
+                count(r.cache_read),
+                count(r.cache_write),
                 r.at,
                 r.response_id,
                 r.partial,
@@ -100,13 +170,25 @@ impl Store {
     }
 
     /// Records that `child` is a delegated conversation of `parent`, with `agent`. Ids are
-    /// lowercased. A child has one parent: a later link for the same child is ignored.
+    /// lowercased plain ids (no `naming:`). A child has one parent: a later link for the same
+    /// child is ignored. A link to itself or to one of `parent`'s ancestors is refused.
     pub fn link_child(&self, parent: &str, child: &str, agent: &str) -> Result<()> {
-        let (parent, child) = (parent.to_lowercase(), child.to_lowercase());
-        if parent == child {
-            return Ok(());
-        }
-        self.conn()?.execute(
+        let (parent, child) = (context_id(parent)?, context_id(child)?);
+        ensure!(is_agent_name(agent), "not an agent name");
+        ensure!(parent != child, "a conversation can't be its own child");
+        let conn = self.conn()?;
+        let cycle: bool = conn.query_row(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT c.parent FROM children c JOIN up ON c.child = up.id
+             )
+             SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2)",
+            params![parent, child],
+            |r| r.get(0),
+        )?;
+        ensure!(!cycle, "the child is already an ancestor of the parent");
+        conn.execute(
             "INSERT OR IGNORE INTO children (parent, child, agent) VALUES (?1, ?2, ?3)",
             params![parent, child, agent],
         )?;
@@ -117,7 +199,7 @@ impl Store {
     /// then get [`Summary::gaps`].
     pub fn note_gap(&self, at: i64, n: u64) -> Result<()> {
         if n > 0 {
-            self.conn()?.execute("INSERT INTO gaps (at, n) VALUES (?1, ?2)", params![at, int(n)?])?;
+            self.conn()?.execute("INSERT INTO gaps (at, n) VALUES (?1, ?2)", params![at, count(n)])?;
         }
         Ok(())
     }
@@ -142,11 +224,16 @@ impl Store {
     }
 
     /// What `context` used: its own records, every descendant's (by the links stored now) and
-    /// its naming. `activity` holds other times (Unix seconds) the conversation was known to be
-    /// active, e.g. kagent's session `updated_at`; with the records' own times they make the
-    /// activity window that [`Summary::gaps`] is checked against.
+    /// its naming.
+    ///
+    /// `activity` holds other times (Unix seconds) the conversation was known to be active, e.g.
+    /// kagent's session `updated_at` for it and its children. The activity window is the span of
+    /// the stored records' times and these, widened by the gap slack on both sides;
+    /// [`Summary::gaps`] is set when a noted gap or a meter down-window falls inside it. So a lost
+    /// last call, or a conversation with no records at all but kagent activity in a down-window,
+    /// is flagged; a conversation with neither records nor activity is not.
     pub fn summary_with_activity(&self, context: &str, prices: &Prices, activity: &[i64]) -> Result<Summary> {
-        let ctx = context.to_lowercase();
+        let ctx = context_id(context)?;
         let conn = self.conn()?;
 
         let mut stmt = conn.prepare_cached(
@@ -170,7 +257,9 @@ impl Store {
         let mut recorded = false;
         for session in std::iter::once(&ctx).chain(descendants.iter().map(|d| &d.0)).chain([&naming]) {
             let (n, lo, hi, p): (i64, Option<i64>, Option<i64>, Option<bool>) = conn.query_row(
-                "SELECT COUNT(*), MIN(at), MAX(at), MAX(partial) FROM usage WHERE session = ?1",
+                "SELECT COUNT(*), MIN(at), MAX(at),
+                        MAX(partial OR cache_read + cache_write > input)
+                 FROM usage WHERE session = ?1",
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
@@ -185,6 +274,7 @@ impl Store {
         let gaps = match window {
             None => false,
             Some((lo, hi)) => {
+                let (lo, hi) = (lo.saturating_sub(self.slack), hi.saturating_add(self.slack));
                 let lost: bool = conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM gaps WHERE at BETWEEN ?1 AND ?2)
                          OR EXISTS (SELECT 1 FROM runs r
@@ -204,16 +294,18 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let naming = merge(lines(&conn, &naming, prices)?);
 
-        let total_cost_usd =
-            models.iter().chain(children.iter().flat_map(|c| &c.models)).chain(naming.iter()).map(|m| m.cost_usd).sum();
-        Ok(Summary { models, children, naming, total_cost_usd, gaps, partial, recorded })
+        let all = || models.iter().chain(children.iter().flat_map(|c| &c.models)).chain(naming.iter());
+        let total_cost_usd = all().map(|m| m.cost_usd).sum();
+        let unpriced = all().any(|m| !m.price_known);
+        Ok(Summary { models, children, naming, total_cost_usd, gaps, partial, unpriced, recorded })
     }
 
     /// The naming state of `context` (default when none is stored).
     pub fn meta(&self, context: &str) -> Result<Meta> {
+        let ctx = context_id(context)?;
         let m = self
             .conn()?
-            .query_row("SELECT manual_name, named_turns FROM meta WHERE context = ?1", [context.to_lowercase()], |r| {
+            .query_row("SELECT manual_name, named_turns FROM meta WHERE context = ?1", [ctx], |r| {
                 Ok(Meta { manual_name: r.get(0)?, named_turns: r.get(1)? })
             })
             .optional()?;
@@ -222,25 +314,27 @@ impl Store {
 
     /// Replaces the naming state of `context`.
     pub fn set_meta(&self, context: &str, m: &Meta) -> Result<()> {
+        let ctx = context_id(context)?;
         self.conn()?.execute(
             "INSERT INTO meta (context, manual_name, named_turns) VALUES (?1, ?2, ?3)
              ON CONFLICT(context) DO UPDATE SET manual_name = excluded.manual_name,
                                                 named_turns = excluded.named_turns",
-            params![context.to_lowercase(), m.manual_name, m.named_turns],
+            params![ctx, m.manual_name, m.named_turns],
         )?;
         Ok(())
     }
 }
 
-/// One session's usage per model, priced.
+/// One session's usage per model, priced. Uncached input is computed per record and then summed.
 fn lines(conn: &Connection, session: &str, prices: &Prices) -> Result<Vec<ModelLine>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT model, COUNT(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)
+        "SELECT model, COUNT(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
+                SUM(MAX(input - cache_read - cache_write, 0))
          FROM usage WHERE session = ?1 GROUP BY model ORDER BY model",
     )?;
     let rows = stmt.query_map([session], |r| {
         let n = |i| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
-        Ok(ModelLine {
+        let line = ModelLine {
             model: r.get(0)?,
             requests: n(1)?,
             input: n(2)?,
@@ -249,12 +343,13 @@ fn lines(conn: &Connection, session: &str, prices: &Prices) -> Result<Vec<ModelL
             cache_write: n(5)?,
             cost_usd: 0.0,
             price_known: false,
-        })
+        };
+        Ok((line, n(6)?))
     })?;
     rows.map(|row| {
-        let mut m = row?;
+        let (mut m, uncached) = row?;
         if let Some(p) = prices.get(&m.model) {
-            m.cost_usd = p.cost(m.input, m.output, m.cache_read, m.cache_write);
+            m.cost_usd = p.cost(uncached, m.output, m.cache_read, m.cache_write);
             m.price_known = true;
         }
         Ok(m)
@@ -353,7 +448,8 @@ mod tests {
         s.record(&rec("g", "claude-sonnet-5", 1_000_000, 0, 3)).unwrap();
         s.link_child("p", "c", "coder").unwrap();
         s.link_child("c", "g", "mail").unwrap();
-        s.link_child("g", "p", "loop").unwrap();
+        // A link that would close a cycle is refused.
+        assert!(s.link_child("g", "p", "loop").is_err());
         let sum = s.summary("p", &prices()).unwrap();
         let ctxs: Vec<_> = sum.children.iter().map(|c| c.context.as_str()).collect();
         assert_eq!(ctxs, ["c", "g"]);
@@ -520,8 +616,9 @@ mod tests {
         // Down from 300 (last heartbeat) to 700 (next start).
         let run2 = s.begin_run(700).unwrap();
         s.heartbeat(run2, 2000).unwrap();
-        s.record(&rec("before", "claude-sonnet-5", 1, 1, 100)).unwrap();
-        s.record(&rec("before", "claude-sonnet-5", 1, 1, 200)).unwrap();
+        // Ends more than the slack (120 s) before the down-window.
+        s.record(&rec("before", "claude-sonnet-5", 1, 1, 10)).unwrap();
+        s.record(&rec("before", "claude-sonnet-5", 1, 1, 50)).unwrap();
         s.record(&rec("across", "claude-sonnet-5", 1, 1, 250)).unwrap();
         s.record(&rec("across", "claude-sonnet-5", 1, 1, 800)).unwrap();
         s.record(&rec("after", "claude-sonnet-5", 1, 1, 900)).unwrap();
@@ -568,5 +665,173 @@ mod tests {
                 "meta.context"
             ]
         );
+    }
+
+    #[test]
+    fn text_values_are_ids_not_free_text() {
+        let (_d, s) = store();
+        let prose = "Please summarise my mail from Alice about the merger";
+        // Sessions: a plain id or naming:<id>, nothing else.
+        for bad in ["", "a b", "naming:", "naming:a b", "actor/kagent/session-x", prose, &"a".repeat(129)] {
+            assert!(s.record(&rec(bad, "claude-sonnet-5", 1, 1, 1)).is_err(), "{bad:?}");
+        }
+        // Response ids: absent is None, never "".
+        let mut r = rec("abc", "claude-sonnet-5", 1, 1, 1);
+        for bad in ["", "msg 1", prose] {
+            r.response_id = Some(bad.into());
+            assert!(s.record(&r).is_err(), "{bad:?}");
+        }
+        // A model name that isn't an id is stored as "unknown", so its tokens still count.
+        s.record(&rec("abc", prose, 5, 1, 1)).unwrap();
+        let sum = s.summary("abc", &prices()).unwrap();
+        assert_eq!(sum.models[0].model, "unknown");
+        assert_eq!(sum.models[0].input, 5);
+        // Agents are ids.
+        assert!(s.link_child("abc", "def", prose).is_err());
+        assert!(s.link_child("abc", "def", &"a".repeat(129)).is_err());
+        s.link_child("abc", "def", "kagent/coder").unwrap();
+        // Contexts too.
+        assert!(s.summary(prose, &prices()).is_err());
+        assert!(s.set_meta(prose, &Meta::default()).is_err());
+        assert!(s.meta("naming:abc").is_err());
+    }
+
+    #[test]
+    fn link_child_refuses_self_cycles_and_naming() {
+        let (_d, s) = store();
+        assert!(s.link_child("a", "A", "coder").is_err());
+        s.link_child("a", "b", "coder").unwrap();
+        s.link_child("b", "c", "coder").unwrap();
+        assert!(s.link_child("c", "a", "coder").is_err());
+        assert!(s.link_child("b", "a", "coder").is_err());
+        assert!(s.link_child("naming:a", "x", "coder").is_err());
+        assert!(s.link_child("a", "naming:x", "coder").is_err());
+        // A second parent for the same child is ignored, not an error.
+        s.link_child("z", "b", "coder").unwrap();
+        assert!(s.summary("z", &prices()).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn lost_last_call_flags_gap() {
+        let (_d, s) = store();
+        s.record(&rec("abc", "claude-sonnet-5", 1, 1, 100)).unwrap();
+        s.record(&rec("abc", "claude-sonnet-5", 1, 1, 200)).unwrap();
+        // The call after 200 was lost; its gap is noted at 300, within the slack.
+        s.note_gap(300, 1).unwrap();
+        assert!(s.summary("abc", &prices()).unwrap().gaps);
+        // Without slack, kagent's later activity time still catches it.
+        let dir = tempfile::tempdir().unwrap();
+        let s0 = Store::open(&dir.path().join("m.db")).unwrap().with_gap_slack(0);
+        s0.record(&rec("abc", "claude-sonnet-5", 1, 1, 100)).unwrap();
+        s0.record(&rec("abc", "claude-sonnet-5", 1, 1, 200)).unwrap();
+        s0.note_gap(300, 1).unwrap();
+        assert!(!s0.summary("abc", &prices()).unwrap().gaps);
+        assert!(s0.summary_with_activity("abc", &prices(), &[310]).unwrap().gaps);
+    }
+
+    #[test]
+    fn zero_records_with_activity_in_down_window_flags_gap() {
+        let (_d, s) = store();
+        let run1 = s.begin_run(0).unwrap();
+        s.heartbeat(run1, 300).unwrap();
+        s.begin_run(700).unwrap();
+        let sum = s.summary_with_activity("lost", &prices(), &[500]).unwrap();
+        assert!(sum.gaps && !sum.recorded);
+        assert!(!s.summary_with_activity("lost", &prices(), &[1000]).unwrap().gaps);
+    }
+
+    #[test]
+    fn no_gap_no_flag() {
+        let (_d, s) = store();
+        let run = s.begin_run(0).unwrap();
+        s.heartbeat(run, 5000).unwrap();
+        s.record(&rec("abc", "claude-sonnet-5", 1, 1, 100)).unwrap();
+        s.record(&rec("abc", "claude-sonnet-5", 1, 1, 4000)).unwrap();
+        assert!(!s.summary_with_activity("abc", &prices(), &[4500]).unwrap().gaps);
+    }
+
+    #[test]
+    fn unpriced_model_marks_total_incomplete() {
+        let (_d, s) = store();
+        s.record(&rec("abc", "claude-sonnet-5", 1_000_000, 0, 1)).unwrap();
+        assert!(!s.summary("abc", &prices()).unwrap().unpriced);
+        s.record(&rec("abc", "mystery-model", 1_000_000, 0, 2)).unwrap();
+        let sum = s.summary("abc", &prices()).unwrap();
+        assert!(sum.unpriced);
+        assert!((sum.total_cost_usd - 3.0).abs() < 1e-9);
+        // An unpriced child or naming line counts too.
+        s.record(&rec("c", "mystery-model", 1, 1, 1)).unwrap();
+        s.link_child("p", "c", "coder").unwrap();
+        assert!(s.summary("p", &prices()).unwrap().unpriced);
+        s.record(&rec("naming:q", "mystery-model", 1, 1, 1)).unwrap();
+        assert!(s.summary("q", &prices()).unwrap().unpriced);
+    }
+
+    #[test]
+    fn uncached_input_is_per_record_and_malformed_marks_partial() {
+        let (_d, s) = store();
+        s.record(&rec("abc", "claude-sonnet-5", 1_000_000, 0, 1)).unwrap();
+        let mut bad = rec("abc", "claude-sonnet-5", 0, 0, 2);
+        bad.cache_read = 1_000_000; // cache larger than the total input: malformed
+        s.record(&bad).unwrap();
+        let sum = s.summary("abc", &prices()).unwrap();
+        // 1M uncached × 3.0 + 1M cache read × 0.3 (summing first would give 0 uncached: 0.3).
+        assert!((sum.models[0].cost_usd - 3.3).abs() < 1e-9, "{}", sum.models[0].cost_usd);
+        assert!(sum.partial);
+    }
+
+    #[test]
+    fn huge_counts_are_clamped() {
+        let (_d, s) = store();
+        let mut r = rec("abc", "claude-sonnet-5", u64::MAX, u64::MAX, 1);
+        r.cache_read = u64::MAX;
+        r.cache_write = u64::MAX;
+        s.record(&r).unwrap();
+        s.record(&r).unwrap();
+        let m = &s.summary("abc", &prices()).unwrap().models[0];
+        assert_eq!(m.input, 2 * MAX_COUNT);
+        assert_eq!(m.output, 2 * MAX_COUNT);
+        assert!(m.cost_usd.is_finite());
+    }
+
+    #[test]
+    fn complete_record_replaces_partial_with_same_id() {
+        let (_d, s) = store();
+        let mut partial = rec("abc", "claude-sonnet-5", 100, 1, 1);
+        partial.response_id = Some("msg_1".into());
+        partial.partial = true;
+        let mut complete = partial.clone();
+        complete.output = 50;
+        complete.partial = false;
+        s.record(&partial).unwrap();
+        s.record(&complete).unwrap();
+        let sum = s.summary("abc", &prices()).unwrap();
+        assert_eq!((sum.models[0].requests, sum.models[0].output, sum.partial), (1, 50, false));
+        // A later partial copy doesn't replace the complete one.
+        s.record(&partial).unwrap();
+        let sum = s.summary("abc", &prices()).unwrap();
+        assert_eq!((sum.models[0].requests, sum.models[0].output, sum.partial), (1, 50, false));
+    }
+
+    #[test]
+    fn open_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.db");
+        std::fs::write(&junk, vec![0x5a; 8192]).unwrap();
+        assert!(Store::open(&junk).is_err());
+        assert!(Store::open(&dir.path().join("missing/dir/meter.db")).is_err());
+    }
+
+    #[test]
+    fn schema_version_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        drop(Store::open(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        drop(conn);
+        assert!(Store::open(&path).is_err());
     }
 }

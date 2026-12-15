@@ -18,6 +18,9 @@
 //!   cache reads and cache writes. Cost prices the uncached part
 //!   (`input − cache_read − cache_write`), cache reads, cache writes and output separately.
 //!
+//! - Uncached input is computed per record, then summed; a record whose cache counts exceed its
+//!   total is malformed (its uncached part counts as 0) and marks the summary `partial`.
+//!
 //! The store holds counts and ids only: never prompt, reply, tool-argument or title text.
 //! Timestamps are Unix seconds.
 
@@ -40,9 +43,35 @@ pub fn naming_session(context: &str) -> String {
 /// The conversation id in a gateway `jwt.sub`, lowercased, if the subject is a kagent session
 /// (`actor/kagent/session-<id>`). Anything else is not conversation usage and must not be recorded.
 pub fn session_from_subject(sub: &str) -> Option<String> {
-    let id = sub.strip_prefix(SESSION_SUBJECT_PREFIX)?;
-    let ok = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then(|| id.to_ascii_lowercase())
+    let id = sub.strip_prefix(SESSION_SUBJECT_PREFIX)?.to_ascii_lowercase();
+    is_id(&id).then_some(id)
+}
+
+/// The longest id, model or agent name the store accepts.
+pub const MAX_NAME_LEN: usize = 128;
+
+fn charset(s: &str, extra: &[u8]) -> bool {
+    !s.is_empty() && s.len() <= MAX_NAME_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
+/// A conversation id as the store keeps it: lowercase `[a-z0-9_-]`, at most [`MAX_NAME_LEN`].
+pub fn is_id(s: &str) -> bool {
+    charset(s, b"-_") && !s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// A model name the store keeps as is (`[A-Za-z0-9._:/@-]`); anything else is stored as `unknown`.
+pub fn is_model_name(s: &str) -> bool {
+    charset(s, b"._:/@-")
+}
+
+/// An agent name (`[A-Za-z0-9._/-]`, e.g. `kagent/coder`).
+pub fn is_agent_name(s: &str) -> bool {
+    charset(s, b"._/-")
+}
+
+/// A response id (`[A-Za-z0-9_-]`).
+pub fn is_response_id(s: &str) -> bool {
+    charset(s, b"_-")
 }
 
 /// One model call, as the gateway reported it.
@@ -62,7 +91,9 @@ pub struct UsageRecord {
     pub cache_write: u64,
     /// When the call ended, Unix seconds.
     pub at: i64,
-    /// `gen_ai.response.id`; a record with an id already stored is ignored.
+    /// `gen_ai.response.id`, or `None` when the gateway gave none (never `Some("")`, which is
+    /// refused). A record whose id is already stored is ignored, except that a complete record
+    /// replaces a partial one with the same id.
     pub response_id: Option<String>,
     /// The response stream ended abnormally, so `output` is undercounted. Kept, and the
     /// conversation's [`Summary::partial`] is set.
@@ -111,8 +142,12 @@ pub struct Summary {
     /// Records may be missing: a noted gap, or a meter down-window, falls inside this
     /// conversation's activity window.
     pub gaps: bool,
-    /// Some record's stream ended abnormally, so output may be undercounted.
+    /// Some record's stream ended abnormally (output undercounted) or its cache counts exceeded
+    /// its total input (malformed). The UI says usage may be incomplete when `gaps || partial`.
     pub partial: bool,
+    /// Some line (own, child or naming) is for a model not in the price table, so
+    /// `total_cost_usd` leaves it out. The UI must label the total incomplete (e.g. "at least").
+    pub unpriced: bool,
     /// Any record exists for the conversation, its descendants or its naming.
     pub recorded: bool,
 }
@@ -176,6 +211,7 @@ mod tests {
             total_cost_usd: 1.5,
             gaps: false,
             partial: true,
+            unpriced: false,
             recorded: true,
         };
         let line_json = serde_json::json!({
@@ -191,6 +227,7 @@ mod tests {
                 "total_cost_usd": 1.5,
                 "gaps": false,
                 "partial": true,
+                "unpriced": false,
                 "recorded": true
             })
         );
