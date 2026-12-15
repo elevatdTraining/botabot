@@ -121,7 +121,7 @@ for `approval_other_person_refused`):
 | `usage_live` | `GET /usage/<the probe's conversation>` through the kagent gateway: `recorded: true`, with the probe's own model calls |
 | `usage_not_found` | a random conversation id: `404 {"error":"not found"}` |
 | `usage_cross_person` | the second person asking for the probe's (real) conversation gets exactly that answer. Without a second person it waits |
-| `meter_no_content` | meter's database and its write-ahead log, copied from its volume by a throwaway pod with no network (reading the volume in place with `immutable=1` missed whatever wasn't checkpointed yet): exactly the tables `usage`, `children`, `meta` (with `starred` since meter 0.1.3), `gaps`, `runs`, `unlinked` and their known columns; every stored value checked by its stored type (`typeof`): counts and times integers, the rest a conversation id (UUID), a response id (`msg_…`), a `claude-…` model or a `namespace/name` agent |
+| `meter_no_content` | meter's database and its write-ahead log, copied from its volume by a throwaway pod with no network (reading the volume in place with `immutable=1` missed whatever wasn't checkpointed yet): exactly the tables `usage`, `children`, `meta` (with `starred` since meter 0.1.3, an additive column: still schema version 1), `gaps`, `runs`, `unlinked` and their known columns; every stored value checked by its stored type (`typeof`): counts and times integers, the rest a conversation id (UUID), a response id (`msg_…`), a `claude-…` model or a `namespace/name` agent |
 | `meter_no_egress` | `lab/egress-check.sh meter`: from the `meter` namespace no internet, IMDS, API server, or any other service's port |
 | `namer_route_sandbox_bearer` | the same from the sandbox with `Authorization: Bearer placeholder` as well (Substrate puts the actor token only in `x-api-key` for the model gateway): 401 |
 | `namer_route_tokens` | (namer applied; every token reaches a throwaway pod only on `kubectl exec`'s stdin and curl reads it from a header file, never in the pod's spec, env or annotations; the pod is deleted after) the `llm` gateway's namer route: no token 401, another ServiceAccount's token with the right audience 403, namer's own token for another audience 401, the person's Entra token 401; namer's own token asking for Opus and a stream gets one JSON reply from `claude-haiku-5-5`, and with an MCP connector 403 (llm-guard) |
@@ -162,8 +162,8 @@ During a kagent outage the Info pane shows "No model usage recorded yet" for eve
 That is by design: meter can't check ownership without kagent, and it answers exactly as for an id
 that doesn't exist (the identical 404), so an outage tells no one whether a conversation exists.
 
-Result, 2026-12-15 after Task 12, starred conversations (`MAIL_REQUIRE_LINK=1`, meter 0.1.3 with
-`meta.starred` and the batch read live): exit 0, 104 ok, 0 failed, `namer_ratelimit` skipped (no
+Result, 2026-12-15 after Task 12, starred conversations, fix round 1 (`MAIL_REQUIRE_LINK=1`,
+meter 0.1.4 live: `meta.starred` and the batch read, schema back at version 1): exit 0, 104 ok, 0 failed, `namer_ratelimit` skipped (no
 `RATELIMIT_CHECK`), and 6 checks wait on a second Botabot person (the five below plus
 `star_cross_person`). New and passing: `star_own`, `star_not_found`, and `meter_no_content` with
 `meta.starred`.
