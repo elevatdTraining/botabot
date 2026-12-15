@@ -30,6 +30,8 @@ log = "0.4"
 sha2 = "0.10"
 base64 = "0.22"
 env_logger = "0.11"
+# The show_chart schema: the app re-validates a chart with the same rules as charts-mcp.
+chart-spec = { path = "connectors/chart-spec" }
 
 [features]
 default = []

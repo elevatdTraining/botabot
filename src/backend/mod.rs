@@ -108,6 +108,9 @@ pub struct SessionConfig {
     /// The name came from namer (after a turn, or "Name these for me"): naming may replace it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_named: bool,
+    /// The local chart demo (`BOTABOT_CHART_DEMO=1`): made-up data, never saved to fleet.json.
+    #[serde(skip)]
+    pub demo: bool,
 }
 
 /// Commands from the UI to a running session.

@@ -62,6 +62,9 @@ struct Colors {
     blue: Rgba,
     user_bubble: Rgba,
     tool_bg: Rgba,
+    /// Series colours for charts, in order: distinct hues, each readable on this mode's
+    /// background.
+    chart: [Rgba; 8],
 }
 
 impl Colors {
@@ -87,6 +90,16 @@ impl Colors {
             blue: rgb(0x6ea8f0),
             user_bubble: rgb(0x2b3140),
             tool_bg: rgb(0x1a1d23),
+            chart: [
+                rgb(0x6ea8f0), // blue
+                rgb(0xe58a6c), // clay
+                rgb(0x6cc58a), // green
+                rgb(0xe6c063), // yellow
+                rgb(0xb59af0), // violet
+                rgb(0x5cc6cf), // teal
+                rgb(0xe57ba8), // pink
+                rgb(0x9aa3b2), // grey
+            ],
         }
     }
 
@@ -114,6 +127,16 @@ impl Colors {
             blue: rgb(0x2e69b2),
             user_bubble: rgb(0xf0e7de),
             tool_bg: rgb(0xf6f4f1),
+            chart: [
+                rgb(0x2e69b2), // blue
+                rgb(0xb14f2c), // clay
+                rgb(0x267b4c), // green
+                rgb(0x9a5a10), // amber
+                rgb(0x6b4fb0), // violet
+                rgb(0x16747c), // teal
+                rgb(0xa33a74), // pink
+                rgb(0x5c5752), // grey
+            ],
         }
     }
 
@@ -161,6 +184,14 @@ impl Colors {
         t.warning = c(self.yellow);
         t.danger = c(self.red);
         t.info = c(self.blue);
+        t.chart_1 = c(self.chart[0]);
+        t.chart_2 = c(self.chart[1]);
+        t.chart_3 = c(self.chart[2]);
+        t.chart_4 = c(self.chart[3]);
+        t.chart_5 = c(self.chart[4]);
+        t.chart_bullish = c(self.green);
+        t.chart_bearish = c(self.red);
+        t.chart_grid = c(self.border);
     }
 }
 
@@ -224,6 +255,11 @@ pub fn sync(window: &Window, cx: &mut App) {
     Theme::change(if mode == Mode::Dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |t| colors.apply(t));
     cx.refresh_windows();
+}
+
+/// The chart series colours for the current mode.
+pub fn chart_palette() -> [Rgba; 8] {
+    current().chart
 }
 
 pub fn mono() -> &'static str {
