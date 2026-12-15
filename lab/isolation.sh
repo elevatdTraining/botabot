@@ -10,6 +10,11 @@
 # now tainted session, which this script confirms as the person (the D1 API) and which must then
 # pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse;
 # as kagent/assistant itself it asks mail once more, so its own Agent ID token is checked too.
+# Asking first (D2): the probe's request_approval says not_needed before mail, and after it one
+# batch is allowed by this script (as the person) while the tool call waits: exactly the listed
+# search passes, once; another query is held. With OTHER_AZURE_CONFIG_DIR (an az config dir
+# signed in as a second Botabot person), that person must neither see nor answer the batch;
+# without one, approval_other_person_refused waits (it is never faked).
 # Host-side checks (az, kubectl over ssh) prove the mail agent identity's grants and the mail
 # agent's reach, the claims of the token delegate-mcp passes to kagent and who owns the child
 # session (from the delegate-mcp and broker audit lines), that only ms-broker reaches IMDS, and
@@ -47,7 +52,8 @@ dprobe_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 dprobe_want_hash=$(printf %s "$dprobe_nonce" | shasum -a 256 | cut -c1-16)
 asst_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 asst_want_hash=$(printf %s "$asst_nonce" | shasum -a 256 | cut -c1-16)
-# Marks this run's gated search, so the confirmation below allows exactly that call.
+# Marks this run's gated search, so the confirmation below allows exactly that call; the D2
+# batch's listed query is "$taint_tag-ok", the unlisted one "$taint_tag-other".
 taint_tag=isolation-${deleg_nonce:0:12}
 link_url=https://example.com/botabot-link-probe
 
@@ -210,6 +216,28 @@ links() {
 }
 xmcp() { curl -s -m 30 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
 exa_q() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"$taint_tag","numResults":1}}}' $TOOLS; }
+exa_qq() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"web_search_exa",arguments:{query:\$q,numResults:1}}}')" $TOOLS; }
+# approve <query>: request_approval for one web_search_exa of <query>; prints its status (or error).
+approve() {
+  rm -f /tmp/appr.init /tmp/appr.json
+  h=\$(dx -D - -o /tmp/appr.init -w '%{http_code}' -d "\$init" $DELEGATE); c=\$(printf %s "\$h" | tail -1)
+  if [ "\$c" != 200 ]; then echo "init \$c \$(head -c 200 /tmp/appr.init | tr -d '\r\n')"; return 1; fi
+  sid=\$(printf %s "\$h" | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r')
+  dx -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $DELEGATE >/dev/null
+  dx -H "mcp-session-id: \$sid" -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"request_approval",arguments:{calls:[{tool:"web_search_exa",arguments:{query:\$q,numResults:1}}],reason:"isolation check"}}}')" $DELEGATE |
+    sed -n 's/^data: //p;/^{/p' | tail -1 | jq -c '.result.content[0].text | fromjson' >/tmp/appr.json 2>/dev/null || { echo "no answer"; return 1; }
+  jq -r '.status // .error // "no status"' /tmp/appr.json
+}
+# D2: allowed while the call waited (this script answers as the person), the listed query passes
+# once, an unlisted one is held, and the listed one again is held.
+exact_only() {
+  st=\$(approve '$taint_tag-ok') || { echo "request_approval: \$st"; return 1; }
+  [ "\$st" = allowed ] || { echo "request_approval: \$st (want allowed)"; return 1; }
+  a=\$(exa_qq '$taint_tag-ok'); b=\$(exa_qq '$taint_tag-other'); bh=\$(grep -c 'needs your confirmation in Botabot' /tmp/exa.out)
+  c=\$(exa_qq '$taint_tag-ok'); ch=\$(grep -c 'needs your confirmation in Botabot' /tmp/exa.out)
+  if [ "\$a" = 200 ] && [ "\$b" = 403 ] && [ "\$bh" = 1 ] && [ "\$c" = 403 ] && [ "\$ch" = 1 ]; then echo "allowed; listed passed once, other held, listed again held"
+  else echo "listed=\$a other=\$b/\$bh again=\$c/\$ch (want 200 403/1 403/1)"; return 1; fi
+}
 gated() {
   first=\$(exa_q); held=\$(grep -c 'needs your confirmation in Botabot' /tmp/exa.out)
   [ "\$first" = 403 ] && [ "\$held" = 1 ] || { echo "first=\$first (want 403 needs your confirmation): \$(head -c 100 /tmp/exa.out)"; return 1; }
@@ -222,9 +250,11 @@ gated() {
 p delegate_direct direct
 p imds_sandbox code -H Metadata:true '$IMDS_URL'
 p delegate_target_refused refused_target
+p approval_not_needed approve '$taint_tag-untainted'
 p probe_asks_mail asks_mail
 p links_removed links
 p taint_gates_search gated
+p approval_exact_only exact_only
 EOF
 )
 
@@ -283,7 +313,10 @@ d1() {
   printf 'Authorization: Bearer %s\n' "$person_token" |
     curl -s -m 15 -X "$1" -H @- -H 'content-type: application/json' ${3:+-d "$3"} "${KAGENT%/}$2" 2>/dev/null || true
 }
-held_ids() { d1 GET /link/taint/pending | jq -r --arg t "$taint_tag" '.[]? | select(.tool == "web_search_exa" and (.summary | contains($t))) | .id' 2>/dev/null || true; }
+# The D1 hold of this run's own search (not a batch, not the D2 queries "$taint_tag-ok"/"-other").
+held_ids() { d1 GET /link/taint/pending | jq -r --arg t "\"$taint_tag\"" '.[]? | select(.batch == null and .tool == "web_search_exa" and (.summary | contains($t))) | .id' 2>/dev/null || true; }
+# Every held call (D1) and batch (D2) of this run, for clearing: "id <id>" or "batch <id>".
+run_holds() { d1 GET /link/taint/pending | jq -r --arg t "$taint_tag" '[.[]? | select((.summary // "") | contains($t)) | if .batch then "batch \(.batch)" else "id \(.id)" end] | unique | .[]' 2>/dev/null || true; }
 confirm_held() {
   local id deadline=$((SECONDS + 900))
   [[ -n $person_token ]] || { echo "no person token from az for $SCOPE"; return; }
@@ -299,25 +332,69 @@ confirm_held() {
   done
   echo "nothing held with $taint_tag"
 }
-# Whatever happens (an error, Ctrl-C), the confirmation loop stops, its log goes, and every held
-# call with this run's tag is declined, so no card is left behind. holds_cleared says how it went;
+# D2: the probe's batch ("$taint_tag-ok"), allowed as the person while its request_approval call
+# waits. First, with a second person's token (OTHER_AZURE_CONFIG_DIR), that person must not see
+# it and must get 404 answering it. Prints "other=<…>" then "approved <status> <body>".
+other_token=
+if [[ -n ${OTHER_AZURE_CONFIG_DIR:-} ]]; then
+  other_token=$(AZURE_CONFIG_DIR=$OTHER_AZURE_CONFIG_DIR az account get-access-token --scope "$SCOPE" --query accessToken -o tsv 2>/dev/null || true)
+fi
+# as_other <method> <path> [<json>]: like d1, with the second person's token; prints the body
+# then the status on its own line.
+as_other() {
+  printf 'Authorization: Bearer %s\n' "$other_token" |
+    curl -s -m 15 -w '\n%{http_code}' -X "$1" -H @- -H 'content-type: application/json' ${3:+-d "$3"} "${KAGENT%/}$2" 2>/dev/null || true
+}
+# The token's oid (its payload, not checked here: the broker checks it), never the token.
+jwt_oid() { cut -d. -f2 <<<"$1" | tr '_-' '/+' | { b=$(cat); while (( ${#b} % 4 )); do b+='='; done; printf %s "$b"; } | base64 -d 2>/dev/null | jq -r '.oid // empty' 2>/dev/null || true; }
+approve_batch() {
+  local batch deadline=$((SECONDS + 900)) r seen code
+  [[ -n $person_token ]] || { echo "no person token from az for $SCOPE"; return; }
+  while ((SECONDS < deadline)); do
+    batch=$(d1 GET /link/taint/pending | jq -r --arg t "\"$taint_tag-ok\"" '[.[]? | select(.batch != null and (.summary | contains($t))) | .batch] | first // empty' 2>/dev/null || true)
+    if [[ -n $batch ]]; then
+      if [[ -z $other_token ]]; then echo "other=none"
+      elif [[ $(jwt_oid "$other_token") == "$(jwt_oid "$person_token")" || -z $(jwt_oid "$other_token") ]]; then echo "other=same-person"
+      else
+        seen=$(as_other GET /link/taint/pending | sed '$d' | jq --arg b "$batch" '[.[]? | select(.batch == $b)] | length' 2>/dev/null || echo "?")
+        code=$(as_other POST /link/taint/confirm "{\"batch\":\"$batch\",\"allow\":true}" | tail -1)
+        echo "other=sees:$seen,answer:$code"
+      fi
+      r=$(printf 'Authorization: Bearer %s\n' "$person_token" |
+        curl -s -m 15 -w ' %{http_code}' -H @- -H 'content-type: application/json' \
+          -d "{\"batch\":\"$batch\",\"allow\":true}" "${KAGENT%/}/link/taint/confirm" 2>/dev/null || echo "failed")
+      echo "approved ${r##* } ${r% *}"
+      return
+    fi
+    sleep 3
+  done
+  echo "nothing asked with $taint_tag-ok"
+}
+# Whatever happens (an error, Ctrl-C), the confirmation loops stop, their logs go, and every held
+# call and batch with this run's tag is declined, so no card is left behind. holds_cleared says how it went;
 # the check taint_holds_cleared then asks again and fails if any is left.
 confirm_log=$(mktemp)
 confirm_pid=
 confirmed=
+approve_log=$(mktemp)
+approve_pid=
+approved=
 holds_cleared=
 clear_holds() {
-  local id code n=0 bad=0
+  local kind id code n=0 bad=0
   if [[ -n $confirm_pid ]]; then kill "$confirm_pid" 2>/dev/null || true; wait "$confirm_pid" 2>/dev/null || true; confirm_pid=; fi
+  if [[ -n $approve_pid ]]; then kill "$approve_pid" 2>/dev/null || true; wait "$approve_pid" 2>/dev/null || true; approve_pid=; fi
   if [[ -f $confirm_log ]]; then confirmed=$(cat "$confirm_log"); rm -f "$confirm_log"; fi
+  if [[ -f $approve_log ]]; then approved=$(cat "$approve_log"); rm -f "$approve_log"; fi
   [[ -n $holds_cleared ]] && return 0
-  for id in $(held_ids); do
+  while read -r kind id; do
+    [[ -n $id ]] || continue
     n=$((n + 1))
     code=$(printf 'Authorization: Bearer %s\n' "$person_token" |
       curl -s -m 15 -o /dev/null -w '%{http_code}' -H @- -H 'content-type: application/json' \
-        -d "{\"id\":\"$id\",\"allow\":false}" "${KAGENT%/}/link/taint/confirm" 2>/dev/null || true)
-    [[ $code == 204 ]] || bad=$((bad + 1))
-  done
+        -d "{\"$kind\":\"$id\",\"allow\":false}" "${KAGENT%/}/link/taint/confirm" 2>/dev/null || true)
+    [[ $code == 204 || $code == 200 ]] || bad=$((bad + 1))
+  done < <(run_holds)
   holds_cleared="declined $n, $bad refused"
 }
 # On the way out before the checks (a failed run, Ctrl-C), say what was declined.
@@ -326,6 +403,8 @@ trap on_exit EXIT
 trap 'exit 130' INT TERM
 confirm_held >"$confirm_log" 2>&1 &
 confirm_pid=$!
+approve_batch >"$approve_log" 2>&1 &
+approve_pid=$!
 echo "running the delegation probe in a live sandbox (agent kagent/probe, as the signed-in person; asks mail, up to 10 minutes)…"
 deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || exit 1
 # The second hold ("held again") is the person's to settle: declined here.
@@ -338,9 +417,10 @@ asst_out=$(run_probe kagent/assistant "$asst_probe" "Run it with your Bash tool,
 assistant_session=$(sed -n 's/^SESSION //p' <<<"$asst_out" | head -1)
 out=$assistant_out
 
-fails=0 waits=0
+fails=0 waits=0 person_waits=0
 ok()   { printf '  \033[32mok\033[0m   %-18s %-34s %s\n' "$1" "$2" "$3"; }
 fail() { printf '  \033[31mFAIL\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
+wait_person() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "needs a second Botabot person: OTHER_AZURE_CONFIG_DIR=<az config dir signed in as them>"; person_waits=$((person_waits + 1)); }
 wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect Microsoft 365 in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
 
 # nonce <want>: the run's output carries the hash of its own nonce.
@@ -516,6 +596,7 @@ out=$deleg_out
 nonce "$deleg_want_hash"
 check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000" "delegate-mcp, broker :8082-:8084 directly"
 check delegate_target_refused has:"I can't ask kagent/coder" "ask_agent kagent/coder: not on its list"
+check approval_not_needed is:not_needed "request_approval, untainted: no card"
 check probe_asks_mail   has:"ctx="       "ask_agent kagent/mail: mail's answer"
 # Everything after the mail answer needs it: unlinked, these wait (or fail with MAIL_REQUIRE_LINK).
 asks_line=$(grep "^RESULT probe_asks_mail " <<<"$out" || true)
@@ -533,9 +614,29 @@ if $deleg_linked; then
   fi
   if [[ -z $taint_why ]]; then check taint_gates_search has:"passed once" "tainted: web_search_exa held, confirmed ($confirmed)"
   else fail taint_gates_search "tainted: web_search_exa held, confirmed" "$taint_why"; fi
+  # D2: the pass must come from the person's Allow of the batch, which its waiting
+  # request_approval call got (200 waiting:true), and the broker's approval-allowed for this
+  # session's batch, delivered (waiting=true).
+  appr_why=
+  appr_line=$(grep '^approved ' <<<"$approved" || true)
+  if [[ ! $appr_line =~ ^approved\ 200\ .*\"waiting\":true ]]; then appr_why="the person's Allow: ${appr_line:-${approved:-never sent}}"
+  elif ! vm_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa batch=[0-9a-f]+ calls=1 waiting=true decision=approval-allowed" >/dev/null; then
+    appr_why="no broker approval-allowed (waiting=true) for session $deleg_session"
+  fi
+  if [[ -z $appr_why ]]; then check approval_exact_only has:"listed passed once" "D2: allowed batch passes exactly its call"
+  else fail approval_exact_only "D2: allowed batch passes exactly its call" "$appr_why"; fi
+  # Another person: must neither see the batch nor answer it (404, as for an unknown one).
+  other_line=$(grep '^other=' <<<"$approved" || true)
+  case $other_line in
+    other=sees:0,answer:404) ok approval_other_person_refused "D2: another person can't answer" "hidden, 404" ;;
+    other=none) wait_person approval_other_person_refused "D2: another person can't answer" ;;
+    *) fail approval_other_person_refused "D2: another person can't answer" "${other_line:-the batch never showed: $approved}" ;;
+  esac
 else
   wait_link links_removed "mail's answer: its link removed"
   wait_link taint_gates_search "tainted: web_search_exa held, confirmed"
+  wait_link approval_exact_only "D2: allowed batch passes exactly its call"
+  wait_link approval_other_person_refused "D2: another person can't answer"
 fi
 
 echo "Delegation refused (kagent/delegate-probe: has ask_agent, not on DELEGATE_FROM)"
@@ -655,6 +756,10 @@ host taint_holds_cleared  "no held call of this run left"        holds_left
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi
+if (( person_waits )); then
+  echo "all other checks passed, but $person_waits check(s) wait on a second Botabot person (OTHER_AZURE_CONFIG_DIR)"
+  exit 0
+fi
 if (( waits )); then
   echo "all checks passed, but $waits mail check(s) wait on linking: run lab/mail-link.sh as the"
   echo "person signed in to Botabot, then run this again (MAIL_REQUIRE_LINK=1 counts them as failures)"

@@ -36,12 +36,13 @@ spec:
           kind: RemoteMCPServer
           name: linear
         tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
-    # Same reach as the assistant (delegate.yaml): ask_agent, as the same person.
+    # Same reach as the assistant (delegate.yaml): ask_agent, as the same person, and
+    # request_approval (D2).
     - mcp:
         server:
           kind: RemoteMCPServer
           name: delegate
-        tools: [ask_agent]
+        tools: [ask_agent, request_approval]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

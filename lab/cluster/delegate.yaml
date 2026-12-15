@@ -7,19 +7,22 @@
 #        caller must be in DELEGATE_FROM; the calling agent's Agent ID token for
 #        that person (Botabot server API), returned as authorization, plus
 #        x-botabot-caller and x-botabot-session                                    (delegate-extauth)
-#     3. allow-list: ask_agent                                                     (delegate-tools)
+#     3. allow-list: ask_agent, request_approval                                   (delegate-tools)
 #   ──▶ delegate-mcp (namespace delegate)
 #         target must be in DELEGATE_TARGETS for x-botabot-caller
 #         ──A2A, Bearer <that token>──▶ agentgateway "kagent" (Entra-checked, as the person)
 #                                        ──▶ kagent controller ──▶ the target agent's session
 #         after a mail answer ──▶ ms-broker :8083 POST /taint (D1: outbound tools then need the
 #         person's confirmation)
+#       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
+#         every planned call), then GET /approval/<id>?wait=120 (long-poll, so the route's request
+#         timeout stays 0s and delegate-mcp's own wait ends first)
 #
 # delegate-mcp holds no credential: each call brings the person's token, used for that call only.
 # Its egress is only DNS, the kagent gateway and the broker's taint API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.2.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.2.1
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.3.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.3.0
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
@@ -52,7 +55,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.2.1
+          image: botabot/delegate-mcp:0.3.0
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -64,6 +67,10 @@ spec:
             - {name: KAGENT_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
             - {name: BROKER_TAINT_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}
             - {name: DELEGATE_TIMEOUT_SECS, value: "300"}
+            # Who may ask the person up front (request_approval, D2): the assistant, and the
+            # probe for the isolation checks (approval_exact_only); how long it waits (≤ 120 s).
+            - {name: APPROVAL_FROM, value: "kagent/assistant,kagent/probe"}
+            - {name: APPROVAL_WAIT_SECS, value: "120"}
           readinessProbe:
             tcpSocket: {port: http}
           securityContext:
@@ -167,7 +174,7 @@ spec:
         action: Allow
         policy:
           matchExpressions:
-            - 'mcp.tool.name == "ask_agent"'
+            - 'mcp.tool.name == "ask_agent" || mcp.tool.name == "request_approval"'
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -183,7 +190,7 @@ spec:
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: delegate}
       timeouts:
-        request: 0s # a delegate's turn runs up to DELEGATE_TIMEOUT_SECS (5 minutes)
+        request: 0s # a delegate's turn runs up to DELEGATE_TIMEOUT_SECS (5 minutes); request_approval waits up to 2
 ---
 # Whose session, which agent? The broker (ext_authz on :8082) answers 200 with the calling
 # agent's Agent ID token for the session's person (Botabot server API), x-botabot-caller and
