@@ -87,6 +87,19 @@ fn coder_handoff(name: &str, input: &Value) -> bool {
 /// app sees nothing of the coder's own progress mid-call, so "Writing code" is all it claims while
 /// it runs), and the result's `context_id` (delegate-mcp's JSON, never prose) links the coder's
 /// conversation.
+/// The child conversations (the coder's) this transcript's steps link to, once each, in order.
+pub fn child_contexts(transcript: &[Entry]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in transcript {
+        if let Entry::Tool { step: Step { child: Some(c), .. }, .. } = e
+            && !out.contains(c)
+        {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
 pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
     let Entry::Tool { name, result, step, .. } = entry else { return };
     if step.child_agent.is_some() {
@@ -924,6 +937,23 @@ mod tests {
         let other = json!({"agent": "kagent/k8s", "task": "list pods"});
         assert_eq!(tool_display("ask_agent", &other).0, "Checking with another agent");
         assert_eq!(tool_label("Bash", &json!({"command": "ls"})), None);
+    }
+
+    /// The coder conversations a transcript's steps link to, once each, in order: their held calls
+    /// are shown in this conversation.
+    #[test]
+    fn child_contexts_lists_linked_conversations() {
+        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let done = |ctx: &str| {
+            let mut e = tool_entry("t".into(), "ask_agent", &input);
+            settle_tool(&mut e, false, json!({"answer": "ok", "context_id": ctx}).to_string());
+            e
+        };
+        let running = tool_entry("t".into(), "ask_agent", &input);
+        let other = tool_entry("t".into(), "Bash", &json!({"command": "ls"}));
+        let t = vec![done("c-1"), running, other, done("c-2"), done("c-1")];
+        assert_eq!(child_contexts(&t), ["c-1", "c-2"]);
+        assert!(child_contexts(&[]).is_empty());
     }
 
     /// A handoff to the coder reads "Writing code" while it runs and settles on what really

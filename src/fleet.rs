@@ -1502,7 +1502,11 @@ impl Fleet {
     /// transcript, loaded with the person's own sign-in, so kagent shows it only if it's theirs.
     /// Jumps to it if it's already open.
     pub(crate) fn open_child(&mut self, agent: String, context: String, kagent_url: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(existing) = self.sessions.iter().position(|s| s.read(cx).config.resume.as_deref() == Some(context.as_str())) {
+        // The same conversation of the same agent; a context id alone could be another agent's.
+        if let Some(existing) = self.sessions.iter().position(|s| {
+            let c = &s.read(cx).config;
+            c.resume.as_deref() == Some(context.as_str()) && c.kagent_agent == agent && c.backend == BackendKind::Kagent
+        }) {
             self.select(existing, window, cx);
             return;
         }
@@ -1806,8 +1810,16 @@ impl Fleet {
         });
         let m365 = self.render_m365_prompt(&agent, last_reply.as_deref(), cx);
         // Steps this conversation's agents want to take that wait for your yes.
-        let contexts: Vec<String> = group.iter().filter_map(|&i| self.sessions[i].read(cx).config.resume.clone()).filter(|r| !r.is_empty()).collect();
-        let confirmations = self.render_confirmations(&contexts, cx);
+        // That includes the coder's, working for this conversation's assistant: their held calls are
+        // answered here, where the person is working, not only in the coder's read-only view.
+        let mut contexts: Vec<String> = group.iter().filter_map(|&i| self.sessions[i].read(cx).config.resume.clone()).filter(|r| !r.is_empty()).collect();
+        let children: Vec<String> = group
+            .iter()
+            .flat_map(|&i| crate::session::child_contexts(&self.sessions[i].read(cx).transcript))
+            .filter(|c| !contexts.contains(c))
+            .collect();
+        contexts.extend(children.iter().cloned());
+        let confirmations = self.render_confirmations(&contexts, &children, cx);
         let github = self.render_github_prompt(resume, agent, cx);
 
         let composer = if read_only {
@@ -1955,8 +1967,12 @@ fn render_entry(
 fn question_card(card: &QuestionCard, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
     let key = card.parked.key();
     let id = SharedString::from(format!("q-{}-{key}", session.entity_id().as_u64()));
-    let open = card.state == CardState::Open;
+    // In a read-only conversation (the coder's work for the assistant) nothing can be answered:
+    // no choice, no button; the assistant passed the question on.
+    let read_only = session.read(cx).config.read_only;
+    let open = card.state == CardState::Open && !read_only;
     let (title, color) = match card.state {
+        CardState::Open if read_only => ("The agent asked this; your assistant passed it on to you", theme::text_muted()),
         CardState::Open => ("The agent is asking you", theme::yellow()),
         CardState::Sending => ("Sending your answer…", theme::text_muted()),
         CardState::Answered => ("You answered", theme::green()),
