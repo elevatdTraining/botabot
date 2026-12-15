@@ -1440,7 +1440,7 @@ async fn charts_route_housekeeping_passes_and_unreadable_is_refused() {
 }
 
 #[test]
-fn charts_from_defaults_to_the_assistant_and_probe() {
+fn charts_from_defaults_to_the_assistant_and_coder() {
     assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/coder"]);
     assert_eq!(crate::charts_from(Some(" kagent/assistant ,")), ["kagent/assistant"]);
 }

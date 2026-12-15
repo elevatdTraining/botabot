@@ -149,7 +149,7 @@ spec:
 # Who may call it: the broker (ext_authz on :8084, the D1 listener) asked on the fixed path
 # /charts, whatever the request's own path, reads the JSON-RPC body (forwardBody) and passes a
 # tools/call only from a session of an agent on its CHARTS_FROM (kagent/assistant,
-# kagent/probe); any other agent's actor token gets 403 "<agent> may not use show_chart". It never
+# kagent/coder; mail.yaml); any other agent's actor token (kagent/probe's included) gets 403 "<agent> may not use show_chart". It never
 # holds a call: show_chart isn't outbound. Housekeeping (initialize, tools/list) passes, and a body
 # the broker can't read is refused. Fail-closed: charts depend on broker uptime, as Exa does.
 apiVersion: agentgateway.dev/v1alpha1

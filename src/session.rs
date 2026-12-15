@@ -244,6 +244,13 @@ pub fn offered_charts(transcript: &[Entry]) -> Vec<(String, String, String)> {
     out
 }
 
+/// How long to wait before loading a child conversation's charts again after `failures` failed
+/// loads in a row: once, after a short wait; then the refs show they couldn't be loaded (until
+/// the conversation is opened or refreshed again).
+pub fn chart_load_retry(failures: u32) -> Option<std::time::Duration> {
+    (failures <= 1).then_some(std::time::Duration::from_secs(3))
+}
+
 pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
     let Entry::Tool { name, result, step, .. } = entry else { return };
     if step.child_agent.is_some() {
@@ -386,6 +393,8 @@ pub struct Session {
     _retry: Option<Task<()>>,
     /// Child conversations being loaded for their chart references.
     charts_loading: std::collections::HashSet<String>,
+    /// Failed loads per child conversation, since the last that worked or the last reload.
+    charts_failed: std::collections::HashMap<String, u32>,
 }
 
 /// Botabot's own message to the agent ("Confirmed: go ahead"). If kagent refuses it because a
@@ -436,6 +445,7 @@ impl Session {
             auto: None,
             _retry: None,
             charts_loading: Default::default(),
+            charts_failed: Default::default(),
         }
     }
 
@@ -443,6 +453,8 @@ impl Session {
     pub fn reload_history(&mut self, cx: &mut Context<Self>) {
         self.transcript.clear();
         self.times.clear();
+        // Charts that couldn't be loaded are tried afresh.
+        self.charts_failed.clear();
         self.load_history(cx);
         cx.notify();
     }
@@ -508,53 +520,83 @@ impl Session {
         use crate::chart_view::{self, ChartStep};
         let offered = offered_charts(&self.transcript);
         let kagent = self.config.backend == BackendKind::Kagent;
-        let mut fetch: Vec<(String, String)> = Vec::new();
+        // Per child conversation: its agent and the calls asked for. A conversation already
+        // loading isn't asked again: its refs wait, and are taken up when that load lands.
+        let mut fetch: Vec<(String, String, Vec<String>)> = Vec::new();
         for e in self.transcript.iter_mut() {
             let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
             let ChartStep::Loading(r) = &**slot else { continue };
             let found = offered.iter().find(|(c, _, k)| *c == r.conversation && *k == r.call);
             match found {
-                Some((ctx, agent, _)) if kagent => {
+                Some((ctx, agent, call)) if kagent => {
                     if let Some(step) = chart_view::cached(r) {
                         *slot = ChartSlot(step);
-                    } else if !self.charts_loading.contains(ctx) && !fetch.iter().any(|(c, _)| c == ctx) {
-                        fetch.push((ctx.clone(), agent.clone()));
+                    } else if !self.charts_loading.contains(ctx) {
+                        match fetch.iter_mut().find(|(c, _, _)| c == ctx) {
+                            Some((_, _, calls)) => calls.push(call.clone()),
+                            None => fetch.push((ctx.clone(), agent.clone(), vec![call.clone()])),
+                        }
                     }
                 }
                 _ => *slot = ChartSlot(std::sync::Arc::new(ChartStep::Unloadable)),
             }
         }
         // One load per child conversation, shared by all of its refs.
-        for (ctx, agent) in fetch {
+        for (ctx, agent, calls) in fetch {
             self.charts_loading.insert(ctx.clone());
             let url = self.config.kagent_url.clone();
             let epoch = crate::auth::account_epoch();
             cx.spawn(async move |this, cx| {
                 let (c, a) = (ctx.clone(), agent.clone());
                 let tasks = cx.background_executor().spawn(async move { backend::kagent::child_tasks(&url, &a, &c) }).await;
-                let _ = this.update(cx, |s, cx| {
-                    s.charts_loading.remove(&ctx);
-                    // Loaded for the account before: dropped, and asked again as the one now.
-                    if crate::auth::account_epoch() != epoch {
-                        s.resolve_charts(cx);
-                        return;
-                    }
-                    let children = [(ctx.clone(), agent.clone())];
-                    for e in s.transcript.iter_mut() {
-                        let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
-                        let ChartStep::Loading(r) = &**slot else { continue };
-                        if r.conversation != ctx {
-                            continue;
+                let retry = this
+                    .update(cx, |s, cx| {
+                        s.charts_loading.remove(&ctx);
+                        // Loaded for the account before: dropped, and asked again as the one now.
+                        if crate::auth::account_epoch() != epoch {
+                            s.resolve_charts(cx);
+                            return None;
                         }
-                        let step = std::sync::Arc::new(chart_view::resolve(r, &children, |_| match &tasks {
-                            Ok(t) => Ok(backend::kagent::find_chart_call(t, &r.call)),
-                            Err(e) => Err(anyhow::anyhow!("{e:#}")),
-                        }));
-                        chart_view::remember(r, &step, epoch);
-                        *slot = ChartSlot(step);
-                    }
-                    cx.notify();
-                });
+                        let retry = match &tasks {
+                            Err(_) => {
+                                let failures = s.charts_failed.entry(ctx.clone()).or_default();
+                                *failures += 1;
+                                chart_load_retry(*failures)
+                            }
+                            Ok(_) => {
+                                s.charts_failed.remove(&ctx);
+                                None
+                            }
+                        };
+                        if retry.is_some() {
+                            return retry; // the refs stay Loading until the retry lands
+                        }
+                        let children = [(ctx.clone(), agent.clone())];
+                        for e in s.transcript.iter_mut() {
+                            let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
+                            let ChartStep::Loading(r) = &**slot else { continue };
+                            // Only the calls this load was for: one that came in meanwhile gets a
+                            // load of its own (the list read may predate it).
+                            if r.conversation != ctx || !calls.contains(&r.call) {
+                                continue;
+                            }
+                            let step = std::sync::Arc::new(chart_view::resolve(r, &children, |_| match &tasks {
+                                Ok(t) => Ok(backend::kagent::find_chart_call(t, &r.call)),
+                                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                            }));
+                            chart_view::remember(r, &step, epoch);
+                            *slot = ChartSlot(step);
+                        }
+                        s.resolve_charts(cx);
+                        cx.notify();
+                        None
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(wait) = retry {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |s, cx| s.resolve_charts(cx));
+                }
             })
             .detach();
         }
@@ -1199,6 +1241,12 @@ mod tests {
 
     /// A ref may load only what delegate-mcp offered: its own `chart:` lines for that handoff's
     /// child, never a quoted line the coder's model wrote, nor one naming another conversation.
+    #[test]
+    fn a_failed_chart_load_is_tried_once_more() {
+        assert_eq!(chart_load_retry(1), Some(std::time::Duration::from_secs(3)));
+        assert_eq!(chart_load_retry(2), None);
+    }
+
     #[test]
     fn offered_charts_are_delegate_mcps_own_lines() {
         let input = json!({"agent": "kagent/coder", "task": "x"});
