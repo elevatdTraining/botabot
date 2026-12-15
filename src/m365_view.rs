@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use gpui::{ClickEvent, Context, FontWeight, SharedString, Task, div, prelude::*};
+use gpui::{ClickEvent, Context, FontWeight, SharedString, Task, div, prelude::*, px};
 
 use super::{Fleet, Kind, button};
 use crate::backend::BackendKind;
@@ -51,6 +51,8 @@ pub struct Confirmations {
     answered: HashSet<String>,
     /// Being answered right now.
     answering: HashSet<String>,
+    /// Cards showing their calls in full ("Show full"), by card key.
+    expanded: HashSet<String>,
     /// A failed answer: (id, why).
     error: Option<(String, String)>,
     /// When to send "Confirmed: go ahead".
@@ -309,6 +311,9 @@ impl Fleet {
         let busy = self.confirm.answering.contains(&key);
         let error = self.confirm.error.as_ref().filter(|(id, _)| *id == key).map(|(_, e)| e.clone());
         let waiting = card.waiting();
+        let expanded = self.confirm.expanded.contains(&key);
+        let toggle = key.clone();
+        let full = expanded.then(|| card.full_lines());
         let (allow, deny) = (card.clone(), card.clone());
         Some(
             div()
@@ -325,6 +330,20 @@ impl Fleet {
                 .text_sm()
                 .child(div().child(card.title()))
                 .children(card.lines().into_iter().map(|l| div().pl_3().text_xs().text_color(theme::text_muted()).child(l)))
+                // Exactly what Allow lets through, every character of it (sanitised, wrapped).
+                .when_some(full, |d, lines| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("confirm-full-{key}")))
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .pl_3()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(theme::text_muted())
+                            .children(lines.into_iter().map(|l| div().child(l))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -336,6 +355,15 @@ impl Fleet {
                         .child(button(SharedString::from(format!("confirm-deny-{key}")), "Deny", Kind::Danger).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.answer_confirmation(deny.clone(), false, cx),
                         )))
+                        .child(
+                            button(SharedString::from(format!("confirm-full-toggle-{key}")), if expanded { "Hide full" } else { "Show full" }, Kind::Ghost)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if !this.confirm.expanded.remove(&toggle) {
+                                        this.confirm.expanded.insert(toggle.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
                         .when(busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("Sending…")))
                         .when(waiting && !busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("The assistant is waiting for your answer")))
                         .when(more > 0, |d| d.child(div().text_xs().text_color(theme::text_muted()).child(format!("+{more} more waiting"))))

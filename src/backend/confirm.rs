@@ -27,13 +27,34 @@ pub struct Pending {
     pub reason: String,
     /// The assistant's `request_approval` call is waiting for the answer right now.
     pub waiting: bool,
+    /// The whole call (the broker's canonical JSON), to read before allowing.
+    pub full: String,
+    /// The broker cut `full` (a held step's call too long to show).
+    pub full_cut: bool,
+}
+
+/// Unicode General_Category Cf (format): bidi embeddings, overrides and isolates, zero-width
+/// joiners and spaces, word joiners, the BOM, interlinear annotation and tag characters. They are
+/// invisible, so they could make a call read as something it isn't.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// Whitespace and control characters as single spaces, format characters dropped.
+fn words(raw: &str) -> String {
+    let kept: String = raw.chars().filter(|c| !is_format(*c)).collect();
+    kept.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// One line (the text comes, in the end, from an agent that read untrusted content, so line
-/// breaks and control characters can't draw text that looks like the app's own), at most `max`
-/// characters and an ellipsis.
+/// breaks, control and format characters can't draw text that looks like the app's own), at most
+/// `max` characters and an ellipsis.
 fn one_line(raw: &str, max: usize) -> String {
-    let line = raw.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let line = words(raw);
     if line.chars().count() <= max {
         return line;
     }
@@ -93,6 +114,23 @@ impl Card {
         lines
     }
 
+    /// "Show full": every call in full, numbered on a batch, sanitised like the rest and wrapped at
+    /// WRAP characters. The broker bounds each call (a batch call it can't show whole is refused);
+    /// a held step's call it had to cut ends with FULL_CUT.
+    pub fn full_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (n, e) in self.entries.iter().enumerate() {
+            let text = words(if e.full.is_empty() { &e.summary } else { &e.full });
+            let text = if self.batch.is_some() { format!("{}. {text}", n + 1) } else { text };
+            let chars: Vec<char> = text.chars().collect();
+            out.extend(chars.chunks(WRAP).map(|c| c.iter().collect::<String>()));
+            if e.full_cut {
+                out.push(FULL_CUT.to_owned());
+            }
+        }
+        out
+    }
+
     /// The assistant's request_approval call is waiting on this card.
     pub fn waiting(&self) -> bool {
         self.batch.is_some() && self.entries.iter().any(|e| e.waiting)
@@ -120,10 +158,13 @@ pub struct Nudges {
 
 impl Nudges {
     /// A step (or batch) of `session` was answered; `others` of its cards still wait. True: send
-    /// now. `delivered`: the assistant's request_approval call was waiting and got the answer, so
-    /// the turn goes on by itself and this answer never calls for the message.
+    /// now. `delivered`: the broker says the assistant's request_approval call was waiting and
+    /// got the answer. While the session's turn runs, the turn goes on by itself and this answer
+    /// never calls for the message; if the turn has already ended, the call can't have been
+    /// waiting any more (its client gave up), so it counts as not delivered and the message
+    /// resumes the turn.
     pub fn answered(&mut self, session: &str, allow: bool, others: usize, turn_running: bool, delivered: bool) -> bool {
-        if allow && !delivered {
+        if allow && !(delivered && turn_running) {
             self.allowed.insert(session.to_owned());
         }
         if others > 0 || !self.allowed.remove(session) {
@@ -148,6 +189,10 @@ pub const PROMPT_MAX: usize = 300;
 pub const LINE_MAX: usize = 200;
 /// The most calls a batch card lists.
 pub const MAX_LINES: usize = 10;
+/// "Show full" wraps calls at this many characters.
+pub const WRAP: usize = 100;
+/// After a call the broker had to cut.
+pub const FULL_CUT: &str = "(the rest of this call is too long to show)";
 
 /// The message sent to the session after Allow, so the agent goes on.
 pub const CONFIRMED: &str = "Confirmed: go ahead";
@@ -194,6 +239,8 @@ pub fn parse_pending(v: &Value) -> Vec<Pending> {
                 batch,
                 reason: s("reason"),
                 waiting,
+                full: s("full"),
+                full_cut: p.get("full_cut").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect()
@@ -348,6 +395,7 @@ mod tests {
             batch: Some(batch.into()),
             reason: "compare\nvendors".into(),
             waiting: true,
+            ..Default::default()
         }
     }
 
@@ -407,9 +455,58 @@ mod tests {
         let mut n = Nudges::default();
         assert!(!n.answered("s", true, 0, true, true));
         assert!(!n.turn_ended("s"), "no Confirmed after the turn either");
-        assert!(!n.answered("s", true, 0, false, true));
         // Nobody was waiting any more (the tool call had timed out): the D1 fallback.
         assert!(n.answered("s", true, 0, false, false));
+    }
+
+    #[test]
+    fn a_delivered_answer_to_an_idle_session_still_resumes_it() {
+        // The broker counted a waiter, but the session's turn has already ended (the client gave
+        // up): nobody will act on the answer unless the app says so.
+        let mut n = Nudges::default();
+        assert!(n.answered("s", true, 0, false, true));
+        // Denied: nothing to resume.
+        assert!(!n.answered("s", false, 0, false, true));
+    }
+
+    #[test]
+    fn format_characters_never_reach_the_card() {
+        let mut p = batch_entry("b1-0", "b1", "safe\u{202E}gpj.exe\u{200B}\u{2066}\u{FEFF}\u{E0041}", "");
+        p.reason = "why\u{202E}evil\u{200D}".into();
+        p.full = "{\"q\":\"a\u{202E}b\u{200F}\"}".into();
+        let card = Card { batch: Some("b1".into()), session: "a".into(), entries: vec![p] };
+        let all = format!("{}{}{}", card.title(), card.lines().join(""), card.full_lines().join(""));
+        for c in ['\u{202E}', '\u{200B}', '\u{200D}', '\u{200F}', '\u{2066}', '\u{FEFF}', '\u{E0041}'] {
+            assert!(!all.contains(c), "{c:?} in {all:?}");
+        }
+        assert_eq!(card.lines()[0], "safegpj.exe");
+        assert!(card.title().ends_with(": whyevil"), "{}", card.title());
+    }
+
+    #[test]
+    fn show_full_wraps_every_call_and_marks_a_cut() {
+        // The broker's summary was cut: it ends with its mark, and the full call shows the rest.
+        let long = format!("{{\"url\":\"https://x.example/{}zz-tail\"}}", "a".repeat(250));
+        let summary: String = long.chars().take(199).chain(['…']).collect();
+        let mut p = batch_entry("b1-0", "b1", &summary, "");
+        p.full = long.clone();
+        let mut q = batch_entry("b1-1", "b1", "{\"q\":\"short\"}", "");
+        q.full = "{\"q\":\"short\"}".into();
+        let card = Card { batch: Some("b1".into()), session: "a".into(), entries: vec![p, q] };
+        assert!(card.lines()[0].ends_with('…'), "{}", card.lines()[0]);
+        let full = card.full_lines();
+        assert!(full.iter().all(|l| l.chars().count() <= WRAP), "{full:?}");
+        assert_eq!(full.concat().replace("1. ", "").replace("2. ", ""), format!("{long}{}", "{\"q\":\"short\"}"));
+        assert!(full.concat().contains("zz-tail"));
+        assert!(full[0].starts_with("1. ") && full.iter().any(|l| l.starts_with("2. ")), "{full:?}");
+        // A D1 hold whose full text was cut says so.
+        let mut h = entry("c1", "a", "");
+        h.full = "x".repeat(10);
+        h.full_cut = true;
+        let card = Card { batch: None, session: "a".into(), entries: vec![h] };
+        assert_eq!(card.full_lines().last().map(String::as_str), Some(FULL_CUT));
+        let parsed = parse_pending(&json!([{"id": "c", "session": "a", "tool": "t", "summary": "s", "full": "ff", "full_cut": true}]));
+        assert_eq!((parsed[0].full.as_str(), parsed[0].full_cut), ("ff", true));
     }
 
     #[test]
