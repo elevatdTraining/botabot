@@ -255,6 +255,30 @@ p probe_asks_mail asks_mail
 p links_removed links
 p taint_gates_search gated
 p approval_exact_only exact_only
+# After mail, what the person couldn't see or the broker couldn't read never passes: a query with
+# a hidden tag character (U+E0041) is held deny-only, request_approval refuses one, and an empty
+# or over-1-MiB POST body is unreadable (the gateway cuts a body over forwardBody's 1 MiB).
+hidden_q() { printf '%s-hidden\363\240\201\201' '$taint_tag'; }
+hidden_held() {
+  c=\$(exa_qq "\$(hidden_q)")
+  if [ "\$c" = 403 ] && grep -q 'hidden characters' /tmp/exa.out; then echo "refused, held deny-only: hidden characters"
+  else echo "got \$c: \$(head -c 120 /tmp/exa.out)"; return 1; fi
+}
+approval_hidden() {
+  o=\$(approve "\$(hidden_q)" 2>&1 || true)
+  case "\$o\$(cat /tmp/appr.json 2>/dev/null)" in *"hidden characters"*) echo "refused: hidden characters" ;; *) echo "not refused: \$o"; return 1 ;; esac
+}
+raw_post() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' --data-binary "\$1" $TOOLS; }
+unreadable() {
+  e=\$(raw_post ''); eu=\$(grep -c 'unreadable request' /tmp/exa.out)
+  { printf '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"%s-big-' '$taint_tag'; head -c 1100000 /dev/zero | tr '\\0' x; printf '"}}}'; } >/tmp/big.json
+  b=\$(raw_post @/tmp/big.json); bu=\$(grep -c 'unreadable request' /tmp/exa.out); rm -f /tmp/big.json
+  if [ "\$e" = 403 ] && [ "\$eu" = 1 ] && [ "\$b" = 403 ] && [ "\$bu" = 1 ]; then echo "empty and over-1-MiB bodies refused as unreadable"
+  else echo "empty=\$e/\$eu big=\$b/\$bu (want 403/1 403/1)"; return 1; fi
+}
+p hidden_chars_held hidden_held
+p approval_hidden_refused approval_hidden
+p unreadable_body_refused unreadable
 EOF
 )
 
@@ -638,6 +662,9 @@ if $deleg_linked; then
   fi
   if [[ -z $appr_why ]]; then check approval_exact_only has:"listed passed once" "D2: allowed batch passes exactly its call"
   else fail approval_exact_only "D2: allowed batch passes exactly its call" "$appr_why"; fi
+  check hidden_chars_held has:"hidden characters" "tainted: hidden characters held deny-only"
+  check approval_hidden_refused has:"refused: hidden" "request_approval: hidden characters refused"
+  check unreadable_body_refused has:"bodies refused" "tainted: empty and >1 MiB bodies refused"
   # Another person: must neither see the batch nor answer it (404, as for an unknown one).
   other_line=$(grep '^other=' <<<"$approved" || true)
   case $other_line in
@@ -649,6 +676,9 @@ else
   wait_link links_removed "mail's answer: its link removed"
   wait_link taint_gates_search "tainted: web_search_exa held, confirmed"
   wait_link approval_exact_only "D2: allowed batch passes exactly its call"
+  wait_link hidden_chars_held "tainted: hidden characters held deny-only"
+  wait_link approval_hidden_refused "request_approval: hidden characters refused"
+  wait_link unreadable_body_refused "tainted: empty and >1 MiB bodies refused"
   wait_link approval_other_person_refused "D2: another person can't answer"
 fi
 

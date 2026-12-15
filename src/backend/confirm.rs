@@ -591,6 +591,16 @@ mod tests {
         assert!(format!("{e:#}").contains("can't be allowed"), "{e:#}");
     }
 
+    /// Against the lab, with this app's own sign-in (`BOTABOT_LIVE_KAGENT=http://host:8083 cargo
+    /// test -- --ignored live_pending`): the broker takes the Botabot app's token as the person.
+    #[test]
+    #[ignore]
+    fn live_pending() {
+        let url = std::env::var("BOTABOT_LIVE_KAGENT").expect("BOTABOT_LIVE_KAGENT");
+        let list = pending(&url).expect("the broker refused this app's sign-in");
+        println!("PENDING {}", list.len());
+    }
+
     #[test]
     fn prompt_copy() {
         let p = Pending { id: "c1".into(), session: "s".into(), tool: "push".into(), summary: "main to origin".into(), ..Default::default() };
