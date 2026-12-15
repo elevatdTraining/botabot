@@ -242,6 +242,24 @@ pub fn caller_from_headers(headers: Option<&http::HeaderMap>) -> Result<Caller, 
     Ok(Caller { token: Secret::new(token.to_string()), caller, session: session.to_string() })
 }
 
+/// The one audit line per `ask_agent` call: whose token the gateway passed (never the token).
+/// The caller, target and session are each one escaped word (spaces included), so none of them can
+/// forge another field or a second line.
+pub fn audit_line(caller: &Caller, agent: &str) -> String {
+    format!(
+        "audit ask_agent caller={} target={} session={} {}",
+        log_field(&caller.caller),
+        log_field(agent),
+        log_field(&caller.session),
+        token_claims(caller.token.expose_secret())
+    )
+}
+
+/// One log word: escaped (`\n`, `\u{..}`), spaces as `\x20`, cut to 130 characters.
+fn log_field(s: &str) -> String {
+    s.escape_default().to_string().replace(' ', "\\x20").chars().take(130).collect()
+}
+
 /// The non-secret claims of the person's token, for the audit line: `azp` (or `appid`), `oid` and
 /// `aud`, each `-` when missing. Decoded without checking the signature (the kagent gateway checks
 /// it); only for showing whose token it is. Each value is cut to 64 characters of
@@ -477,19 +495,11 @@ impl Delegate {
     pub async fn ask(&self, caller: Result<Caller, Refusal>, args: AskArgs) -> Value {
         let result = match caller {
             Ok(caller) => {
-                // One audit line per call: whose token the gateway passed (never the token).
-                let target: String =
-                    args.agent.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(130).collect();
-                log::info!(
-                    "audit ask_agent caller={} target={target} session={} {}",
-                    caller.caller,
-                    caller.session.escape_default(),
-                    token_claims(caller.token.expose_secret())
-                );
+                log::info!("{}", audit_line(&caller, &args.agent));
                 self.run(&caller, &args).await
             }
             Err(refusal) => {
-                log::info!("ask_agent refused: no caller identity; target={}", args.agent);
+                log::info!("ask_agent refused: no caller identity; target={}", log_field(&args.agent));
                 Err(refusal)
             }
         };
@@ -777,6 +787,24 @@ mod tests {
         assert_eq!(token_claims(&v1), format!("azp=agent-2 oid=abc aud={}", "x".repeat(64)));
         assert_eq!(token_claims("not-a-jwt"), "azp=- oid=- aud=-");
         assert_eq!(token_claims(""), "azp=- oid=- aud=-");
+    }
+
+    #[test]
+    fn audit_line_fields_cannot_forge_others() {
+        let caller = |c: &str, s: &str| Caller { token: Secret::new("x".into()), caller: c.into(), session: s.into() };
+        let line = audit_line(&caller("kagent/assistant", "s-1"), "kagent/mail");
+        assert_eq!(line, "audit ask_agent caller=kagent/assistant target=kagent/mail session=s-1 azp=- oid=- aud=-");
+        let forged = audit_line(
+            &caller("kagent/x target=kagent/mail\naudit ask_agent caller=kagent/assistant", "s\r\n2 azp=a"),
+            "kagent/mail session=s-1\nazp=z",
+        );
+        assert!(!forged.contains(['\n', '\r', '\t']), "{forged}");
+        assert_eq!(forged.matches(' ').count(), 7, "one space between each field: {forged}");
+        assert!(forged.starts_with("audit ask_agent caller=kagent/x\\x20target=kagent/mail\\naudit"), "{forged}");
+        assert!(
+            forged.contains(" target=kagent/mail\\x20session=s-1\\nazp=z session=s\\r\\n2\\x20azp=a azp=- "),
+            "{forged}"
+        );
     }
 
     #[test]
