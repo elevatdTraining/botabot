@@ -210,6 +210,73 @@ pub fn validate(args: &Value) -> Result<Chart, Vec<String>> {
     check(chart)
 }
 
+/// The longest id in a chart reference (a conversation or a tool call).
+pub const MAX_REF_ID: usize = 64;
+
+/// A chart another agent showed, by reference: `{"ref": {"conversation": ..., "call": ...}}`.
+/// `conversation` is that agent's kagent conversation, `call` its `show_chart` call's id; both
+/// come from kagent (delegate-mcp's `chart:` lines), and the app loads the chart from that
+/// conversation's history only if it is one of the asking conversation's own children.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ChartRef {
+    /// The conversation the chart was shown in (from a `chart:` line).
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$")))]
+    pub conversation: String,
+    /// The `show_chart` call's id in that conversation (from a `chart:` line).
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$")))]
+    pub call: String,
+}
+
+/// A `show_chart` call's arguments: the chart itself, or a reference to one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShowChart {
+    Chart(Chart),
+    Ref(ChartRef),
+}
+
+/// Whether `args` is a reference (it has a `ref` key), valid or not.
+pub fn is_ref(args: &Value) -> bool {
+    args.get("ref").is_some()
+}
+
+/// A chart reference id: 1 to [`MAX_REF_ID`] of `[A-Za-z0-9_-]`.
+pub fn is_ref_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_REF_ID && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates `{"ref": {"conversation": ..., "call": ...}}`, alone: the shape and the ids only.
+pub fn validate_ref(args: &Value) -> Result<ChartRef, Vec<String>> {
+    let Some(obj) = args.as_object() else {
+        return Err(vec!["the arguments must be one JSON object".into()]);
+    };
+    let Some(inner) = obj.get("ref") else {
+        return Err(vec!["ref: missing".into()]);
+    };
+    if obj.len() > 1 {
+        return Err(vec!["ref: a reference is passed alone, with no chart fields beside it".into()]);
+    }
+    let r: ChartRef = serde_path_to_error::deserialize(inner).map_err(|e| {
+        let path = e.path().to_string();
+        let inner = e.into_inner();
+        vec![if path == "." { format!("ref: {inner}") } else { format!("ref.{path}: {inner}") }]
+    })?;
+    let mut errs = Vec::new();
+    for (field, id) in [("ref.conversation", &r.conversation), ("ref.call", &r.call)] {
+        if !is_ref_id(id) {
+            errs.push(format!("{field}: 1 to {MAX_REF_ID} letters, digits, '-' or '_', as the chart: line gives it"));
+        }
+    }
+    if errs.is_empty() { Ok(r) } else { Err(errs) }
+}
+
+/// Validates a `show_chart` call: a reference when it has a `ref` key ([`validate_ref`]),
+/// otherwise a chart ([`validate`]).
+pub fn validate_call(args: &Value) -> Result<ShowChart, Vec<String>> {
+    if is_ref(args) { validate_ref(args).map(ShowChart::Ref) } else { validate(args).map(ShowChart::Chart) }
+}
+
 /// Checks a chart that is already typed (as [`validate`] does after parsing): sanitizes its
 /// strings, enforces the caps and the x kind, sorts points by x for dates and numbers, and
 /// refuses the same x twice in one series.

@@ -380,3 +380,57 @@ fn schema_carries_the_label_caps() {
     assert_eq!(s["$defs"]["YAxis"]["properties"]["label"]["maxLength"], AXIS_LABEL_MAX);
     assert_eq!(s["$defs"]["Point"]["items"]["anyOf"][0]["maxLength"], CATEGORY_MAX);
 }
+
+// --- references to a chart another agent showed (`{"ref": {...}}`) ---
+
+#[test]
+fn a_ref_is_read_alone() {
+    let v = json!({"ref": {"conversation": "01a27b05-c060-788b-ba56-205b33287772", "call": "toolu_014TfooxT7kVfMCHf7Gtz8Jw"}});
+    assert!(is_ref(&v));
+    let r = validate_ref(&v).unwrap();
+    assert_eq!(r.conversation, "01a27b05-c060-788b-ba56-205b33287772");
+    assert_eq!(r.call, "toolu_014TfooxT7kVfMCHf7Gtz8Jw");
+    assert_eq!(validate_call(&v), Ok(ShowChart::Ref(r)));
+}
+
+#[test]
+fn a_chart_is_not_a_ref() {
+    let v = line(json!([{"name": "a", "points": [["2026-01-01", 1]]}]));
+    assert!(!is_ref(&v));
+    assert!(matches!(validate_call(&v), Ok(ShowChart::Chart(_))));
+    assert!(validate_ref(&v).is_err());
+}
+
+#[test]
+fn ref_ids_are_short_plain_ids() {
+    let ok = "a".repeat(MAX_REF_ID);
+    let r = |conversation: &str, call: &str| json!({"ref": {"conversation": conversation, "call": call}});
+    assert!(validate_ref(&r(&ok, "c_1-x")).is_ok());
+    for (bad, field) in [
+        (r(&"a".repeat(MAX_REF_ID + 1), "c"), "ref.conversation"),
+        (r("", "c"), "ref.conversation"),
+        (r("c", ""), "ref.call"),
+        (r("../etc", "c"), "ref.conversation"),
+        (r("c", "a b"), "ref.call"),
+        (r("c", "x\u{202e}"), "ref.call"),
+        (r("c", "é"), "ref.call"),
+    ] {
+        let e = validate_ref(&bad).unwrap_err();
+        assert!(e.iter().any(|m| m.starts_with(field)), "{bad}: {e:?}");
+        assert!(validate_call(&bad).is_err());
+    }
+}
+
+#[test]
+fn a_ref_has_nothing_else() {
+    let both = json!({"ref": {"conversation": "c", "call": "k"}, "title": "T"});
+    let e = validate_call(&both).unwrap_err();
+    assert!(e[0].contains("ref"), "{e:?}");
+    let extra = json!({"ref": {"conversation": "c", "call": "k", "agent": "kagent/coder"}});
+    assert!(validate_ref(&extra).is_err());
+    for shape in
+        [json!({"ref": "c/k"}), json!({"ref": {"conversation": "c"}}), json!({"ref": {"conversation": 1, "call": "k"}})]
+    {
+        assert!(validate_ref(&shape).is_err(), "{shape}");
+    }
+}

@@ -2,12 +2,18 @@
 //! `"shown"` or `"invalid: <errors>"` (an ordinary result the model can act on). The desktop app
 //! draws the chart from the call's arguments, which it validates again with the same rules.
 //!
+//! A call may instead carry `{"ref": {"conversation", "call"}}`: a chart another agent (the coder)
+//! already showed, as delegate-mcp's `chart:` line names it. Only the ref's shape is checked here;
+//! the app loads the chart from that conversation's history, and only if it is one of the asking
+//! conversation's own children.
+//!
 //! The server holds nothing and calls nothing: no upstream, no secrets, no storage. Its one log
-//! line per call names the chart type and point count only, never a label or a value.
+//! line per call names the chart type and point count only (or "ref"), never a label, a value or
+//! an id.
 
 use axum::http::StatusCode;
 use axum::routing::get;
-use chart_spec::Chart;
+use chart_spec::{Chart, ChartRef, ShowChart};
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, JsonObject, ServerCapabilities, ServerConfig};
@@ -15,8 +21,8 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-/// What the model reads about the tool: the schema in brief, the caps, and that percent values
-/// are fractions.
+/// What the model reads about the tool: the schema in brief, the caps, that percent values are
+/// fractions, how x values are drawn, and the reference form.
 pub const DESCRIPTION: &str = "Show the person a chart in this conversation: line, area, bar, candlestick or pie. \
 Pass the data itself; call it once per chart, then write a short summary of what the chart shows. \
 Arguments: {\"type\": \"line\"|\"area\"|\"bar\"|\"candlestick\"|\"pie\", \"title\": text (at most 80 characters), \
@@ -28,13 +34,49 @@ Candlestick points are [x, open, high, low, close]. Dates are \"YYYY-MM-DD\" (19
 Limits: at most 8 series and 2,000 points in total; a pie chart has one series of at most 12 categories, values 0 or more. \
 format \"percent\" means each value is a fraction: 0.05 is shown as 5%, so pass 0.05, not 5. \
 Points are drawn in x order (categories in the order given); the same x twice in one series is refused. \
-Nothing over a limit is cut short: the call is refused. Returns \"shown\", or \"invalid: \" and what to fix.";
+x values are drawn evenly spaced, one step each, whatever the gap between them (a weekend leaves no gap). \
+The series of one line or area chart should share their x values: only the x values they all have are drawn. \
+Nothing over a limit is cut short: the call is refused. \
+To show a chart another agent already made, pass only {\"ref\": {\"conversation\": ..., \"call\": ...}} with the ids exactly as its \"chart:\" line gives them, instead of the data. \
+Returns \"shown\", or \"invalid: \" and what to fix.";
 
-/// The tool's answer for `args`, and the line to log (chart type and point count only).
+/// The tool's input schema: [`Chart`]'s properties, none required at the top, plus `ref`
+/// ([`ChartRef`]): a chart or a reference. One flat object (no top-level anyOf, which some model
+/// APIs refuse); [`chart_spec::validate_call`] decides which it is.
+pub fn input_schema() -> std::sync::Arc<JsonObject> {
+    let mut schema = (*schema_for_input::<Chart>().expect("Chart's schema is an object")).clone();
+    schema.remove("required");
+    let reference = schema_for_input::<ChartRef>().expect("ChartRef's schema is an object");
+    let mut reference = (*reference).clone();
+    reference.remove("$schema");
+    reference.remove("title");
+    reference.insert(
+        "description".into(),
+        Value::String(
+            "Instead of a chart: a chart another agent made, by the ids its \"chart:\" line gives. Pass it alone."
+                .into(),
+        ),
+    );
+    if let Some(Value::Object(props)) = schema.get_mut("properties") {
+        props.insert("ref".into(), Value::Object(reference));
+    }
+    if let Some(Value::String(d)) = schema.get_mut("description") {
+        d.push_str(" Or, alone, a ref to a chart another agent made.");
+    }
+    std::sync::Arc::new(schema)
+}
+
+/// The tool's answer for `args`, and the line to log (chart type and point count only, or "ref").
 pub fn show_chart(args: &Value) -> (String, String) {
-    match chart_spec::validate(args) {
-        Ok(chart) => {
+    match chart_spec::validate_call(args) {
+        Ok(ShowChart::Chart(chart)) => {
             ("shown".into(), format!("show_chart type={} points={}", chart.chart_type.name(), chart.point_count()))
+        }
+        // The shape only: the app loads the chart, and only from its own conversation's children.
+        Ok(ShowChart::Ref(_)) => ("shown".into(), "show_chart ref".into()),
+        Err(errors) if chart_spec::is_ref(args) => {
+            let line = format!("show_chart invalid ref errors={}", errors.len());
+            (format!("invalid: {}", errors.join("; ")), line)
         }
         Err(errors) => {
             // Type and count read loosely from the raw arguments; the type only when it is one of
@@ -63,7 +105,7 @@ pub struct Charts;
 impl Charts {
     #[tool(
         description = DESCRIPTION,
-        input_schema = schema_for_input::<Chart>().expect("Chart's schema is an object"),
+        input_schema = input_schema(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn show_chart(&self, Parameters(args): Parameters<JsonObject>) -> CallToolResult {
@@ -150,6 +192,49 @@ mod tests {
         assert_eq!(log, "show_chart invalid type=unknown points=0 errors=1");
     }
 
+    #[test]
+    fn a_ref_is_shown_and_logged_without_its_ids() {
+        let r = json!({"ref": {"conversation": "ctx-SecretConv", "call": "toolu_SecretCall"}});
+        let (text, log) = show_chart(&r);
+        assert_eq!(text, "shown");
+        assert_eq!(log, "show_chart ref");
+    }
+
+    #[test]
+    fn a_bad_ref_is_invalid() {
+        let (text, log) = show_chart(&json!({"ref": {"conversation": "../x", "call": "k"}}));
+        assert!(text.starts_with("invalid: ref.conversation"), "{text}");
+        assert_eq!(log, "show_chart invalid ref errors=1");
+        let (text, _) = show_chart(&json!({"ref": {"conversation": "c", "call": "k"}, "type": "line"}));
+        assert!(text.starts_with("invalid: ref: a reference is passed alone"), "{text}");
+    }
+
+    #[test]
+    fn description_says_how_x_is_drawn_and_how_to_pass_a_ref() {
+        for needle in [
+            "evenly spaced",
+            "share",
+            "only the x values they all have are drawn",
+            "{\"ref\": {\"conversation\"",
+            "chart:",
+        ] {
+            assert!(DESCRIPTION.contains(needle), "{needle:?} not in the description");
+        }
+    }
+
+    #[test]
+    fn input_schema_takes_a_chart_or_a_ref() {
+        let schema = Value::Object((*input_schema()).clone());
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("required").is_none(), "{schema}");
+        assert_eq!(schema["properties"]["title"]["maxLength"], 80);
+        let r = &schema["properties"]["ref"];
+        assert!(schema.get("anyOf").is_none() && schema.get("oneOf").is_none());
+        assert_eq!(r["required"], json!(["conversation", "call"]), "{r}");
+        assert_eq!(r["properties"]["call"]["maxLength"], 64, "{r}");
+        assert_eq!(r["additionalProperties"], false, "{r}");
+    }
+
     // --- over MCP ---
 
     async fn serve() -> String {
@@ -224,7 +309,7 @@ mod tests {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["openWorldHint"], false);
         let schema = &t["inputSchema"];
-        assert_eq!(schema, &Value::Object((*schema_for_input::<Chart>().unwrap()).clone()));
+        assert_eq!(schema, &Value::Object((*input_schema()).clone()));
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["properties"]["title"]["maxLength"], 80);
         assert!(schema.to_string().contains("candlestick"));
@@ -238,6 +323,8 @@ mod tests {
         let r = call(&c, &url, &sid, valid()).await;
         assert_eq!(text(&r), "shown");
         assert_eq!(r["result"]["isError"], false);
+        let r = call(&c, &url, &sid, json!({"ref": {"conversation": "ctx-1", "call": "toolu_1"}})).await;
+        assert_eq!(text(&r), "shown");
     }
 
     #[tokio::test]
