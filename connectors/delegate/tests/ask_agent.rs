@@ -445,7 +445,8 @@ async fn taints_parent_for_mail() {
     e.script(&[Reply::Complete("ctx-1", "answer")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
     assert_eq!(v["answer"], "answer");
-    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "sess-1"}))]);
+    // The session and its agent, so the broker can drop the taint once the session is deleted.
+    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "sess-1", "agent": "kagent/assistant"}))]);
 }
 
 #[tokio::test]

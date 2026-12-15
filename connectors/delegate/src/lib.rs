@@ -755,7 +755,7 @@ impl Delegate {
             return Err(Refusal::in_context(format!("{name} answered without a conversation id"), target, None));
         };
         if self.config.tainting.contains(target)
-            && let Err(e) = self.taint(&c.session).await
+            && let Err(e) = self.taint(&c.session, &c.caller).await
         {
             log_end("taint-failed", 0);
             log::warn!("taint session={} failed: {e}", c.session);
@@ -875,11 +875,12 @@ impl Delegate {
         turn.handle(&envelope)
     }
 
-    /// `POST {BROKER_TAINT_URL}/taint {"session": ...}`; any 2xx is success.
-    async fn taint(&self, session: &str) -> anyhow::Result<()> {
+    /// `POST {BROKER_TAINT_URL}/taint {"session": ..., "agent": ...}` (the agent, so the broker can
+    /// drop the taint once the session is deleted); any 2xx is success.
+    async fn taint(&self, session: &str, agent: &str) -> anyhow::Result<()> {
         let url = format!("{}/taint", self.config.broker_taint_url);
         let started = Instant::now();
-        let resp = self.client.post(&url).timeout(BROKER_TIMEOUT).json(&json!({"session": session})).send().await;
+        let resp = self.client.post(&url).timeout(BROKER_TIMEOUT).json(&json!({"session": session, "agent": agent})).send().await;
         let status = resp.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
         log::info!(
             "upstream connector=delegate-mcp method=POST path=/taint status={status} latency_ms={}",
