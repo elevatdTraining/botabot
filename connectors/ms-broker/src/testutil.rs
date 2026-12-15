@@ -137,7 +137,8 @@ pub struct FakeSession {
 }
 
 /// A fake kagent controller: ResolveAgentIdentity answers for the actor tokens it knows (gRPC
-/// status 16 otherwise); ListSessions (which must carry `sa_token`) lists every session.
+/// status 16 otherwise); ListSessions (which must carry `sa_token`) lists every session; `/mcp`
+/// `get_session` (the `kagent` gateway's) shows a person the sessions they created.
 pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> String {
     use crate::identity::pb;
     use axum::http::{HeaderMap, StatusCode};
@@ -160,6 +161,7 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
             }
         }
     };
+    let mcp_sessions = sessions.clone();
     let list = move |headers: HeaderMap, body: axum::body::Bytes| {
         let sessions = sessions.clone();
         async move {
@@ -180,10 +182,38 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
             (StatusCode::OK, grpc_frame(&reply, 0))
         }
     };
+    // The kagent gateway's `/mcp` `get_session`, as a person sees it: only sessions they created
+    // (the caller is the bearer token's oid, read unverified: the broker verified it already).
+    let mcp = move |headers: HeaderMap, body: axum::body::Bytes| {
+        let sessions = mcp_sessions.clone();
+        async move {
+            let oid = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .and_then(|t| t.split('.').nth(1))
+                .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+                .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+                .and_then(|c| c["oid"].as_str().map(String::from));
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let wanted = req.pointer("/params/arguments/session_id").and_then(Value::as_str).unwrap_or("");
+            let found = oid.and_then(|oid| {
+                sessions.iter().find(|s| s.session == wanted && s.creator == creator_id(ISSUER, &oid)).cloned()
+            });
+            let reply = match (req["method"].as_str(), req.pointer("/params/name").and_then(Value::as_str), found) {
+                (Some("tools/call"), Some("get_session"), Some(s)) => json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "structuredContent": {"session": {"id": s.session, "agent": format!("{}/{}", s.namespace, s.agent)}}}}),
+                _ => json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                    "content": [{"type": "text", "text": "session not found"}]}}),
+            };
+            (StatusCode::OK, axum::Json(reply))
+        }
+    };
     spawn(
         axum::Router::new()
             .route("/api/kagent.api.v1.AgentIdentityService/ResolveAgentIdentity", post(resolve))
-            .route("/api/kagent.api.v1.SessionService/ListSessions", post(list)),
+            .route("/api/kagent.api.v1.SessionService/ListSessions", post(list))
+            .route("/mcp", post(mcp)),
     )
     .await
 }

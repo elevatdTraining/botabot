@@ -82,6 +82,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         uami_client_id: testutil::UAMI.into(),
         imds_url: entra_url.into(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
+        kagent_gateway_url: "http://127.0.0.1:9".into(),
     }
 }
 
@@ -110,8 +111,11 @@ async fn lab_with(ttl: Duration) -> Lab {
     static LABS: AtomicUsize = AtomicUsize::new(0);
     let sa_file = dir.join(format!("kagent-token-{}", LABS.fetch_add(1, Ordering::SeqCst)));
     std::fs::write(&sa_file, SA).unwrap();
+    let mut cfg = config(&entra_url, ttl);
+    // The fake kagent serves the gateway's /mcp too.
+    cfg.kagent_gateway_url = kagent.clone();
     let broker = Broker::new(
-        config(&entra_url, ttl),
+        cfg,
         Identity::new(&kagent, sa_file.to_str().unwrap(), ISSUER),
         EntraVerifier::new(ISSUER, &format!("{entra_url}/keys")),
         MemoryStore::default(),
@@ -850,14 +854,17 @@ fn from_env_reads_every_setting() {
     assert_eq!(c.delegate_from, crate::delegate_from(None));
     assert_eq!(c.blueprint_scope(), "api://0b1c-bp/access_as_user");
     assert_eq!(c.person_clients, ["dd-4", "04b07795-8ddb-461a-bbee-02f9e1bf7b46"]);
+    assert_eq!(c.kagent_gateway_url, "http://kagent.agentgateway-system.svc.cluster.local:8083");
 
     let c = Config::from_lookup(env(&[
         ("DELEGATE_FROM", Some("kagent/assistant")),
         ("MAIL_AGENTS", Some("kagent/mail")),
         ("IMDS_URL", Some("http://127.0.0.1:1/")),
         ("TOKEN_BASE_URL", Some("http://127.0.0.1:2/")),
+        ("KAGENT_GATEWAY_URL", Some("http://127.0.0.1:3/")),
     ]))
     .unwrap();
+    assert_eq!(c.kagent_gateway_url, "http://127.0.0.1:3");
     assert_eq!(c.delegate_from, ["kagent/assistant"]);
     assert_eq!(c.mail_agents, ["kagent/mail"]);
     assert_eq!((c.imds_url.as_str(), c.token_base_url.as_str()), ("http://127.0.0.1:1", "http://127.0.0.1:2"));
@@ -1841,6 +1848,7 @@ async fn agent_tokens_are_not_the_person() {
         let token = signed_in_with("oid-a", client);
         for (method, path) in [
             ("GET", "/link/taint/pending"),
+            ("GET", "/link/taint/summary?context=session-assist"),
             ("GET", "/link/m365/status"),
             ("POST", "/link/m365/unlink"),
             ("POST", "/link/m365"),
@@ -2050,4 +2058,192 @@ async fn taint_status_answers_for_a_session() {
         let r = lab.taint_api("/taint/status", body.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
     }
+}
+
+// --- Conversation info: how many calls were held, and what the person decided -----------------
+
+impl Lab {
+    /// `GET /link/taint/summary?context=<ctx>` as `oid` (or with no sign-in).
+    async fn summary(&self, oid: Option<&str>, ctx: &str) -> Reply {
+        let token = oid.map(botabot);
+        let uri = format!(
+            "/link/taint/summary?context={}",
+            url::form_urlencoded::byte_serialize(ctx.as_bytes()).collect::<String>()
+        );
+        self.link("GET", &uri, token.as_deref()).await
+    }
+
+    async fn counts(&self, ctx: &str) -> Value {
+        let r = self.summary(Some("oid-a"), ctx).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.json()
+    }
+}
+
+fn counts(held: u64, allowed: u64, denied: u64, pending: u64, tainted: bool) -> Value {
+    json!({"held": held, "allowed": allowed, "denied": denied, "pending": pending, "tainted": tainted})
+}
+
+#[tokio::test]
+async fn summary_counts_holds_and_answers() {
+    testutil::log_lines();
+    let lab = lab().await;
+    // Owned, never tainted: zeros, not 404.
+    assert_eq!(lab.counts("session-assist").await, counts(0, 0, 0, 0, false));
+    lab.taint("session-assist").await;
+    assert_eq!(lab.counts("session-assist").await, counts(0, 0, 0, 0, true));
+
+    // Held once, however often the same call is tried.
+    let args = json!({"query": "zz-summary-secret"});
+    assert_eq!(lab.tool("assist", "web_search_exa", args.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "web_search_exa", args.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.counts("session-assist").await, counts(1, 0, 0, 1, true));
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.counts("session-assist").await, counts(1, 1, 0, 0, true));
+    // The allowed call passing isn't another decision.
+    assert_eq!(lab.tool("assist", "web_search_exa", args).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(1, 1, 0, 0, true));
+
+    // Denied.
+    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "x"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.counts("session-assist").await, counts(2, 1, 1, 0, true));
+
+    // A git push held, then allowed.
+    assert_eq!(lab.check("assist", "git push sam/botabot", "main: 1 commit").await["allow"], false);
+    assert_eq!(lab.counts("session-assist").await, counts(3, 1, 1, 1, true));
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.counts("session-assist").await, counts(3, 2, 1, 0, true));
+
+    // D2: a request_approval card counts each call; asking again for the same calls is the same
+    // card; its answer counts each call.
+    let calls = json!([search("one"), search("two")]);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", calls.clone(), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    let again = lab.ask_approval("session-assist", "kagent/assistant", calls, "why").await;
+    assert_eq!(again.json()["id"], batch.as_str());
+    assert_eq!(lab.counts("session-assist").await, counts(5, 2, 1, 2, true));
+    assert_eq!(lab.answer_batch("oid-a", &batch, false).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(5, 2, 3, 0, true));
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("three")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(6, 3, 3, 0, true));
+
+    // A call held that matches a card's call is settled with the card: both counted.
+    let dup = json!({"query": "dup", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_search_exa", dup).await.status, StatusCode::FORBIDDEN);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("dup")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.counts("session-assist").await, counts(8, 3, 3, 2, true));
+    assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(8, 5, 3, 0, true));
+
+    // A call that can only be denied is held, and denied.
+    let r = lab.tool("assist", "web_search_exa", json!({"query": "a\u{200b}b"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::CONFLICT);
+    assert_eq!(lab.counts("session-assist").await, counts(9, 5, 3, 1, true));
+    assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.counts("session-assist").await, counts(9, 5, 4, 0, true));
+
+    // Per session: another of the person's conversations is untouched.
+    lab.taint("session-dprobe").await;
+    assert_eq!(lab.counts("session-dprobe").await, counts(0, 0, 0, 0, true));
+    // Nothing of the calls is logged by the summary.
+    assert!(!testutil::log_lines().iter().any(|l| l.contains("zz-summary-secret")), "arguments were logged");
+}
+
+#[tokio::test]
+async fn summary_is_owner_checked() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    // Another person's conversation, an unknown one, and ids that can't be one: the same 404.
+    let other = lab.summary(Some("oid-b"), "session-assist").await;
+    assert_eq!((other.status, other.json()), (StatusCode::NOT_FOUND, json!({"error": "not found"})));
+    for ctx in ["session-nobody", "", "session assist", "session-assist/../x", &"a".repeat(129), "séssion"] {
+        let r = lab.summary(Some("oid-a"), ctx).await;
+        assert_eq!((r.status, &r.body), (StatusCode::NOT_FOUND, &other.body), "{ctx:?}");
+    }
+    let r = lab.link("GET", "/link/taint/summary", Some(&botabot("oid-a"))).await;
+    assert_eq!((r.status, &r.body), (StatusCode::NOT_FOUND, &other.body));
+    // jamie's own conversation is jamie's.
+    let r = lab.summary(Some("oid-b"), "session-assist-b").await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, counts(0, 0, 0, 0, false)));
+    // No sign-in, or no role: 401.
+    assert_eq!(lab.summary(None, "session-assist").await.status, StatusCode::UNAUTHORIZED);
+    let no_role = jwt(json!({ "aud": AUDIENCE, "oid": "oid-a", "roles": [] }));
+    let r = lab.link("GET", "/link/taint/summary?context=session-assist", Some(&no_role)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // The id is normalised (kagent's ids are lowercase).
+    let r = lab.summary(Some("oid-a"), "SESSION-Assist").await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, counts(1, 0, 0, 1, true)));
+    // kagent unreachable: the same 404 (never someone's counts).
+    let mut cfg = lab.broker.config().clone();
+    cfg.kagent_gateway_url = "http://127.0.0.1:9".into();
+    let down = Broker::new(
+        cfg,
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        MemoryStore::default(),
+    )
+    .unwrap();
+    let r = call(link_router(down), "GET", "/link/taint/summary?context=session-assist", Some(&botabot("oid-a"))).await;
+    assert_eq!((r.status, &r.body), (StatusCode::NOT_FOUND, &other.body));
+}
+
+/// Counts are kept with the taint record, so a restart (which drops held calls and cards) keeps
+/// them; only counts are stored, nothing of the calls.
+#[tokio::test]
+async fn summary_counts_survive_restart() {
+    let (api, secrets, _) = crate::store::tests::fake_api().await;
+    let dir = std::env::temp_dir().join(format!("ms-broker-summary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("sa-token");
+    std::fs::write(&token_file, "kube-sa").unwrap();
+    let lab = lab().await;
+    let broker = || {
+        Broker::new(
+            lab.broker.config().clone(),
+            Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+            EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+            crate::KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = broker();
+    let r = send(
+        crate::taint_router(first.clone()),
+        "POST",
+        "/taint",
+        None,
+        json!({"session": "session-assist"}).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let body = |q: &str| rpc("web_search_exa", json!({"query": q})).to_string();
+    for q in ["zz-restart-1", "zz-restart-2", "zz-restart-3"] {
+        let r = send(crate::tools_authz_router(first.clone()), "POST", "/mcp", Some(&actor("assist")), body(q)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let pending = call(link_router(first.clone()), "GET", "/link/taint/pending", Some(&botabot("oid-a"))).await;
+    let ids: Vec<String> =
+        pending.json().as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    for (id, allow) in [(&ids[0], true), (&ids[1], false)] {
+        let body = json!({"id": id, "allow": allow}).to_string();
+        let r = send(link_router(first.clone()), "POST", "/link/taint/confirm", Some(&botabot("oid-a")), body).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    let token = botabot("oid-a");
+    let uri = "/link/taint/summary?context=session-assist";
+    assert_eq!(call(link_router(first), "GET", uri, Some(&token)).await.json(), counts(3, 1, 1, 1, true));
+    // A restart: the third held call is gone from memory (no longer waiting), the counts stay.
+    assert_eq!(call(link_router(broker()), "GET", uri, Some(&token)).await.json(), counts(3, 1, 1, 0, true));
+    let stored = secrets.lock().unwrap().values().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!stored.contains("zz-restart") && !stored.contains("session-assist"), "{stored}");
 }

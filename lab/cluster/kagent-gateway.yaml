@@ -56,8 +56,19 @@ spec:
         - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
     # Connect Microsoft 365 and D1 confirmations (ms-broker :8080, mail.yaml): the same Entra
     # sign-in and role check; the broker verifies the token again. /link/m365, /link/m365/status,
-    # /link/m365/unlink, /link/taint/pending, /link/taint/confirm. The old /mail/* paths stay as
-    # aliases for older app builds. Nothing else of the broker is published.
+    # /link/m365/unlink, /link/taint/pending, /link/taint/confirm, /link/taint/summary (below). The
+    # old /mail/* paths stay as aliases for older app builds. Nothing else of the broker is
+    # published.
+    #
+    # The Info pane's count of a conversation's held calls (GET /link/taint/summary?context=<id>):
+    # its own named rule (an Exact match wins over the /link/ prefix), so the per-person rate limit
+    # below can target it alone. The broker asks kagent, with the caller's own token, whether the
+    # conversation is theirs, and answers 404 otherwise.
+    - name: taint-summary
+      matches:
+        - {method: GET, path: {type: Exact, value: /link/taint/summary}}
+      backendRefs:
+        - {kind: Service, name: ms-broker, namespace: mail, port: 8080}
     - matches:
         - path: {type: PathPrefix, value: /link/}
         - {method: POST, path: {type: Exact, value: /mail/link}}
@@ -138,6 +149,21 @@ spec:
     rateLimit:
       local:
         - {key: jwt.oid, requests: 30, burst: 10, unit: Minutes}
+---
+# /link/taint/summary per person, as /usage/ (the Info pane asks once per conversation member and
+# refreshes): 120 a minute, burst 30; each call also costs the broker a kagent lookup.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-taint-summary-ratelimit
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: kagent, sectionName: taint-summary}
+  traffic:
+    rateLimit:
+      local:
+        - {key: jwt.oid, requests: 120, burst: 30, unit: Minutes}
 ---
 # Lets the route in agentgateway-system send traffic to the controller's Service in kagent.
 apiVersion: gateway.networking.k8s.io/v1beta1

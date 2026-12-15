@@ -38,7 +38,7 @@ pub use authz::authz_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
 pub use link::link_router;
-pub use store::{KubeStore, Link, LinkStore, MemoryStore};
+pub use store::{Counts, KubeStore, Link, LinkStore, MemoryStore};
 pub use taint::{taint_router, tools_authz_router};
 
 /// The role a Botabot sign-in must carry to link, check or unlink.
@@ -117,7 +117,14 @@ pub struct Config {
     /// the person's oid and role too, and must never act as them. Never an agent identity or the
     /// blueprint.
     pub person_clients: Vec<String>,
+    /// The `kagent` gateway (`KAGENT_GATEWAY_URL`, default
+    /// [`DEFAULT_KAGENT_GATEWAY_URL`]): whether a conversation is the caller's is asked there, with
+    /// the caller's own token, as meter does (`/link/taint/summary`).
+    pub kagent_gateway_url: String,
 }
+
+/// The `kagent` gateway, in the cluster.
+pub const DEFAULT_KAGENT_GATEWAY_URL: &str = "http://kagent.agentgateway-system.svc.cluster.local:8083";
 
 fn agent_list(setting: Option<&str>, default: &[&str]) -> Vec<String> {
     let list: Vec<String> =
@@ -164,7 +171,8 @@ impl Config {
     /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
     /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
-    /// `DELEGATE_FROM` ([`delegate_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]) and
+    /// `DELEGATE_FROM` ([`delegate_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]),
+    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         let optional = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -241,6 +249,7 @@ impl Config {
             agent_ids,
             uami_client_id: var("UAMI_CLIENT_ID")?,
             imds_url: url_setting("IMDS_URL", DEFAULT_IMDS_URL)?,
+            kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
         })
     }
 
@@ -286,6 +295,9 @@ pub struct Broker<S: LinkStore> {
     pub(crate) entra: EntraVerifier,
     store: S,
     http: reqwest::Client,
+    /// To the `kagent` gateway with a person's own token: no redirects, no proxy from the
+    /// environment (the token must not go elsewhere).
+    pub(crate) gateway: reqwest::Client,
     /// state -> pending link (single use).
     pub(crate) pending: Mutex<HashMap<String, Pending>>,
     /// oid -> token slot.
@@ -311,6 +323,12 @@ impl<S: LinkStore> Broker<S> {
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("botabot-ms-broker/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let gateway = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()?;
         let agents = agentid::Agents::new(
             config.agent_ids.clone(),
             ImdsCredential::new(&config.imds_url, &config.uami_client_id),
@@ -321,6 +339,7 @@ impl<S: LinkStore> Broker<S> {
             entra,
             store,
             http,
+            gateway,
             pending: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             agents,

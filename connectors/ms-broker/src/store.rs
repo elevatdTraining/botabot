@@ -12,6 +12,11 @@
 //! `botabot.dev/taint: "true"`, annotated with the session's agent (`botabot.dev/agent`) when
 //! known, with no data at all, so nothing of the session is kept. They go when their session is
 //! deleted ([`crate::taint::sweep`]); the broker's Role needs `list` on Secrets for that.
+//!
+//! A taint Secret also counts the session's outbound calls held for the person's OK and what they
+//! decided ([`Counts`]): three number annotations (`botabot.dev/held`, `botabot.dev/allowed`,
+//! `botabot.dev/denied`), updated with the Secret's `resourceVersion` (`update`), so they survive
+//! restarts and go with the taint. Numbers only: never a call's arguments or text.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,6 +27,7 @@ use anyhow::{Context, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use connector_core::Secret;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -53,7 +59,46 @@ pub trait LinkStore: Send + Sync + 'static {
     fn taints(&self) -> impl Future<Output = anyhow::Result<Vec<TaintRecord>>> + Send;
     /// Removes the taint record `name` (a [`taint_secret_name`]); removing none is not an error.
     fn untaint(&self, name: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Adds `add` to `session`'s counts, kept with its taint record. `false` (and nothing stored)
+    /// when the session has no taint record.
+    fn count(&self, session: &str, add: Counts) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// `session`'s counts, `None` when it isn't tainted. An error when the store can't tell.
+    fn counts(&self, session: &str) -> impl Future<Output = anyhow::Result<Option<Counts>>> + Send;
 }
+
+/// A tainted session's outbound calls held for the person's OK (each call held, and each call on
+/// a `request_approval` card), and how many the person allowed and denied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub held: u64,
+    pub allowed: u64,
+    pub denied: u64,
+}
+
+impl Counts {
+    pub fn is_zero(&self) -> bool {
+        *self == Counts::default()
+    }
+
+    fn plus(self, o: Counts) -> Counts {
+        Counts {
+            held: self.held.saturating_add(o.held),
+            allowed: self.allowed.saturating_add(o.allowed),
+            denied: self.denied.saturating_add(o.denied),
+        }
+    }
+
+    /// From a taint Secret's annotations; a missing or unreadable number is 0.
+    fn from_annotations(a: &Value) -> Counts {
+        let n = |k: &str| a[k].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Counts { held: n(COUNT_HELD), allowed: n(COUNT_ALLOWED), denied: n(COUNT_DENIED) }
+    }
+}
+
+/// The taint Secret's annotations holding its [`Counts`].
+pub const COUNT_HELD: &str = "botabot.dev/held";
+pub const COUNT_ALLOWED: &str = "botabot.dev/allowed";
+pub const COUNT_DENIED: &str = "botabot.dev/denied";
 
 /// A stored taint: its record's name (a hash of the session), the session's agent when it was
 /// recorded, and how old it is (when the store can tell).
@@ -248,16 +293,7 @@ impl LinkStore for KubeStore {
     }
 
     async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
-        let (status, data) =
-            self.send(reqwest::Method::GET, &self.path(Some(&taint_secret_name(session))), None).await?;
-        match status {
-            404 => Ok(false),
-            200 => {
-                let secret: Value = serde_json::from_slice(&data).context("reading taint")?;
-                Ok(secret["metadata"]["labels"][TAINT_LABEL] == "true")
-            }
-            s => bail!("reading taint: HTTP {s}"),
-        }
+        Ok(self.taint_secret(session).await?.is_some())
     }
 
     async fn taints(&self) -> anyhow::Result<Vec<TaintRecord>> {
@@ -298,15 +334,63 @@ impl LinkStore for KubeStore {
         }
         Ok(())
     }
+
+    async fn count(&self, session: &str, add: Counts) -> anyhow::Result<bool> {
+        let url = self.path(Some(&taint_secret_name(session)));
+        // Read, add, write back with the read's resourceVersion: a write in between is a 409,
+        // and the whole step is tried again.
+        for _ in 0..5 {
+            let Some(mut secret) = self.taint_secret(session).await? else { return Ok(false) };
+            let now = Counts::from_annotations(&secret["metadata"]["annotations"]).plus(add);
+            let a = &mut secret["metadata"]["annotations"];
+            if !a.is_object() {
+                *a = json!({});
+            }
+            for (k, v) in [(COUNT_HELD, now.held), (COUNT_ALLOWED, now.allowed), (COUNT_DENIED, now.denied)] {
+                a[k] = json!(v.to_string());
+            }
+            match self.send(reqwest::Method::PUT, &url, Some(&secret)).await?.0 {
+                409 => continue,
+                404 => return Ok(false),
+                s if s >= 300 => bail!("saving counts: HTTP {s}"),
+                _ => return Ok(true),
+            }
+        }
+        bail!("saving counts: the taint record kept changing")
+    }
+
+    async fn counts(&self, session: &str) -> anyhow::Result<Option<Counts>> {
+        Ok(self.taint_secret(session).await?.map(|s| Counts::from_annotations(&s["metadata"]["annotations"])))
+    }
+}
+
+impl KubeStore {
+    /// `session`'s taint Secret, `None` when there is none (or one under its name that isn't a
+    /// taint).
+    async fn taint_secret(&self, session: &str) -> anyhow::Result<Option<Value>> {
+        let (status, data) =
+            self.send(reqwest::Method::GET, &self.path(Some(&taint_secret_name(session))), None).await?;
+        match status {
+            404 => Ok(None),
+            200 => {
+                let secret: Value = serde_json::from_slice(&data).context("reading taint")?;
+                Ok((secret["metadata"]["labels"][TAINT_LABEL] == "true").then_some(secret))
+            }
+            s => bail!("reading taint: HTTP {s}"),
+        }
+    }
 }
 
 /// Links in memory: for tests, and for running the broker on a laptop.
 #[derive(Default)]
 pub struct MemoryStore {
     links: Mutex<HashMap<String, Link>>,
-    /// session -> its agent, if known, and when it was tainted.
-    tainted: Mutex<HashMap<String, (Option<String>, std::time::Instant)>>,
+    /// session -> its agent, if known, when it was tainted, and its counts.
+    tainted: Mutex<HashMap<String, MemoryTaint>>,
 }
+
+/// A taint in [`MemoryStore`]: the session's agent, when it was tainted, its counts.
+type MemoryTaint = (Option<String>, std::time::Instant, Counts);
 
 impl LinkStore for MemoryStore {
     async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
@@ -325,7 +409,7 @@ impl LinkStore for MemoryStore {
             .lock()
             .unwrap()
             .entry(session.to_string())
-            .or_insert_with(|| (agent.map(String::from), std::time::Instant::now()));
+            .or_insert_with(|| (agent.map(String::from), std::time::Instant::now(), Counts::default()));
         Ok(())
     }
     async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
@@ -337,12 +421,22 @@ impl LinkStore for MemoryStore {
             .lock()
             .unwrap()
             .iter()
-            .map(|(s, (a, at))| TaintRecord { name: taint_secret_name(s), agent: a.clone(), age: Some(at.elapsed()) })
+            .map(|(s, (a, at, _))| TaintRecord {
+                name: taint_secret_name(s),
+                agent: a.clone(),
+                age: Some(at.elapsed()),
+            })
             .collect())
     }
     async fn untaint(&self, name: &str) -> anyhow::Result<()> {
         self.tainted.lock().unwrap().retain(|s, _| taint_secret_name(s) != name);
         Ok(())
+    }
+    async fn count(&self, session: &str, add: Counts) -> anyhow::Result<bool> {
+        Ok(self.tainted.lock().unwrap().get_mut(session).map(|(_, _, c)| *c = c.plus(add)).is_some())
+    }
+    async fn counts(&self, session: &str) -> anyhow::Result<Option<Counts>> {
+        Ok(self.tainted.lock().unwrap().get(session).map(|(_, _, c)| *c))
     }
 }
 
@@ -424,6 +518,67 @@ pub(crate) mod tests {
         assert!(!s.is_tainted("s2").await.unwrap());
         // A taint isn't a link.
         assert!(s.get("s1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_store_counts() {
+        let s = MemoryStore::default();
+        // No record: nothing counted, nothing created.
+        assert!(!s.count("s1", Counts { held: 1, ..Counts::default() }).await.unwrap());
+        assert_eq!(s.counts("s1").await.unwrap(), None);
+        assert!(!s.is_tainted("s1").await.unwrap());
+        s.taint("s1", None).await.unwrap();
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts::default()));
+        assert!(s.count("s1", Counts { held: 2, ..Counts::default() }).await.unwrap());
+        assert!(s.count("s1", Counts { allowed: 1, denied: 1, ..Counts::default() }).await.unwrap());
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts { held: 2, allowed: 1, denied: 1 }));
+        // Tainting again keeps the counts.
+        s.taint("s1", Some("kagent/assistant")).await.unwrap();
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts { held: 2, allowed: 1, denied: 1 }));
+    }
+
+    #[tokio::test]
+    async fn kube_store_counts() {
+        let (api, secrets, _) = fake_api().await;
+        let dir = std::env::temp_dir().join(format!("ms-broker-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("sa-token-4");
+        std::fs::write(&token_file, "kube-sa").unwrap();
+        let s = KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
+        // No record: nothing counted, nothing created.
+        assert!(!s.count("s1", Counts { held: 1, ..Counts::default() }).await.unwrap());
+        assert_eq!(s.counts("s1").await.unwrap(), None);
+        assert!(secrets.lock().unwrap().is_empty());
+
+        s.taint("s1", Some("kagent/assistant")).await.unwrap();
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts::default()));
+        assert!(s.count("s1", Counts { held: 3, ..Counts::default() }).await.unwrap());
+        assert!(s.count("s1", Counts { allowed: 1, ..Counts::default() }).await.unwrap());
+        assert!(s.count("s1", Counts { denied: 2, ..Counts::default() }).await.unwrap());
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts { held: 3, allowed: 1, denied: 2 }));
+
+        // Stored as three number annotations on the taint Secret, which is still a taint (label,
+        // agent) with no data.
+        let stored = secrets.lock().unwrap().get(&taint_secret_name("s1")).cloned().unwrap();
+        let a = &stored["metadata"]["annotations"];
+        assert_eq!((a["botabot.dev/held"].as_str(), a["botabot.dev/allowed"].as_str()), (Some("3"), Some("1")));
+        assert_eq!(a["botabot.dev/denied"], "2");
+        assert_eq!(a[TAINT_AGENT], "kagent/assistant");
+        assert_eq!(stored["metadata"]["labels"][TAINT_LABEL], "true");
+        assert!(stored.get("data").is_none_or(Value::is_null), "{stored}");
+        assert!(s.is_tainted("s1").await.unwrap());
+
+        // A Secret under that name without the label isn't a taint: no counts, none added.
+        let mut other = stored.clone();
+        other["metadata"]["labels"] = json!({});
+        secrets.lock().unwrap().insert(taint_secret_name("s3"), other);
+        assert_eq!(s.counts("s3").await.unwrap(), None);
+        assert!(!s.count("s3", Counts { held: 1, ..Counts::default() }).await.unwrap());
+
+        // Unreachable: an error, never zeros.
+        let down = KubeStore::new("http://127.0.0.1:9", "mail", token_file.to_str().unwrap(), None).unwrap();
+        assert!(down.counts("s1").await.is_err());
+        assert!(down.count("s1", Counts { held: 1, ..Counts::default() }).await.is_err());
     }
 
     #[tokio::test]

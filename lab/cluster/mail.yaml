@@ -33,7 +33,7 @@
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind
 # (see connectors/*/README.md):
 #   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.2
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.1
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.2 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.2
 #
 # Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
@@ -175,7 +175,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.4.1
+          image: botabot/ms-broker:0.4.2
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
@@ -185,6 +185,9 @@ spec:
             - {name: tools, containerPort: 8084}     # ext_authz, for the tools gateway (Exa, Linear)
           envFrom:
             - secretRef: {name: ms-broker}         # see the header; never committed
+          env:
+            # /link/taint/summary asks kagent here, with the caller's own token, whose conversation it is.
+            - {name: KAGENT_GATEWAY_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
           securityContext:

@@ -18,6 +18,15 @@
 //! D2's batches show there too (an entry per call, each naming its `batch`); `{batch, allow}`
 //! answers every call in one and returns `{"waiting": bool}`: whether the assistant's
 //! `request_approval` call was waiting and so got the answer (then the app sends no message).
+//!
+//! `GET /link/taint/summary?context=<conversation id>` is the Info pane's count of one
+//! conversation's calls held for the person's OK: `{"held", "allowed", "denied", "pending",
+//! "tainted"}` (see [`crate::taint`]). The id is lowercased and must be `[a-z0-9_-]`, at most 128.
+//! Whether it's the caller's is asked of kagent through the `kagent` gateway with the caller's own
+//! token (`get_session`, as meter does): a conversation that isn't theirs, doesn't exist, or can't
+//! be checked is `404 {"error":"not found"}`, the same as meter's. An owned conversation that was
+//! never tainted is all zeros, `tainted: false`. Counts are the conversation's own: a delegated
+//! child's are its own session's, and the broker doesn't sum them (it keeps no parent/child map).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +39,7 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::store::{Link, LinkStore};
@@ -49,6 +58,7 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/mail/unlink", post(unlink::<S>))
         .route("/link/taint/pending", get(taint_pending::<S>))
         .route("/link/taint/confirm", post(taint_confirm::<S>))
+        .route("/link/taint/summary", get(taint_summary::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -328,9 +338,11 @@ async fn taint_confirm<S: LinkStore>(
     let decision = if req.allow { "confirmed" } else { "declined" };
     if let Some(batch) = &req.batch {
         // Someone else's batch is the same 404 as an unknown one.
-        let Some((b, waiting)) = b.taints.answer(&who.oid, batch, req.allow, Instant::now()) else {
+        let Some((batch, waiting, settled)) = b.taints.answer(&who.oid, batch, req.allow, Instant::now()) else {
             return error_json(StatusCode::NOT_FOUND, "no such request waiting for your answer");
         };
+        crate::taint::count(&b, &batch.session, crate::taint::decided(req.allow, settled)).await;
+        let b = batch;
         let tools: Vec<&str> = b.calls.iter().map(|c| c.tool.as_str()).collect();
         let decision = if req.allow { "approval-allowed" } else { "approval-denied" };
         log::info!(
@@ -361,5 +373,101 @@ async fn taint_confirm<S: LinkStore>(
         who.oid,
         crate::taint::log_name(&held.tool)
     );
+    crate::taint::count(&b, &held.session, crate::taint::decided(req.allow, 1)).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The longest conversation id (as meter's).
+const MAX_CONTEXT: usize = 128;
+
+/// A conversation id as kagent gives it, lowercased: `[a-z0-9_-]`, 1 to [`MAX_CONTEXT`].
+fn context_id(raw: &str) -> Option<String> {
+    let id = raw.to_ascii_lowercase();
+    let ok = !id.is_empty()
+        && id.len() <= MAX_CONTEXT
+        && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_');
+    ok.then_some(id)
+}
+
+/// Whether kagent shows conversation `ctx` to the holder of `token` (`get_session` on the `kagent`
+/// gateway's `/mcp`, with that token): kagent shows a person only their own. Any failure is "no".
+async fn shown_to<S: LinkStore>(b: &Broker<S>, token: &str, ctx: &str) -> bool {
+    let Ok(mut auth) = header::HeaderValue::from_str(&format!("Bearer {token}")) else { return false };
+    auth.set_sensitive(true);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_session", "arguments": {"session_id": ctx, "last_turns": 1, "max_bytes": 4096}}});
+    let resp = b
+        .gateway
+        .post(format!("{}/mcp", b.config().kagent_gateway_url.trim_end_matches('/')))
+        .header(header::AUTHORIZATION, auth)
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .json(&body)
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            log::info!("audit context={ctx} decision=summary-owner-check status={}", r.status().as_u16());
+            return false;
+        }
+        Err(e) => {
+            log::warn!("audit context={ctx} decision=summary-owner-check error={}", e.without_url());
+            return false;
+        }
+    };
+    let Ok(data) = crate::identity::read_capped(resp, 256 * 1024).await else { return false };
+    let text = String::from_utf8_lossy(&data);
+    // Plain JSON, or one SSE `data:` line.
+    let json = text.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap_or(text.trim());
+    let Ok(reply) = serde_json::from_str::<Value>(json) else { return false };
+    if reply.get("error").is_some() || reply.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    reply
+        .pointer("/result/structuredContent/session/id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.eq_ignore_ascii_case(ctx))
+}
+
+async fn taint_summary<S: LinkStore>(
+    State(b): State<Arc<Broker<S>>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let who = match person(&b, &headers).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let not_found = || error_json(StatusCode::NOT_FOUND, "not found");
+    let raw = query.as_deref().unwrap_or("");
+    let mut contexts = url::form_urlencoded::parse(raw.as_bytes()).filter(|(k, _)| k == "context").map(|(_, v)| v);
+    // Exactly one context.
+    let ctx = match (contexts.next(), contexts.next()) {
+        (Some(c), None) => context_id(&c),
+        _ => None,
+    };
+    let Some(ctx) = ctx else { return not_found() };
+    // person() found a bearer token; it's the one kagent is asked with.
+    let token = bearer(&headers).unwrap_or_default();
+    if !shown_to(&b, token, &ctx).await {
+        log::info!("audit person={} context={ctx} decision=summary-not-found", who.oid);
+        return not_found();
+    }
+    let counts = match b.store().counts(&ctx).await {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("audit person={} context={ctx} decision=summary-error-store error={e:#}", who.oid);
+            return error_json(
+                StatusCode::BAD_GATEWAY,
+                "couldn't read this conversation's held calls: try again shortly",
+            );
+        }
+    };
+    let pending = b.taints.pending_in(&ctx, &who.oid, Instant::now());
+    let c = counts.unwrap_or_default();
+    axum::Json(json!({
+        "held": c.held, "allowed": c.allowed, "denied": c.denied, "pending": pending, "tainted": counts.is_some(),
+    }))
+    .into_response()
 }

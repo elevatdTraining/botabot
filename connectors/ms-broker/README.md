@@ -68,6 +68,7 @@ agent identity's on-behalf-of token names the person too and is refused with 403
 | `GET /link/m365/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
 | `POST /link/m365/unlink` | 204; deletes the link and the cached token. |
 | `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations and D2 batches (`src/taint.rs`). |
+| `GET /link/taint/summary?context=<conversation id>` | `{"held": n, "allowed": n, "denied": n, "pending": n, "tainted": bool}`: the conversation's calls held for the person's OK (each gate hold, once, and each call on a new `request_approval` card), what they decided, and how many wait now. Counts live as number annotations (`botabot.dev/held`, `/allowed`, `/denied`) on the session's taint Secret, so they survive restarts; `pending` is the calls waiting in memory. Ownership: kagent's `get_session` through `KAGENT_GATEWAY_URL` with the caller's own token. Not theirs, unknown, or not an id (`[a-z0-9_-]`, lowercased, at most 128): `404 {"error":"not found"}`, as meter answers. Owned and never tainted: zeros, `tainted: false`. A delegated child's counts are its own conversation's; nothing is summed. |
 | `GET /healthz` | 204 |
 
 On `:8081` and `:8082`, any method and path (the gateway forwards only `Authorization`):
@@ -106,6 +107,7 @@ together: the broker refuses to start with any of them missing or blank.
 | Variable | |
 |---|---|
 | `KAGENT_URL` | default `http://kagent-controller.kagent.svc.cluster.local:8083` |
+| `KAGENT_GATEWAY_URL` | the `kagent` gateway, where `/link/taint/summary` asks whether a conversation is the caller's; default `http://kagent.agentgateway-system.svc.cluster.local:8083` |
 | `KAGENT_TOKEN_FILE` | the broker's kagent credential (audience `kagent-invocation`), default `/var/run/secrets/kagent/token`; reread on each use |
 | `ENTRA_ISSUER`, `ENTRA_JWKS_URI`, `ENTRA_AUDIENCE` | the Botabot sign-in (as git-broker); the person's blueprint token has the same issuer |
 | `TENANT_ID` | the tenant, for the authorize and token endpoints (required) |
@@ -143,4 +145,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.2 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.2

@@ -1240,6 +1240,26 @@ holds_left() {
   else echo "$left left ($holds_cleared)"; fi
 }
 host taint_holds_cleared  "no held call of this run left"        holds_left
+# The Info pane's held-call counts (GET /link/taint/summary through the kagent gateway): the
+# delegation probe's conversation, tainted, every hold of it settled above (its search allowed,
+# its card allowed, the rest declined), so the counts add up and nothing waits. A random id gets
+# meter's 404 body; no token is refused at the gateway. (Another person's conversation answering
+# like a random id is proven in ms-broker's tests, summary_is_owner_checked.)
+summary_answer() { printf 'Authorization: Bearer %s\n' "$1" | curl -s -m 15 -w ' %{http_code}' -H @- "${KAGENT%/}/link/taint/summary?context=$2" 2>/dev/null || true; }
+summary_random=$(summary_answer "$person_token" "$(uuidgen | tr 'A-Z' 'a-z')")
+taint_summary_owner() {
+  local r none
+  [[ -n $person_token ]] || { echo "no person token from az"; return 1; }
+  [[ -n $deleg_session ]] || { echo "no delegation probe session"; return 1; }
+  r=$(d1 GET "/link/taint/summary?context=$deleg_session")
+  jq -e '.tainted == true and .held >= 4 and .allowed >= 2 and .denied >= 2 and .pending == 0 and .held == .allowed + .denied' \
+    <<<"$r" >/dev/null 2>&1 || { echo "got ${r:0:120}"; return 1; }
+  [[ $summary_random == '{"error":"not found"} 404' ]] || { echo "random id: ${summary_random:0:80}"; return 1; }
+  none=$(curl -s -m 15 -o /dev/null -w '%{http_code}' "${KAGENT%/}/link/taint/summary?context=$deleg_session" 2>/dev/null || true)
+  [[ $none == 401 || $none == 403 ]] || { echo "no token: $none (want 401)"; return 1; }
+  echo "ok $(jq -c . <<<"$r"); random id 404; no token $none"
+}
+host taint_summary_owner  "held-call counts: yours, add up"      taint_summary_owner
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi

@@ -30,6 +30,13 @@
 //! A taint lasts as long as its session: [`sweep`] (hourly) removes the records of sessions kagent
 //! no longer lists.
 //!
+//! Each taint record also counts the session's calls held for the person's OK and what they
+//! decided ([`crate::store::Counts`]; [`count`]): a call held by the gate (once, however often it's
+//! tried while held) or listed on a new `request_approval` card is `held`; the person's Allow or
+//! Deny of it is `allowed` or `denied` (a held call settled with a card that lists it too counts
+//! with the card's answer). The person reads them with `GET /link/taint/summary`
+//! ([`crate::link`]), with `pending` from the calls still waiting here.
+//!
 //! Held calls, batches and approvals live in memory for 24 hours: a restart drops them, and the assistant's
 //! next try holds the call again. Audit lines name the session, person, tool and decision; never
 //! the arguments, the summary or a token.
@@ -51,7 +58,7 @@ use sha2::{Digest, Sha256};
 
 use crate::authz::NO_ACTOR;
 use crate::identity::{IdentityError, Owner};
-use crate::store::LinkStore;
+use crate::store::{Counts, LinkStore};
 use crate::{Broker, bearer, error_json};
 
 /// The tools whose arguments leave the person's control (MCP tool names, exact).
@@ -181,6 +188,8 @@ pub struct Taints {
     state: Mutex<Book>,
     /// Woken whenever a batch is answered.
     answered: tokio::sync::Notify,
+    /// Held while counts are written: one read-add-write at a time.
+    counting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -235,12 +244,13 @@ impl Taints {
         self.tainted.lock().unwrap().contains(session)
     }
 
-    /// Holds a call for `person` to confirm, unless the same call is already held.
-    pub(crate) fn hold(&self, session: &str, person: &str, call: &Call, now: Instant) {
+    /// Holds a call for `person` to confirm, unless the same call is already held. Whether it was
+    /// held now (and so is counted).
+    pub(crate) fn hold(&self, session: &str, person: &str, call: &Call, now: Instant) -> bool {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
         if st.held.values().any(|h| h.fingerprint == call.fingerprint) {
-            return;
+            return false;
         }
         let id = hex::encode(random(16));
         st.held.insert(
@@ -259,6 +269,22 @@ impl Taints {
                 until: now + PENDING_TTL,
             },
         );
+        true
+    }
+
+    /// How many of `person`'s calls in `session` wait for their answer now: held calls and the
+    /// calls of unanswered batches.
+    pub(crate) fn pending_in(&self, session: &str, person: &str, now: Instant) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        let held = st.held.values().filter(|h| h.session == session && h.person == person).count();
+        let asked: usize = st
+            .batches
+            .values()
+            .filter(|b| b.session == session && b.person == person && b.answer.is_none())
+            .map(|b| b.calls.len())
+            .sum();
+        (held + asked) as u64
     }
 
     /// Spends one approval for each of `calls` if every one has one; otherwise spends none.
@@ -332,8 +358,9 @@ impl Taints {
     }
 
     /// Holds `calls` as one batch for `person`, or finds the unanswered batch of this session that
-    /// lists the same calls. Returns its id, or `None` when the session already has
-    /// [`MAX_OPEN_BATCHES`] unanswered. Repeated calls in `calls` count once.
+    /// lists the same calls. Returns its id and how many calls were held now (0 for the batch
+    /// found), or `None` when the session already has [`MAX_OPEN_BATCHES`] unanswered. Repeated
+    /// calls in `calls` count once.
     pub(crate) fn ask(
         &self,
         session: &str,
@@ -341,7 +368,7 @@ impl Taints {
         mut calls: Vec<Call>,
         reason: &str,
         now: Instant,
-    ) -> Option<String> {
+    ) -> Option<(String, u64)> {
         let mut seen = HashSet::new();
         calls.retain(|c| seen.insert(c.fingerprint.clone()));
         let mut st = self.state.lock().unwrap();
@@ -362,21 +389,22 @@ impl Taints {
             .values()
             .find(|b| b.answer.is_none() && b.session == session && b.person == person && b.key() == batch.key())
         {
-            return Some(same.id.clone());
+            return Some((same.id.clone(), 0));
         }
         let open = st.batches.values().filter(|b| b.answer.is_none() && b.session == session).count();
         if open >= MAX_OPEN_BATCHES {
             return None;
         }
-        let id = batch.id.clone();
+        let (id, n) = (batch.id.clone(), batch.calls.len() as u64);
         st.batches.insert(id.clone(), batch);
-        Some(id)
+        Some((id, n))
     }
 
     /// Answers `person`'s unanswered batch `id`: allowed, each of its calls passes once. Returns
-    /// the batch and whether a `request_approval` call was waiting for the answer (and so got it).
+    /// the batch, whether a `request_approval` call was waiting for the answer (and so got it), and
+    /// how many calls were settled (the batch's, and held copies of them, which go with it).
     /// `None` when there's no such batch for this person (someone else's included).
-    pub(crate) fn answer(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<(Batch, bool)> {
+    pub(crate) fn answer(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<(Batch, bool, u64)> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
         let b = st.batches.get_mut(id).filter(|b| b.person == person && b.answer.is_none())?;
@@ -384,7 +412,9 @@ impl Taints {
         let (batch, waiting) = (b.clone(), b.waiters > 0);
         // The same calls held by the gate are answered with the batch: no second card.
         let listed: HashSet<&str> = batch.calls.iter().map(|c| c.fingerprint.as_str()).collect();
+        let before = st.held.len();
         st.held.retain(|_, h| !listed.contains(h.fingerprint.as_str()));
+        let settled = (batch.calls.len() + before - st.held.len()) as u64;
         if allow {
             for c in &batch.calls {
                 st.approved.insert(c.fingerprint.clone(), now + PENDING_TTL);
@@ -392,7 +422,7 @@ impl Taints {
         }
         drop(st);
         self.answered.notify_waiters();
-        Some((batch, waiting))
+        Some((batch, waiting, settled))
     }
 
     /// Batch `id` of `session`'s state, waiting up to `wait` for the person's answer. `None` when
@@ -754,6 +784,30 @@ pub(crate) fn log_name(tool: &str) -> &str {
     }
 }
 
+/// Adds `add` to `session`'s counts in the store. A failure is logged, never the caller's: the
+/// decision it counts stands.
+pub(crate) async fn count<S: LinkStore>(b: &Broker<S>, session: &str, add: Counts) {
+    if add.is_zero() {
+        return;
+    }
+    let _one = b.taints.counting.lock().await;
+    match b.store().count(session, add).await {
+        Ok(true) => {}
+        Ok(false) => log::warn!("audit session={} decision=count-skipped-no-taint-record", session.escape_default()),
+        Err(e) => log::error!("audit session={} decision=count-failed error={e:#}", session.escape_default()),
+    }
+}
+
+/// `n` calls held now.
+pub(crate) fn held(n: u64) -> Counts {
+    Counts { held: n, ..Counts::default() }
+}
+
+/// `n` calls the person allowed (or denied).
+pub(crate) fn decided(allow: bool, n: u64) -> Counts {
+    if allow { Counts { allowed: n, ..Counts::default() } } else { Counts { denied: n, ..Counts::default() } }
+}
+
 fn audit(session: &str, person: &str, tool: &str, decision: &str) {
     log::info!("audit session={session} person={person} tool={tool} decision={decision}");
 }
@@ -935,16 +989,18 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             let calls = [call];
             let now = Instant::now();
             if calls[0].refused.is_some() {
-                b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+                let new = b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
                 audit(&owner.session, &owner.creator, kind, "held-refused");
+                count(&b, &owner.session, held(new.into())).await;
                 return deny(&calls[0].message());
             }
             if b.taints.take_approvals(&calls, now).is_empty() {
                 audit(&owner.session, &owner.creator, kind, "allow-confirmed");
                 return allow();
             }
-            b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+            let new = b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
             audit(&owner.session, &owner.creator, kind, "held");
+            count(&b, &owner.session, held(new.into())).await;
             deny(&calls[0].message())
         }
         Err(e) => {
@@ -1055,7 +1111,7 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
                     c.tool
                 ));
             }
-            let Some(id) = b.taints.ask(session, &person, calls, &req.reason, Instant::now()) else {
+            let Some((id, new)) = b.taints.ask(session, &person, calls, &req.reason, Instant::now()) else {
                 audit(session, &person, &tools, "approval-refused-too-many");
                 return error_json(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1065,6 +1121,7 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
                 );
             };
             log::info!("audit session={session} person={person} tool={tools} batch={id} decision=approval-asked");
+            count(&b, session, held(new)).await;
             axum::Json(json!({ "id": id })).into_response()
         }
         Err(e) => {
@@ -1174,10 +1231,12 @@ async fn tools_check<S: LinkStore>(
     // Calls the person could never allow are held for them to see, and refused.
     let refused: Vec<&Call> = calls.iter().filter(|c| c.refused.is_some()).collect();
     if let Some(first) = refused.first() {
+        let mut new = 0;
         for c in &refused {
-            b.taints.hold(session, person, c, now);
+            new += u64::from(b.taints.hold(session, person, c, now));
             audit(session, person, log_name(&c.tool), "held-refused");
         }
+        count(&b, session, held(new)).await;
         return error_json(StatusCode::FORBIDDEN, &first.message());
     }
     let missing = b.taints.take_approvals(&calls, now);
@@ -1185,10 +1244,12 @@ async fn tools_check<S: LinkStore>(
         audit(session, person, &tools, "allow-confirmed");
         return StatusCode::OK.into_response();
     };
+    let mut new = 0;
     for c in &missing {
-        b.taints.hold(session, person, c, now);
+        new += u64::from(b.taints.hold(session, person, c, now));
         audit(session, person, log_name(&c.tool), "held");
     }
+    count(&b, session, held(new)).await;
     error_json(StatusCode::FORBIDDEN, &first.message())
 }
 
@@ -1200,15 +1261,16 @@ mod tests {
     fn a_batch_lists_each_call_once() {
         let t = Taints::default();
         let now = Instant::now();
-        let id = t
+        let (id, n) = t
             .ask("s", "oid-a", vec![call(json!({"q": 1})), call(json!({"q": 1})), call(json!({"q": 2}))], "r", now)
             .unwrap();
+        assert_eq!(n, 2);
         let mine = t.held_for("oid-a", now);
         assert_eq!(mine.len(), 2);
         assert!(mine.iter().all(|v| v.batch.as_deref() == Some(id.as_str())));
         assert!(t.held_for("oid-b", now).is_empty());
         assert!(t.answer("oid-b", &id, true, now).is_none());
-        let (b, waiting) = t.answer("oid-a", &id, true, now).unwrap();
+        let (b, waiting, _) = t.answer("oid-a", &id, true, now).unwrap();
         assert_eq!((b.calls.len(), waiting), (2, false));
         assert!(t.take_approvals(&[call(json!({"q": 1}))], now).is_empty());
         assert!(t.take_approvals(&[call(json!({"q": 2}))], now).is_empty());
