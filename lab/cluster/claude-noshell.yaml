@@ -1,19 +1,21 @@
-# A Claude Code harness with no shell and no file writes, for agents that only need their MCP
-# tools: kagent's own Claude runtime plus Claude Code managed settings that deny Bash (and the
-# tools that read, watch or stop a background shell or task), PowerShell, REPL, Workflow, Write,
-# Edit, MultiEdit, NotebookEdit, WebSearch and WebFetch, and let an MCP tool call run 330 s
-# (lab/harness-noshell/). Nothing is added to the stock image (no Python, curl or jq). Used by the
-# `mail` agent (mail.yaml); the probes, coder and assistant stay on `claude-locked`. Same Substrate
-# placement and snapshots as `claude-default`. The isolation proof's mail_no_shell check reads this image's managed settings
-# and asks the live mail agent to run a command (lab/isolation.sh).
+# A Claude Code harness with no built-in tools, for agents that only need their MCP tools:
+# kagent's own Claude runtime, nothing added (no Python, curl or jq), plus Claude Code managed
+# settings (lab/harness-noshell/): calls no managed allow rule covers are refused (dontAsk, bypass
+# off; the only allow rules are the mail agent's three tools), every built-in tool (shells, file
+# reads and writes, subagents, skills, the web, schedules) is denied and so never offered to the
+# model, only the `mail` and `kagent_hitl` MCP servers load, no hooks run, and an MCP tool call
+# may run 330 s. Used by the `mail` agent (mail.yaml); the probes, coder and assistant stay on
+# `claude-locked`. Same Substrate placement and snapshots as `claude-default`. The isolation
+# proof's mail_no_shell check reads this image's managed settings, the tools the live mail session
+# offered the model, and the image atelet ran for it (lab/isolation.sh).
 #
 # Image: kagent wants a digest, and Substrate's atelet pulls from a registry itself (a `kind load`ed
 # image isn't seen), so it's built on the VM and pushed to the lab registry on the kind network
 # (`kind-registry`, a registry:2 container at the fixed address 172.18.0.250; see
 # lab/cluster/README.md). A private-range address makes atelet pull over plain HTTP; a name like
 # kind-registry:5000 makes it try HTTPS and fail:
-#   docker build -t localhost:5001/botabot/claude-noshell:0.1 lab/harness-noshell
-#   docker push localhost:5001/botabot/claude-noshell:0.1   # prints the digest to use below
+#   docker build -t localhost:5001/botabot/claude-noshell:0.2 lab/harness-noshell
+#   docker push localhost:5001/botabot/claude-noshell:0.2   # prints the digest to use below
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -22,7 +24,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-noshell@sha256:ffb5a19089a5802799bd677e2d19fa0b7b31204c129cf71c363eebf3e20fd0f2
+    image: 172.18.0.250:5000/botabot/claude-noshell@sha256:23eeea9a2ff73c5f95300c0d5c138a2c08f070fd94b76b8ae2e424056a7c8e3d
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 )
 
 // Anthropic's own request limit is 32 MB; agentgateway refuses anything over forwardBody.maxSize.
@@ -27,6 +28,11 @@ func handler() http.Handler {
 			status, msg = Check(r.URL.Path, r.Header.Get("Content-Encoding"), body)
 		}
 		if status == http.StatusOK {
+			if r.URL.Path == "/v1/messages" {
+				if names := MailToolNames(body); names != nil {
+					slog.Info("mail tools offered", "tools", strings.Join(names, ","), "client", r.Header.Get("X-Forwarded-For"))
+				}
+			}
 			w.WriteHeader(http.StatusOK)
 			return
 		}

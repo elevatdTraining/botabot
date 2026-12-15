@@ -9,7 +9,7 @@
 # llm-guard is down, or a body is too big to check, the request is refused.
 #
 # Source: lab/llm-guard/. Image built on the VM and loaded into kind (an ordinary pod, so
-# `kind load` works):  docker build -t botabot/llm-guard:0.3 lab/llm-guard && kind load docker-image --name botabot-lab botabot/llm-guard:0.3
+# `kind load` works):  docker build -t botabot/llm-guard:0.4 lab/llm-guard && kind load docker-image --name botabot-lab botabot/llm-guard:0.4
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -37,7 +37,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: guard
-          image: botabot/llm-guard:0.3
+          image: botabot/llm-guard:0.4
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}

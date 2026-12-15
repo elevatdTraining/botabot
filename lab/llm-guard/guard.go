@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -94,4 +95,30 @@ func Check(path, contentEncoding string, body []byte) (int, string) {
 		return 403, fmt.Sprintf("refused: server-side tools are not allowed through this gateway: %s", strings.Join(types, ", "))
 	}
 	return 200, ""
+}
+
+// MailToolNames returns every tool name a request offers the model, sorted, when it offers one of
+// the mail tools (mcp__mail__…); otherwise nil. Only the mail agents (kagent/mail, kagent/mail-probe)
+// have those, so the log line it feeds shows exactly which tools a live mail session exposed
+// (lab/isolation.sh, mail_no_shell). Names only: never a description, schema or message.
+func MailToolNames(body []byte) []string {
+	var req struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return nil
+	}
+	names := make([]string, 0, len(req.Tools))
+	mail := false
+	for _, t := range req.Tools {
+		names = append(names, t.Name)
+		mail = mail || strings.HasPrefix(t.Name, "mcp__mail__")
+	}
+	if !mail {
+		return nil
+	}
+	sort.Strings(names)
+	return names
 }

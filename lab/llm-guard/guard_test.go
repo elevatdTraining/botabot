@@ -91,3 +91,19 @@ func TestCheckFailsClosed(t *testing.T) {
 		t.Fatalf("encoded body: got %d, want 400", status)
 	}
 }
+
+func TestMailToolNames(t *testing.T) {
+	cases := []struct {
+		name, body, want string
+	}{
+		{"mail tools, sorted", `{"tools":[{"name":"mcp__mail__list_messages"},{"name":"Bash"},{"name":"mcp__mail__get_message"}]}`, "Bash,mcp__mail__get_message,mcp__mail__list_messages"},
+		{"no mail tool", `{"tools":[{"name":"Bash"},{"name":"mcp__exa__web_search_exa"}]}`, ""},
+		{"no tools", `{"model":"m"}`, ""},
+		{"not json", `{`, ""},
+	}
+	for _, c := range cases {
+		if got := strings.Join(MailToolNames([]byte(c.body)), ","); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}

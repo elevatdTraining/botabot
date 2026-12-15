@@ -1,8 +1,9 @@
 # kagent's Claude Code runtime, locked down for Botabot (lab/cluster/claude-locked.yaml):
 #
 # - Claude Code managed settings deny WebSearch and WebFetch. Managed settings are the top tier:
-#   nothing in a session can override them, so web search can only happen through the Exa tools
-#   the gateway provides, never on Anthropic's side.
+#   a deny there can't be lifted by any other settings source (kagent's own --settings included),
+#   so web search can only happen through the Exa tools the gateway provides, never on
+#   Anthropic's side.
 # - MCP tool calls may run 330 s (MCP_TOOL_TIMEOUT, in the managed settings' env and the image's):
 #   Claude Code otherwise drops a tool call at 60 s, and ask_agent waits up to 300 s for a
 #   delegate's turn (DELEGATE_TIMEOUT_SECS, delegate.yaml).
