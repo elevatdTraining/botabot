@@ -25,6 +25,8 @@ const TABLE_ROWS: usize = 200;
 const AXIS_TEXT: usize = 14;
 /// How many x labels a line or area chart prints along its axis.
 const X_TICKS: usize = 6;
+/// Most categories a bar chart writes under its bars.
+const BAR_LABELS: usize = 12;
 
 /// Whether a tool is `show_chart`, whatever MCP server prefix it carries
 /// (`mcp__charts__show_chart`, `charts_show_chart`).
@@ -62,13 +64,15 @@ pub struct Fmt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plot {
-    /// Line or area: one row per x across every series, the y range pinned (never empty).
-    Lines { area: bool, rows: Vec<Row>, domain: (f64, f64) },
-    /// Bars grouped by category, one per series that has the category.
-    Bars { categories: Vec<XLabel>, bars: Vec<Bar> },
+    /// Line or area: one row per x every series has, the y range pinned (never empty).
+    Lines { area: bool, rows: Arc<Vec<Row>>, domain: (f64, f64) },
+    /// Bars grouped by category, one per series that has the category; `labeled` says which
+    /// categories are written on the axis (at most [`BAR_LABELS`]).
+    Bars { categories: Arc<Vec<XLabel>>, bars: Arc<Vec<Bar>>, labeled: Arc<Vec<bool>> },
     /// One candlestick chart per series.
     Candles(Vec<CandleSeries>),
-    Pie { slices: Vec<Slice>, total: f64 },
+    /// `fractions`: percent values that add up to 100%, so a slice's value is its share.
+    Pie { slices: Arc<Vec<Slice>>, fractions: bool },
 }
 
 /// An x value as the chart shows it: short on the axis, whole in the tooltip.
@@ -78,14 +82,11 @@ pub struct XLabel {
     pub full: SharedString,
 }
 
-/// One x of a line or area chart.
+/// One x of a line or area chart: every series' value there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub x: XLabel,
-    /// Each series' value here; None where a series has no point at this x.
-    pub values: Vec<Option<f64>>,
-    /// What's drawn: the value, or between a series' neighbours where it has none.
-    pub drawn: Vec<f64>,
+    pub values: Vec<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,13 +94,16 @@ pub struct Bar {
     pub category: usize,
     pub series: usize,
     pub value: f64,
+    /// An empty band between two groups of bars (several series); it reads as the group before.
+    pub spacer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CandleSeries {
     pub name: String,
-    pub candles: Vec<Candle>,
-    /// Every value the same: no range for candles to stand in, so it's drawn as a level line.
+    pub candles: Arc<Vec<Candle>>,
+    /// High equals low in every candle: no candle has a body or a wick, so the closes are drawn
+    /// as a line instead.
     pub flat: bool,
 }
 
@@ -116,6 +120,10 @@ pub struct Candle {
 pub struct Slice {
     pub name: SharedString,
     pub value: f64,
+    /// What's drawn: the value over the largest one, so any finite values fit an f32.
+    pub weight: f32,
+    /// The slice's share of the whole, 0 to 1.
+    pub share: f64,
 }
 
 /// A chart that can't be drawn: what's wrong, and the values the call carried.
@@ -209,40 +217,58 @@ fn layout(chart: &Chart) -> Result<Drawn, String> {
     let fmt = Fmt { format: chart.y.format, unit: chart.y.unit.clone() };
     let years = distinct_years(chart);
     let x_label = |x: &XValue| label_x(x, chart.x.kind, years > 1);
+    let mut shared_note: Option<&str> = None;
     let plot = match chart.chart_type {
         ChartType::Line | ChartType::Area => {
             let area = chart.chart_type == ChartType::Area;
             let (xs, keys) = union_x(chart);
-            let mut rows: Vec<Row> = xs.iter().map(|x| Row { x: x_label(x), values: vec![None; chart.series.len()], drawn: Vec::new() }).collect();
+            let mut grid: Vec<Vec<Option<f64>>> = vec![vec![None; chart.series.len()]; xs.len()];
             for (si, s) in chart.series.iter().enumerate() {
                 for p in &s.points {
-                    rows[keys[&x_key(p.x())]].values[si] = p.y();
+                    grid[keys[&x_key(p.x())]][si] = p.y();
                 }
             }
-            for si in 0..chart.series.len() {
-                let column: Vec<Option<f64>> = rows.iter().map(|r| r.values[si]).collect();
-                let drawn = fill_gaps(&column).ok_or_else(|| {
-                    "the series don't cover the same range of x, so they can't share one axis".to_owned()
-                })?;
-                for (r, v) in rows.iter_mut().zip(drawn) {
-                    r.drawn.push(v);
-                }
+            // Only the x values every series has: a weekend one series trades and another
+            // doesn't, or a series that starts later, would leave a line with nothing under it.
+            let rows: Vec<Row> = xs
+                .iter()
+                .zip(grid)
+                .filter_map(|(x, values)| values.into_iter().collect::<Option<Vec<f64>>>().map(|values| Row { x: x_label(x), values }))
+                .collect();
+            let dropped = rows.len() < xs.len();
+            if rows.is_empty() || (dropped && rows.len() < 2) {
+                return Err("the series share fewer than 2 x values, so they can't share one axis".into());
             }
-            let domain = y_domain(rows.iter().flat_map(|r| r.drawn.iter().copied()), area)?;
-            Plot::Lines { area, rows, domain }
+            if dropped {
+                shared_note = Some(if chart.x.kind == XKind::Date { "showing dates all series share" } else { "showing x values all series share" });
+            }
+            let domain = y_domain(rows.iter().flat_map(|r| r.values.iter().copied()), area)?;
+            Plot::Lines { area, rows: Arc::new(rows), domain }
         }
         ChartType::Bar => {
             let (xs, keys) = union_x(chart);
-            let categories = xs.iter().map(x_label).collect();
+            let categories: Vec<XLabel> = xs.iter().map(x_label).collect();
             let mut bars = Vec::new();
             for (si, s) in chart.series.iter().enumerate() {
                 for p in &s.points {
-                    bars.push(Bar { category: keys[&x_key(p.x())], series: si, value: p.y().unwrap_or_default() });
+                    bars.push(Bar { category: keys[&x_key(p.x())], series: si, value: p.y().unwrap_or_default(), spacer: false });
                 }
             }
-            // Grouped by category (in the order given), then series.
+            // Grouped by category (in the order given), then series; with several series an
+            // empty band between groups keeps them apart.
             bars.sort_by_key(|b| (b.category, b.series));
-            Plot::Bars { categories, bars }
+            if chart.series.len() > 1 {
+                let mut spaced = Vec::with_capacity(bars.len() + categories.len());
+                for b in bars {
+                    if let Some(prev) = spaced.last().map(|p: &Bar| p.category).filter(|&c| c != b.category) {
+                        spaced.push(Bar { category: prev, series: 0, value: 0.0, spacer: true });
+                    }
+                    spaced.push(b);
+                }
+                bars = spaced;
+            }
+            let labeled = thin_labels(categories.len(), BAR_LABELS);
+            Plot::Bars { categories: Arc::new(categories), bars: Arc::new(bars), labeled: Arc::new(labeled) }
         }
         ChartType::Candlestick => Plot::Candles(
             chart
@@ -259,19 +285,31 @@ fn layout(chart: &Chart) -> Result<Drawn, String> {
                             Point::Xy { .. } => None,
                         })
                         .collect();
-                    let flat = candles.iter().all(|c| c.high == c.low && candles.first().is_some_and(|f| f.high == c.high));
-                    CandleSeries { name: s.name.clone(), candles, flat }
+                    let flat = candles.iter().all(|c| c.high == c.low);
+                    CandleSeries { name: s.name.clone(), candles: Arc::new(candles), flat }
                 })
                 .collect(),
         ),
         ChartType::Pie => {
-            let slices: Vec<Slice> = chart.series[0]
-                .points
+            let points = &chart.series[0].points;
+            let values: Vec<f64> = points.iter().map(|p| p.y().unwrap_or_default().max(0.0)).collect();
+            // Over the largest value: shares stay right even when the sum itself overflows.
+            let max = values.iter().copied().fold(0.0, f64::max);
+            let scaled: Vec<f64> = values.iter().map(|v| if max > 0.0 { v / max } else { 0.0 }).collect();
+            let sum: f64 = scaled.iter().sum();
+            let slices: Vec<Slice> = points
                 .iter()
-                .map(|p| Slice { name: x_label(p.x()).full, value: p.y().unwrap_or_default() })
+                .zip(values.iter().zip(&scaled))
+                .map(|(p, (&value, &w))| Slice {
+                    name: x_label(p.x()).full,
+                    value,
+                    weight: w as f32,
+                    share: if sum > 0.0 { w / sum } else { 0.0 },
+                })
                 .collect();
-            let total = slices.iter().map(|s| s.value).sum();
-            Plot::Pie { slices, total }
+            let total: f64 = values.iter().sum();
+            let fractions = chart.y.format == YFormat::Percent && (total - 1.0).abs() < 0.005;
+            Plot::Pie { slices: Arc::new(slices), fractions }
         }
     };
     let y_label = match (&chart.y.label, &chart.y.unit) {
@@ -282,7 +320,11 @@ fn layout(chart: &Chart) -> Result<Drawn, String> {
     };
     Ok(Drawn {
         title: chart.title.clone(),
-        subtitle: chart.subtitle.clone(),
+        subtitle: match (&chart.subtitle, shared_note) {
+            (Some(s), Some(note)) => Some(format!("{s} · {note}")),
+            (None, Some(note)) => Some(format!("{}{}", note[..1].to_uppercase(), &note[1..])),
+            (s, None) => s.clone(),
+        },
         x_label: chart.x.label.clone(),
         y_label,
         fmt,
@@ -334,27 +376,10 @@ fn num(x: &XValue) -> f64 {
     }
 }
 
-/// A series' values with its gaps drawn straight between its neighbours. None when it starts
-/// late or ends early: a line can't be drawn where the series has no data at all.
-fn fill_gaps(column: &[Option<f64>]) -> Option<Vec<f64>> {
-    column.first()?.as_ref()?;
-    column.last()?.as_ref()?;
-    let mut out = Vec::with_capacity(column.len());
-    let mut prev = 0;
-    for (i, v) in column.iter().enumerate() {
-        match v {
-            Some(v) => {
-                out.push(*v);
-                prev = i;
-            }
-            None => {
-                let next = (i..column.len()).find(|&j| column[j].is_some())?;
-                let (a, b) = (column[prev]?, column[next]?);
-                out.push(a + (b - a) * (i - prev) as f64 / (next - prev) as f64);
-            }
-        }
-    }
-    Some(out)
+/// Which of `n` categories get a label, at most `max`, evenly: every k-th from the first.
+pub fn thin_labels(n: usize, max: usize) -> Vec<bool> {
+    let stride = n.div_ceil(max.max(1)).max(1);
+    (0..n).map(|i| i % stride == 0).collect()
 }
 
 /// The y range a line or area chart is pinned to: the data's, a little wider, from zero for
@@ -548,16 +573,13 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
             let n = rows.len();
             let step_size = (domain.1 - domain.0) / 4.0;
             let (fmt_tick, fmt_tip) = (d.fmt.clone(), d.fmt.clone());
-            let rows_x = rows.iter().map(|r| r.x.clone()).collect::<Vec<_>>();
-            let (xs, titles) = (Arc::new(rows_x), Arc::new(rows.iter().map(|r| r.x.full.clone()).collect::<Vec<_>>()));
-            let drawn_values: Arc<Vec<Vec<f64>>> = Arc::new(rows.iter().map(|r| r.drawn.clone()).collect());
-            let present: Arc<Vec<Vec<bool>>> = Arc::new(rows.iter().map(|r| r.values.iter().map(Option::is_some).collect()).collect());
+            let (r_x, r_title) = (rows.clone(), rows.clone());
             if !area && d.series.len() == 1 {
-                let (xs, vals, titles) = (xs.clone(), drawn_values.clone(), titles.clone());
+                let r_y = rows.clone();
                 let mut chart = LineChart::new(0..n)
                     .id(chart_id)
-                    .x(move |i: &usize| xs[*i].axis.clone())
-                    .y(move |i: &usize| vals[*i][0])
+                    .x(move |i: &usize| r_x[*i].x.axis.clone())
+                    .y(move |i: &usize| r_y[*i].values[0])
                     .y_domain(domain.0, domain.1)
                     .y_axis(true)
                     .y_tick_format(move |v| fmt_tick.tick(v, step_size))
@@ -565,7 +587,7 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
                     .stroke(colors[0])
                     .linear()
                     .name(SharedString::from(d.series[0].clone()))
-                    .tooltip_title(move |i: &usize| titles[*i].clone())
+                    .tooltip_title(move |i: &usize| r_title[*i].x.full.clone())
                     .tooltip_value(move |_, v| fmt_tip.exact(v).into());
                 if n <= 40 {
                     chart = chart.dot();
@@ -575,22 +597,19 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
                 }
                 plot_box().child(chart).into_any_element()
             } else {
-                let (xs_c, titles) = (xs.clone(), titles.clone());
                 let mut chart = AreaChart::new(0..n)
                     .id(chart_id)
-                    .x(move |i: &usize| xs_c[*i].axis.clone())
+                    .x(move |i: &usize| r_x[*i].x.axis.clone())
                     .y_domain(domain.0, domain.1)
                     .y_axis(true)
                     .y_tick_format(move |v| fmt_tick.tick(v, step_size))
                     .x_tick_count(n.clamp(1, X_TICKS))
-                    .tooltip_title(move |i: &usize| titles[*i].clone())
-                    .tooltip_value(move |i: &usize, s, v| {
-                        if present[*i].get(s).copied().unwrap_or(false) { fmt_tip.exact(v).into() } else { "no value".into() }
-                    });
+                    .tooltip_title(move |i: &usize| r_title[*i].x.full.clone())
+                    .tooltip_value(move |_, _, v| fmt_tip.exact(v).into());
                 for (s, name) in d.series.iter().enumerate() {
-                    let vals = drawn_values.clone();
+                    let r_y = rows.clone();
                     let fill: Hsla = if *area { Hsla { a: 0.18, ..colors[s] } } else { Hsla { a: 0.0, ..colors[s] } };
-                    chart = chart.y(move |i: &usize| vals[*i][s]).stroke(colors[s]).fill(fill).name(SharedString::from(name.clone())).linear();
+                    chart = chart.y(move |i: &usize| r_y[*i].values[s]).stroke(colors[s]).fill(fill).name(SharedString::from(name.clone())).linear();
                 }
                 if domain.0 < 0.0 && domain.1 > 0.0 {
                     chart = chart.reference_line(0.0);
@@ -598,39 +617,57 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
                 plot_box().child(chart).into_any_element()
             }
         }
-        Plot::Bars { categories, bars } => {
-            let bars = Arc::new(bars.clone());
-            let cats = Arc::new(categories.clone());
+        Plot::Bars { categories, bars, labeled } => {
             let names = Arc::new(d.series.clone());
-            let groups = d.series.len();
+            let middle = (d.series.len().max(1) - 1) / 2;
             let (lo, hi) = bars.iter().fold((0.0f64, 0.0f64), |(lo, hi), b| (lo.min(b.value), hi.max(b.value)));
             let step_size = (hi - lo) / 4.0;
             let (fmt_tick, fmt_tip) = (d.fmt.clone(), d.fmt.clone());
-            let (b1, b2, b3, b4, c1, c2) = (bars.clone(), bars.clone(), bars.clone(), bars.clone(), cats.clone(), cats.clone());
-            let colors_fill = colors.clone();
+            let (b_band, b_value, b_fill, b_tip) = (bars.clone(), bars.clone(), bars.clone(), bars.clone());
+            let (c_band, c_tip, labeled) = (categories.clone(), categories.clone(), labeled.clone());
+            let (colors_fill, colors_tip) = (colors.clone(), colors.clone());
             let chart = BarChart::new(0..bars.len())
                 .id(chart_id)
                 .band(move |i: &usize| {
-                    let b = &b1[*i];
-                    // One band per bar; the category is written under its group's middle bar.
-                    let label = if b.series == (groups - 1) / 2 || !several { c1[b.category].axis.clone() } else { SharedString::default() };
-                    BandKey { bar: *i, label }
+                    let b = &b_band[*i];
+                    // One band per bar; a category is written under its group's middle bar, and
+                    // only every few categories when there are many.
+                    let shown = !b.spacer && b.series == middle && labeled[b.category];
+                    BandKey { bar: *i, label: if shown { c_band[b.category].axis.clone() } else { SharedString::default() } }
                 })
-                .value(move |i: &usize| b2[*i].value)
-                .fill(move |i: &usize, _, _, _| colors_fill[b3[*i].series % colors_fill.len()])
+                .value(move |i: &usize| b_value[*i].value)
+                .fill(move |i: &usize, _, _, _| {
+                    let b = &b_fill[*i];
+                    if b.spacer { Hsla::transparent_black() } else { colors_fill[b.series % colors_fill.len()] }
+                })
                 .value_axis(true)
                 .value_tick_format(move |v| fmt_tick.tick(v, step_size))
-                .tooltip_title(move |i: &usize| {
-                    let b = &b4[*i];
-                    if names.len() > 1 { format!("{} · {}", c2[b.category].full, names[b.series]).into() } else { c2[b.category].full.clone() }
-                })
-                .tooltip_value(move |_, v| fmt_tip.exact(v).into());
+                // The whole group: its category, then every series' value there.
+                .tooltip_content(move |i: &usize, _, _| {
+                    let category = b_tip[*i].category;
+                    let rows = b_tip.iter().filter(|b| b.category == category && !b.spacer).map(|b| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(8.)).flex_none().rounded_sm().bg(colors_tip[b.series % colors_tip.len()]))
+                            .child(div().flex_1().text_color(theme::text_muted()).child(names[b.series].clone()))
+                            .child(div().text_color(theme::text()).child(fmt_tip.exact(b.value)))
+                    });
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_xs()
+                        .child(div().font_weight(gpui::FontWeight::MEDIUM).text_color(theme::text()).child(c_tip[category].full.clone()))
+                        .children(rows)
+                });
             plot_box().child(chart).into_any_element()
         }
         Plot::Candles(series) => {
             let mut col = div().flex().flex_col().gap_2();
             for (s, cs) in series.iter().enumerate() {
-                let candles = Arc::new(cs.candles.clone());
+                let candles = &cs.candles;
                 let n = candles.len();
                 let fmt = d.fmt.clone();
                 let lo = candles.iter().map(|c| c.low).fold(f64::INFINITY, f64::min);
@@ -638,7 +675,7 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
                 let range = format!("Low {} · High {}", fmt.exact(lo), fmt.exact(hi));
                 let cid = SharedString::from(format!("{chart_id}-{s}"));
                 let plot: AnyElement = if cs.flat {
-                    let domain = y_domain([lo], false).unwrap_or((lo - 1.0, lo + 1.0));
+                    let domain = y_domain(candles.iter().map(|c| c.close), false).unwrap_or((lo - 1.0, lo + 1.0));
                     let (c1, c2, c3) = (candles.clone(), candles.clone(), candles.clone());
                     let (ft, fv) = (fmt.clone(), fmt.clone());
                     let step_size = (domain.1 - domain.0) / 4.0;
@@ -685,25 +722,22 @@ fn draw(id: &SharedString, d: &Drawn) -> AnyElement {
             }
             col.into_any_element()
         }
-        Plot::Pie { slices, total } => {
-            let slices = Arc::new(slices.clone());
-            let (fmt, total) = (d.fmt.clone(), *total);
-            let fractions = d.fmt.format == YFormat::Percent && (total - 1.0).abs() < 0.005;
-            let (s1, s2) = (slices.clone(), slices.clone());
+        Plot::Pie { slices, fractions } => {
+            let (fmt, fractions) = (d.fmt.clone(), *fractions);
+            let (s1, s2, s3) = (slices.clone(), slices.clone(), slices.clone());
             let chart = PieChart::new(0..slices.len())
                 .id(chart_id)
-                .value(move |i: &usize| s1[*i].value as f32)
+                .value(move |i: &usize| s1[*i].weight)
                 .color(move |i: &usize| color(*i))
                 .outer_radius(PLOT_HEIGHT * 0.4)
                 .inner_radius_ratio(0.55)
                 .pad_angle(0.01)
                 .tooltip_name(move |i: &usize| s2[*i].name.clone())
                 .tooltip_value({
-                    let slices = slices.clone();
                     let fmt = fmt.clone();
                     move |i: &usize, _, _| {
-                        let v = slices[*i].value;
-                        if fractions { fmt.exact(v).into() } else { format!("{} ({}%)", fmt.exact(v), plain(v / total * 100.0, 0, 1)).into() }
+                        let s = &s3[*i];
+                        if fractions { fmt.exact(s.value).into() } else { format!("{} ({}%)", fmt.exact(s.value), plain(s.share * 100.0, 0, 1)).into() }
                     }
                 });
             div()
@@ -908,7 +942,7 @@ mod tests {
         assert_eq!(d.series, ["MDY", "SPY"]);
         let Plot::Lines { area: false, rows, domain } = &d.plot else { panic!("{:?}", d.plot) };
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1].values, [Some(100.8), Some(100.4)]);
+        assert_eq!(rows[1].values, [100.8, 100.4]);
         assert_eq!(rows[0].x.axis.as_ref(), "1 Oct");
         assert_eq!(rows[0].x.full.as_ref(), "1 Oct 2026");
         assert!(domain.0 < 100.0 && domain.1 > 101.3);
@@ -931,6 +965,10 @@ mod tests {
         let d = drawn(json!({"type":"candlestick","title":"t","x":{"kind":"date"},"series":[{"name":"a","points":[["2026-10-01",5,5,5,5]]}]}));
         let Plot::Candles(s) = &d.plot else { panic!() };
         assert!(s[0].flat);
+        // High equal to low in every candle, at different levels: a level line too.
+        let d = drawn(json!({"type":"candlestick","title":"t","x":{"kind":"date"},"series":[{"name":"a","points":[["2026-10-01",5,5,5,5],["2026-10-02",6,6,6,6]]}]}));
+        let Plot::Candles(s) = &d.plot else { panic!() };
+        assert!(s[0].flat);
         let d = drawn(json!({"type":"candlestick","title":"t","x":{"kind":"date"},"series":[{"name":"a","points":[["2026-10-01",5,6,4,5]]}]}));
         let Plot::Candles(s) = &d.plot else { panic!() };
         assert!(!s[0].flat);
@@ -943,7 +981,7 @@ mod tests {
         let d = drawn(json!({"type":"area","title":"Cash balance","x":{"kind":"date"},"y":{"unit":"USD","format":"currency"},
             "series":[{"name":"Cash","points":[["2026-09-30",12000],["2026-10-31",9500],["2026-11-30",-1500]]}]}));
         let Plot::Lines { area: true, rows, domain } = &d.plot else { panic!() };
-        assert_eq!(rows[2].values, [Some(-1500.0)]);
+        assert_eq!(rows[2].values, [-1500.0]);
         assert!(domain.0 < -1500.0 && domain.1 > 12000.0);
         assert_eq!(d.y_label.as_deref(), Some("USD"));
         let d = drawn(json!({"type":"area","title":"t","x":{"kind":"number"},"series":[{"name":"a","points":[[1,10],[2,20]]}]}));
@@ -951,23 +989,57 @@ mod tests {
         assert_eq!(domain.0, 0.0);
     }
 
+    /// Review fix 1: series over different x draw the x values they all have, and say so.
     #[test]
-    fn interior_gaps_are_drawn_through_and_shown_as_missing() {
-        let d = drawn(json!({"type":"line","title":"t","x":{"kind":"number"},"series":[
-            {"name":"a","points":[[1,10],[2,20],[3,30]]},
-            {"name":"b","points":[[1,0],[3,4]]}]}));
+    fn series_draw_the_x_values_they_share() {
+        // BTC trades at the weekend (10-03, 10-04), SPY doesn't.
+        let btc: Vec<Value> = (1..=7).map(|d| json!([format!("2026-10-{d:02}"), 60000 + d * 100])).collect();
+        let spy: Vec<Value> = [1, 2, 5, 6, 7].iter().map(|d| json!([format!("2026-10-{d:02}"), 680 + d])).collect();
+        let d = drawn(json!({"type":"line","title":"BTC vs SPY","subtitle":"rebased to 100","x":{"kind":"date"},
+            "series":[{"name":"BTC","points":btc},{"name":"SPY","points":spy}]}));
         let Plot::Lines { rows, .. } = &d.plot else { panic!() };
-        assert_eq!(rows[1].values, [Some(20.0), None]);
-        assert_eq!(rows[1].drawn, [20.0, 2.0]);
+        let xs: Vec<&str> = rows.iter().map(|r| r.x.full.as_ref()).collect();
+        assert_eq!(xs, ["1 Oct 2026", "2 Oct 2026", "5 Oct 2026", "6 Oct 2026", "7 Oct 2026"]);
+        assert_eq!(rows[2].values, [60500.0, 685.0]);
+        assert_eq!(d.subtitle.as_deref(), Some("rebased to 100 · showing dates all series share"));
+        // A ticker listed mid-range: from its first day on; no subtitle of its own.
+        let d = drawn(json!({"type":"area","title":"t","x":{"kind":"number"},"series":[
+            {"name":"a","points":[[1,1],[2,2],[3,3],[4,4]]},{"name":"b","points":[[3,1],[4,2]]}]}));
+        let Plot::Lines { rows, .. } = &d.plot else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(d.subtitle.as_deref(), Some("Showing x values all series share"));
+        // The same x everywhere: nothing dropped, nothing said.
+        let d = drawn(json!({"type":"line","title":"t","x":{"kind":"number"},"series":[
+            {"name":"a","points":[[1,1]]},{"name":"b","points":[[1,2]]}]}));
+        assert_eq!(d.subtitle, None);
     }
 
     #[test]
-    fn series_over_different_ranges_fall_back() {
+    fn series_sharing_under_two_points_fall_back() {
         let f = fallen(&json!({"type":"line","title":"t","x":{"kind":"date"},"series":[
             {"name":"a","points":[["2026-10-01",1],["2026-10-02",2]]},
             {"name":"b","points":[["2026-10-02",1],["2026-10-03",2]]}]}));
-        assert!(f.reasons[0].contains("same range"), "{f:?}");
+        assert!(f.reasons[0].contains("fewer than 2"), "{f:?}");
         assert_eq!(f.table.rows.len(), 4);
+        let f = fallen(&json!({"type":"line","title":"t","x":{"kind":"date"},"series":[
+            {"name":"a","points":[["2026-10-01",1]]},{"name":"b","points":[["2026-10-03",2]]}]}));
+        assert!(f.reasons[0].contains("fewer than 2"), "{f:?}");
+    }
+
+    /// Review fix 2: many bars, at most [`BAR_LABELS`] categories written, evenly from the first.
+    #[test]
+    fn many_bars_thin_their_labels() {
+        for n in [36, 60] {
+            let points: Vec<Value> = (0..n).map(|i| json!([format!("C{i}"), i])).collect();
+            let d = drawn(json!({"type":"bar","title":"t","x":{"kind":"category"},"series":[{"name":"a","points":points}]}));
+            let Plot::Bars { bars, labeled, .. } = &d.plot else { panic!() };
+            assert_eq!(bars.len(), n);
+            let shown = labeled.iter().filter(|l| **l).count();
+            assert!((BAR_LABELS - 1..=BAR_LABELS).contains(&shown), "{n}: {shown}");
+            assert!(labeled[0]);
+        }
+        assert_eq!(thin_labels(5, 12), [true; 5]);
+        assert!(thin_labels(0, 12).is_empty());
     }
 
     #[test]
@@ -985,23 +1057,37 @@ mod tests {
     fn bars_group_by_category_in_the_order_given() {
         let d = drawn(json!({"type":"bar","title":"Quarterly return","x":{"kind":"category","label":"Quarter"},"y":{"format":"percent"},
             "series":[{"name":"MDY","points":[["Q1",0.031],["Q2",-0.012],["Q3",0.054]]},{"name":"SPY","points":[["Q3",0.041],["Q1",0.025]]}]}));
-        let Plot::Bars { categories, bars } = &d.plot else { panic!() };
+        let Plot::Bars { categories, bars, .. } = &d.plot else { panic!() };
         let cats: Vec<&str> = categories.iter().map(|c| c.full.as_ref()).collect();
         assert_eq!(cats, ["Q1", "Q2", "Q3"]);
-        let order: Vec<(usize, usize)> = bars.iter().map(|b| (b.category, b.series)).collect();
-        assert_eq!(order, [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1)]);
-        assert_eq!(bars[2].value, -0.012);
-        assert_eq!(d.fmt.exact(bars[2].value), "-1.2%");
+        let order: Vec<(usize, usize, bool)> = bars.iter().map(|b| (b.category, b.series, b.spacer)).collect();
+        // An empty band between groups; it belongs to the group before it.
+        assert_eq!(order, [(0, 0, false), (0, 1, false), (0, 0, true), (1, 0, false), (1, 0, true), (2, 0, false), (2, 1, false)]);
+        assert_eq!(bars[3].value, -0.012);
+        assert_eq!(d.fmt.exact(bars[3].value), "-1.2%");
+        // One series: no spacers.
+        let d = drawn(json!({"type":"bar","title":"t","x":{"kind":"category"},"series":[{"name":"a","points":[["x",1],["y",2]]}]}));
+        let Plot::Bars { bars, .. } = &d.plot else { panic!() };
+        assert!(bars.iter().all(|b| !b.spacer));
     }
 
     #[test]
     fn pie_slices_and_total() {
         let d = drawn(json!({"type":"pie","title":"Portfolio by sector","x":{"kind":"category"},"y":{"format":"percent"},
             "series":[{"name":"Weight","points":[["Tech",0.42],["Health",0.18],["Energy",0.1],["Other",0.3]]}]}));
-        let Plot::Pie { slices, total } = &d.plot else { panic!() };
+        let Plot::Pie { slices, fractions } = &d.plot else { panic!() };
         assert_eq!(slices.len(), 4);
-        assert!((total - 1.0).abs() < 1e-9);
+        assert!(*fractions);
         assert_eq!(d.fmt.exact(slices[0].value), "42%");
+        assert!((slices[0].share - 0.42).abs() < 1e-9);
+        assert_eq!(slices[0].weight, 1.0);
+        // Values past f32 (and a sum past f64) still draw in proportion.
+        let d = drawn(json!({"type":"pie","title":"t","x":{"kind":"category"},"series":[{"name":"a","points":[["x",1e308],["y",1e308],["z",0]]}]}));
+        let Plot::Pie { slices, fractions } = &d.plot else { panic!() };
+        assert!(!*fractions);
+        assert!(slices.iter().all(|s| s.weight.is_finite() && s.share.is_finite()));
+        assert_eq!((slices[0].weight, slices[2].weight), (1.0, 0.0));
+        assert!((slices[0].share - 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -1009,6 +1095,7 @@ mod tests {
         let d = drawn(json!({"type":"candlestick","title":"SPY daily","x":{"kind":"date"},"y":{"unit":"USD","format":"currency"},
             "series":[{"name":"SPY","points":[["2026-12-08",680.1,684.9,678.2,683.5],["2026-12-09",683.5,686.0,681.0,682.2]]}]}));
         let Plot::Candles(s) = &d.plot else { panic!() };
+        assert!(!s[0].flat);
         assert_eq!(s[0].candles[1], Candle { x: XLabel { axis: "9 Dec".into(), full: "9 Dec 2026".into() }, open: 683.5, high: 686.0, low: 681.0, close: 682.2 });
         assert_eq!(d.fmt.exact(683.5), "683.50 USD");
     }
@@ -1116,6 +1203,6 @@ mod tests {
         assert_eq!(line.subtitle.as_deref(), Some("Demo data — rebased to 100"));
         let Plot::Lines { rows, .. } = &line.plot else { panic!() };
         assert_eq!(rows.len(), 60);
-        assert_eq!(rows[0].values, [Some(100.0), Some(100.0)]);
+        assert_eq!(rows[0].values, [100.0, 100.0]);
     }
 }
