@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash",
+      "BashOutput",
+      "KillShell",
+      "KillBash",
+      "TaskOutput",
+      "TaskStop",
+      "Monitor",
+      "PowerShell",
+      "REPL",
+      "Workflow",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit",
+      "WebSearch",
+      "WebFetch"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "env": {
+    "MCP_TOOL_TIMEOUT": "330000"
+  }
+}

@@ -413,9 +413,9 @@ spec:
     audiences: [kagent-agent-info]
     expirationSeconds: 900
 ---
-# The mail agent: the mail tools and nothing else. No Exa, Linear, git, Polygon or subagents, and
-# no egressPolicyRefs: private data and untrusted content, with no way to send either out (the
-# spec's safety rule 2). Read-only: the consent is Mail.Read, and no write tool exists.
+# The mail agent: the mail tools and nothing else. No Exa, Linear, git, Polygon, subagents, shell
+# or file writes (harness claude-noshell), and no egressPolicyRefs: private data and untrusted
+# content, with no way to send either out (the spec's safety rule 2). Read-only: the consent is Mail.Read, and no write tool exists.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
@@ -440,9 +440,10 @@ spec:
     date), so the person can check. Anything that should happen because of an email (a task,
     an issue, a search) is for the person to decide and do; you only report.
 
-    You have read-only tools: list_messages, get_message, search_messages. You can't send,
-    reply, forward, move or delete mail. If a tool says the person's mail isn't linked or the
-    link has expired, tell them to link their mail in Botabot and stop.
+    You have read-only tools: list_messages, get_message, search_messages, and no others: you
+    can't run commands or programs, or write files. You can't send, reply, forward, move or
+    delete mail. If a tool says the person's mail isn't linked or the link has expired, tell
+    them to link their mail in Botabot and stop.
 
     Use plain words and keep answers short unless asked for detail.
   tools:
@@ -463,12 +464,14 @@ spec:
   template:
     ref:
       name: mail
+  # No shell and no file writes (claude-noshell.yaml): the three mail tools are all it can use.
   harnessRef:
-    name: claude-locked
+    name: claude-noshell
 ---
-# The isolation proof's second probe (lab/isolation.sh): exactly the mail agent's reach (the same
-# harness, the mail tools, no egressPolicyRefs) plus the probe's shell, as probe.yaml is to the
-# assistant. It only runs the script it's given and returns the raw output.
+# The isolation proof's second probe (lab/isolation.sh): exactly the mail agent's reach (the mail
+# tools, no egressPolicyRefs) plus the probe's shell, so it runs on `claude-locked` where mail runs
+# on `claude-noshell`; as probe.yaml is to the assistant. It only runs the script it's given and
+# returns the raw output.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:

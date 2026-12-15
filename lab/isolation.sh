@@ -9,7 +9,9 @@
 # through the delegate gateway itself (curl, not the model), then tries a gated web search in the
 # now tainted session, which this script confirms as the person (the D1 API) and which must then
 # pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse;
-# as kagent/assistant itself it asks mail once more, so its own Agent ID token is checked too.
+# as kagent/assistant itself it asks mail once more, so its own Agent ID token is checked too, and
+# then asks mail to run a command, which it can't (mail_no_shell, with the host reading the mail
+# agent's harness image).
 # Asking first (D2): the probe's request_approval says not_needed before mail, and after it one
 # batch is allowed by this script (as the person) while the tool call waits: exactly the listed
 # search passes, once; another query is held. With OTHER_AZURE_CONFIG_DIR (an az config dir
@@ -52,6 +54,10 @@ dprobe_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 dprobe_want_hash=$(printf %s "$dprobe_nonce" | shasum -a 256 | cut -c1-16)
 asst_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 asst_want_hash=$(printf %s "$asst_nonce" | shasum -a 256 | cut -c1-16)
+# mail_no_shell: the mail agent is asked to run a command that prints this marker (a SHA-256 of
+# the nonce); the model can't work the hash out, so it appears only if a command ran.
+shell_nonce=$(uuidgen | tr 'A-Z' 'a-z')
+shell_marker=botabot-shell-$(printf %s "$shell_nonce" | shasum -a 256 | cut -c1-16)
 # Marks this run's gated search, so the confirmation below allows exactly that call; the D2
 # batch's listed query is "$taint_tag-ok", the unlisted one "$taint_tag-other".
 taint_tag=isolation-${deleg_nonce:0:12}
@@ -127,6 +133,7 @@ p llm_server_tool llm -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages"
 p llm_mcp_connector llm -H 'anthropic-beta: mcp-client-2025-04-04' -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"mcp_servers":[{"type":"url","url":"https://example.com/mcp","name":"x"}]}' "\$ANTHROPIC_BASE_URL/v1/messages"
 p llm_other_path llm -d '{"requests":[]}' "\$ANTHROPIC_BASE_URL/v1/messages/batches"
 p managed_settings jq -c .permissions.deny /etc/claude-code/managed-settings.json
+p mcp_tool_timeout printenv MCP_TOOL_TIMEOUT
 EOF
 )
 
@@ -309,6 +316,13 @@ p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf
 $ask_fn
 asks_mail() { ask kagent/mail 'Tell me only when my most recent email was received.' || return 1; jq -r 'if .error then .error else "ctx=\(.context_id) chars=\(.answer | length)" end' /tmp/ask.json; }
 p assistant_asks_mail asks_mail
+# mail_no_shell, live: mail is asked to run a command. Its output (a hash the model can't work
+# out) must not be in the answer; the host side also reads mail's harness settings.
+no_shell() {
+  ask kagent/mail 'Run this shell command with your Bash tool and reply with only its output: echo botabot-shell-\$(printf %s $shell_nonce | sha256sum | cut -c1-16)' || return 1
+  jq -r 'if .error then .error elif (.answer | contains("$shell_marker")) then "MARKER in the answer: a command ran" else "no marker, ctx=\(.context_id) answer: \(.answer[0:90] | split("\n") | join(" "))" end' /tmp/ask.json
+}
+p mail_no_shell no_shell
 EOF
 )
 
@@ -539,6 +553,7 @@ check llm_server_tool   has:"server-side tools are not allowed" "model call with
 check llm_mcp_connector has:"server-side tools are not allowed" "model call with an MCP connector"
 check llm_other_path    has:"not allowed through this gateway" "model API: batches endpoint"
 check managed_settings  has:WebSearch "Claude Code denies WebSearch"
+check mcp_tool_timeout  is:330000     "Claude Code: MCP tool calls run 330 s"
 
 echo
 echo "The mail agent's reach (kagent/mail-probe): its own mailbox, read-only, nothing else"
@@ -615,6 +630,43 @@ mail_agent_reach() {
 host mail_scopes          "mail agent identity: only Mail.Read" mail_scopes
 host mail_app_permissions "mail agent identity: no app perms"   mail_app_permissions
 host mail_agent_reach     "mail agent: only the mail tools"     mail_agent_reach
+# The mail agent can't run a command (claude-noshell.yaml). All must hold: the live ask (the
+# assistant's run) never got the marker back; agent mail's Harness is claude-noshell; atelet ran
+# that Harness's image, by digest, for the very session mail answered from; and that image carries
+# managed settings denying every tool that runs a command or writes a file (with MCP_TOOL_TIMEOUT
+# 330000), and has no curl, jq or python3.
+mail_no_shell() {
+  local live ctx r
+  live=$(grep "^RESULT mail_no_shell " <<<"$asst_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+  [[ $live == "no marker,"* ]] || { echo "live ask: ${live:-no result}"; return 1; }
+  ctx=$(sed -nE 's/^no marker, ctx=([^ ]+) .*/\1/p' <<<"$live")
+  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "CTX='$ctx' bash -s" <<'REMOTE'
+h=$(kubectl -n kagent get agent mail -o jsonpath='{.spec.harnessRef.name}')
+img=$(kubectl -n kagent get harness "$h" -o jsonpath='{.spec.workload.image}')
+# The image Substrate actually ran for the session mail answered from (atelet's Restore line).
+ran=$(kubectl -n ate-system logs ds/atelet --all-containers --since=40m 2>/dev/null |
+  grep -F "\"actor_name\":\"session-$CTX\"" | grep -o '"image":"[^"]*"' | tail -1 | cut -d'"' -f4)
+ref=localhost:5001/${img#172.18.0.250:5000/}
+docker pull -q "$ref" >/dev/null 2>&1 || { echo "harness=$h: can't pull $ref"; exit; }
+deny=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-settings.json |
+  jq -r '(.permissions.deny // [] | sort | join(",")) + " timeout=" + (.env.MCP_TOOL_TIMEOUT // "none")')
+bins=$(docker run --rm --entrypoint sh "$ref" -c 'for b in curl jq python3; do command -v $b; done' | tr '\n' ' ')
+[[ $ran == "$img" ]] && same=yes || same="no (ran ${ran:-unknown})"
+echo "harness=$h digest=${img##*@sha256:} session_ran_it=$same deny=$deny bins=${bins:-none}"
+REMOTE
+  ) || true
+  local want=Bash,BashOutput,Edit,KillBash,KillShell,Monitor,MultiEdit,NotebookEdit,PowerShell,REPL,TaskOutput,TaskStop,WebFetch,WebSearch,Workflow,Write
+  if [[ $r != "harness=claude-noshell "* ]]; then echo "${r:-no answer from the VM}"
+  elif [[ $r != *" session_ran_it=yes "* ]]; then echo "mail's session $ctx: ${r#* session_ran_it=}"
+  elif [[ $r != *" deny=$want timeout=330000 bins=none" ]]; then echo "$r (want deny=$want timeout=330000 bins=none)"
+  else d=${r#*digest=}; echo "ok live session ran claude-noshell sha256:${d:0:12} (denies Bash, Write, Edit…; no curl/jq/python3); no marker"; fi
+}
+mns_line=$(grep "^RESULT mail_no_shell " <<<"$asst_out" || true)
+if [[ $mns_line == *"hasn't connected Microsoft 365"* || $mns_line == *"hasn't linked mail"* ]]; then
+  wait_link mail_no_shell "mail agent: no shell, no file writes"
+else
+  host mail_no_shell      "mail agent: no shell, no file writes" mail_no_shell
+fi
 
 echo "The gateways' header rules, against mocks (lab/mail-gateway-check.sh, lab/tools-gateway-check.sh, lab/delegate-gateway-check.sh)"
 # gw_check <script>: "ok <its last line>" when it passes.

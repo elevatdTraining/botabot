@@ -31,7 +31,7 @@ flowchart TB
         CODER["coder"]:::sbx
         K8S["k8s-helper"]:::sbx
         PROBE["probe<br/>(isolation proof)"]:::sbx
-        MAILAG["mail agent"]:::sbx
+        MAILAG["mail agent<br/>no shell, no file writes"]:::sbx
       end
       EGRESS["Substrate egress<br/>grants per agent, adds the<br/>session's actor token"]:::ctl
     end
@@ -98,7 +98,7 @@ flowchart TB
 7. Tools: the `tools` gateway lets through only the allowed tool names for Exa, Polygon (our Rust connector, which holds the Polygon key) and Linear (the gateway holds the key).
 8. Git: the `git` gateway sends clones and pushes to `git-broker`, which works out whose session it is from kagent and uses that person's own GitHub token. Pushes never touch the default branch.
 9. Linking GitHub and "Connect Microsoft 365" (once) go from the app through the `kagent` gateway to the brokers.
-10. Mail: the `mail` gateway asks `ms-broker`, which does the Entra Agent ID exchange (managed identity, then on behalf of the person) and returns a Graph token for that one agent. `mail-mcp` reads only that person's mailbox, read-only.
+10. Mail: the `mail` gateway asks `ms-broker`, which does the Entra Agent ID exchange (managed identity, then on behalf of the person) and returns a Graph token for that one agent. `mail-mcp` reads only that person's mailbox, read-only. The `mail` agent itself has only its three mail tools (`list_messages`, `get_message`, `search_messages`): it runs on the `claude-noshell` harness, whose Claude Code managed settings deny Bash, Write, Edit and every other tool that runs a command or writes a file, in an image with no curl, jq or Python (`isolation.sh` check `mail_no_shell`).
 11. Delegation: the assistant (or `probe`) calls `ask_agent` on the `delegate` gateway; the broker allows only those two callers; `delegate-mcp` asks `kagent/mail` through the `kagent` gateway as the same person, caps and strips links from the answer, and taints the conversation.
 12. Confirmations (D1): in a conversation tainted by mail, `web_search_exa`, `web_fetch_exa`, Linear's `save_issue` and `save_comment`, and git pushes and pull requests (body included) pass only with the person's Allow in the app, for exactly the call they were shown. A call with hidden characters, or too long to show whole, can only be denied; a request body the broker can't read whole (empty, or cut at the gateway's 1 MiB) is refused. Only the person's own sign-in (the Botabot app, or Azure CLI for the lab scripts) can Allow: an agent's token for the same person can't. The `tools` ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up.
 13. Asking first (D2): the assistant calls `request_approval` on the `delegate` gateway with every outbound call it plans; the app shows them as one card, and Allow approves exactly those calls, once each. The tool call waits up to 120 s for the answer (the assistant's MCP client allows a tool call 330 s, set in the `claude-locked` harness).

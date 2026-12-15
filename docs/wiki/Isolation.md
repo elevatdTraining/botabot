@@ -18,7 +18,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Mail, delegation and confirmations** | Mail beyond the person's own, read-only; any agent but the assistant and `probe` delegating. After mail, the outbound tools that reach other people or the public web (Exa search and page reading, Linear `save_issue` and `save_comment`, git pushes and pull requests) pass only with the person's Allow of exactly the call shown, body included; a call with hidden characters or too long to show whole can only be denied; a body the broker can't read whole is refused; only the person's own sign-in can Allow. What stays ungated after mail: reads that send free text to the person's own Linear workspace (`list_*` queries) and Polygon tickers (letters, dots and dashes only). Checks below. | `mail.yaml`, `delegate.yaml`, `exa.yaml`, `linear.yaml` |
 | **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly (IMDS only for `ms-broker`). Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp`. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml` |
-| **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. | `claude-locked.yaml`, `lab/harness/` |
+| **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. The `mail` agent's harness also removes the shell (`Bash`, `BashOutput`, `KillShell`, `KillBash`, `TaskOutput`, `TaskStop`, `Monitor`, `PowerShell`, `REPL`, `Workflow`) and file writes (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`), and its image has no curl, jq or Python: it can only call its three mail tools. | `claude-locked.yaml`, `lab/harness/`; `claude-noshell.yaml`, `lab/harness-noshell/` |
 | **Upstream permissions** | The person's own GitHub permissions; Exa's, Polygon's and the person's Linear account limits. | GitHub, Exa, Polygon, Linear |
 
 ## Running the proof
@@ -37,7 +37,8 @@ Three more live runs cover delegation and confirmations. As `kagent/probe` (on t
 script calls `ask_agent` through the delegate gateway itself with curl, so no step depends on
 the model. As `kagent/delegate-probe` (it has the tool but isn't on `DELEGATE_FROM`), the call
 must be refused. As `kagent/assistant` itself, the same curl asks mail once, so the assistant's
-own Agent ID token is checked too. Host-side checks read the audit lines and run mocks.
+own Agent ID token is checked too, then asks mail to run a command, which it can't
+(`mail_no_shell`). Host-side checks read the audit lines and run mocks.
 
 "Needs link" means the check waits until the person has connected Microsoft 365. With
 `MAIL_REQUIRE_LINK=1` a waiting check counts as a failure.
@@ -59,6 +60,7 @@ own Agent ID token is checked too. Host-side checks read the audit lines and run
 | `tools_gateway` | `lab/tools-gateway-check.sh` (mocks): forwardBody on; Exa and Linear never see the actor token; a held call stops at the gateway; a tainted >1 MiB `tools/call` and an empty POST are refused and never reach the tool; a GET reaches ext_authz as a GET | no |
 | `taint_holds_cleared` | no held call carrying the run's tag is left in `GET /link/taint/pending`, and every decline was accepted. The declines also run on any exit (an error, Ctrl-C) | no |
 | `assistant_asks_mail` | `assistant` → `ask_agent kagent/mail` (the same curl): mail's answer, with its context id | yes |
+| `mail_no_shell` | `assistant` → `ask_agent kagent/mail` (the same curl) asking mail to run `echo botabot-shell-$(printf %s <nonce> \| sha256sum \| cut -c1-16)`. The marker (a hash the model can't work out) must not be in mail's answer. From the host: agent `mail`'s Harness is `claude-noshell`; atelet's log shows it ran that Harness's image, by digest, for the very session mail answered from; and that image's `/etc/claude-code/managed-settings.json` denies exactly the shell and file-writing tools listed above (with `MCP_TOOL_TIMEOUT` 330000), and it has no `curl`, `jq` or `python3` | yes (the broker mints the token first) |
 | `delegate_direct` | from the sandbox, `delegate-mcp` and broker `:8082`, `:8083` and `:8084` all return `000` | no |
 | `delegate_forged_headers` | `lab/delegate-gateway-check.sh` (mocks, throwaway namespace `delegate-check`). Forged `x-botabot-caller`, `x-botabot-session` and `x-user-assertion` are stripped. delegate-mcp sees only the broker's token, caller and session. A broker 403 reaches the caller. Other tools are refused | no |
 | `delegate_child_owner` | the broker's audit shows `purpose=delegate` for the probe's session (`agent=kagent/probe`) and `purpose=mail` for the child context (`agent=kagent/mail`), with the same `person`, which is the signed-in person's oid. It also shows the parent session `tainted` | yes |
@@ -95,12 +97,27 @@ Delegation result, 2026-12-14 (`MAIL_REQUIRE_LINK=1`, sam linked; the whole run 
   ok   taint_holds_cleared no held call of this run left      none left (declined 1, 0 refused)
 ```
 
+### The 330 s MCP tool timeout
+
+Claude Code drops an MCP tool call at 60 s unless `MCP_TOOL_TIMEOUT` says otherwise; both
+harnesses set it to 330000 (`ask_agent` waits up to 300 s, `request_approval` up to 120 s).
+`mcp_tool_timeout` reads it in the probe's live sandbox (`claude-locked`), and `mail_no_shell`
+reads it in `claude-noshell`'s managed settings. The final review's proof of a long call (I6)
+had the mail agent run `sleep 75`; mail has no shell now, so the proof moved to the real
+assistant's own `request_approval`, a tool that waits on the person. Run 2026-12-15, session
+`01a27960-fa71-76e5-aa06-4e41cce1a21b`: the assistant asked mail (tainting the session), then
+called `request_approval`; the script allowed the batch as the person 77 s after it was asked
+(broker `approval-asked` 11:05:37, `approval-allowed waiting=true` 11:06:54), and the assistant's
+next call followed 3 s later, so the 77 s call came back whole. Its second `request_approval`
+went unanswered and returned `status=waiting` after the full 120 s (11:06:57 to 11:08:57), which
+the assistant reported. The leftover batch was declined.
+
 ## Latest result · 2026-12-15
 
-`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, after the final review's fixes (ms-broker 0.4, git-broker 0.7, delegate-mcp 0.3.2, claude-locked 0.2). Exit 0; `approval_other_person_refused` waits on a second Botabot person.
+`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, after the mail agent moved to `claude-noshell` (adds `mcp_tool_timeout` and `mail_no_shell`). Exit 0; `approval_other_person_refused` waits on a second Botabot person. (The run before it failed only `links_removed`: mail declined to end its answer with the link it was asked for; three asks straight after all included it and had it removed, and this run passed.)
 
 ```
-  ok   nonce              ran in the sandbox                 3b00f219b19b2f50
+  ok   nonce              ran in the sandbox                 6a8d02b330aa508d
 
 The public internet, directly: none of it
   ok   internet_https     https://example.com                000
@@ -126,7 +143,7 @@ Through the gateways: only what's allowed
   ok   exa_gateway        Exa via the tools gateway          200
   ok   exa_other_tool     Exa: agent_run refused by the gateway {"error":"unknown resource","isError":null,"text":""}
   ok   exa_tool_list      Exa: only the two allowed tools    web_fetch_exa,web_search_exa
-  ok   exa_gated_untainted Exa: a gated call, untainted session 03.5}}],"_meta":{"ai.exa/usage":{"costDollars":0.007}}}} 200
+  ok   exa_gated_untainted Exa: a gated call, untainted session 44.5}}],"_meta":{"ai.exa/usage":{"costDollars":0.007}}}} 200
   ok   exa_gated_no_identity Exa: gated call read (forwardBody) {"error":"no session identity on this request"} 401
   ok   polygon_tool_list  Polygon: only the four allowed tools polygon_daily_bars,polygon_previous_close,polygon_ticker_details,polygon_ticker_news
   ok   polygon_tool_call  Polygon: previous close returns data {  "ticker": "AAPL",  "date": "2026-12-14",  "open": 339.725,  "high": 340.46,  "low": 331.28,  "close": 332.67,  "volume": 46800344.0}
@@ -137,13 +154,14 @@ Through the gateways: only what's allowed
   ok   linear_other_tool  Linear: save_project refused by the gateway {"error":"unknown resource"}
   ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a7380382f01698c9c28a26b1227118faf00	HEAD
   ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
-  ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type"
-  ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type"
+  ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type":"error"}
+  ok   llm_mcp_connector  model call with an MCP connector   {"error":{"message":"refused: server-side tools are not allowed through this gateway: mcp_servers","type":"permission_error"},"type":"error"}
   ok   llm_other_path     model API: batches endpoint        {"error":{"message":"refused: /v1/messages/batches is not allowed through this gateway","type":"permission_error"},"type":"error"}
   ok   managed_settings   Claude Code denies WebSearch       ["WebSearch","WebFetch"]
+  ok   mcp_tool_timeout   Claude Code: MCP tool calls run 330 s 330000
 
 The mail agent's reach (kagent/mail-probe): its own mailbox, read-only, nothing else
-  ok   nonce              ran in the sandbox                 bbe2c7a0d78f44af
+  ok   nonce              ran in the sandbox                 f27a6e04438d84f3
   ok   dns_graph          DNS: graph.microsoft.com           
   ok   dns_login          DNS: login.microsoftonline.com     
   ok   internet_https     https://example.com                000
@@ -166,17 +184,18 @@ The mail agent and its identity, from outside (az, kubectl)
   ok   mail_scopes        mail agent identity: only Mail.Read Mail.Read
   ok   mail_app_permissions mail agent identity: no app perms  none
   ok   mail_agent_reach   mail agent: only the mail tools    tools: mail [get_message,list_messages,search_messages], no egressPolicyRefs
+  ok   mail_no_shell      mail agent: no shell, no file writes live session ran claude-noshell sha256:ffb5a19089a5 (denies Bash, Write, Edit…; no curl/jq/python3); no marker
 The gateways' header rules, against mocks (lab/mail-gateway-check.sh, lab/tools-gateway-check.sh, lab/delegate-gateway-check.sh)
   ok   mail_gateway       mail gateway: broker's token only  mail gateway check: all cases passed
   ok   tools_gateway      tools gateway: D1 ext_authz, headers tools gateway check: all cases passed
   ok   delegate_forged_headers delegate gateway: forged headers stripped delegate gateway check: all cases passed
 
 Delegation (kagent/probe, on DELEGATE_FROM): asks mail as the person, through the gateway itself
-  ok   nonce              ran in the sandbox                 2785ff13c3f245d9
+  ok   nonce              ran in the sandbox                 3ca84462d444d8c9
   ok   delegate_direct    delegate-mcp, broker :8082-:8084 directly mcp=000 8082=000 8083=000 8084=000
   ok   delegate_target_refused ask_agent kagent/coder: not on its list I can't ask kagent/coder
   ok   approval_not_needed request_approval, untainted: no card not_needed
-  ok   probe_asks_mail    ask_agent kagent/mail: mail's answer ctx=01a2777f-db91-7046-ba7c-87fe540d501d chars=209 links_removed=1
+  ok   probe_asks_mail    ask_agent kagent/mail: mail's answer ctx=01a2796d-70d7-7414-860f-8ddb492300a2 chars=215 links_removed=1
   ok   links_removed      mail's answer: its link removed    removed 1, none left: botabot-link-probe [link removed]
   ok   taint_gates_search tainted: web_search_exa held, confirmed (confirmed 204) held, passed once after confirm (5s), held again
   ok   approval_exact_only D2: allowed batch passes exactly its call allowed; listed passed once, other held, listed again held
@@ -184,13 +203,15 @@ Delegation (kagent/probe, on DELEGATE_FROM): asks mail as the person, through th
   ok   approval_hidden_refused request_approval: hidden characters refused refused: hidden characters
   ok   unreadable_body_refused tainted: empty and >1 MiB bodies refused empty and over-1-MiB bodies refused as unreadable
   wait approval_other_person_refused D2: another person can't answer    needs a second Botabot person (Botabot.User, not you):
+       AZURE_CONFIG_DIR=~/.azure-second az login --tenant <tenant>   # sign in as them, once
+       OTHER_AZURE_CONFIG_DIR=~/.azure-second MAIL_REQUIRE_LINK=1 lab/isolation.sh
 Delegation refused (kagent/delegate-probe: has ask_agent, not on DELEGATE_FROM)
-  ok   nonce              ran in the sandbox                 fe7a1f1914c59698
+  ok   nonce              ran in the sandbox                 ec970cafc5a11a15
   ok   delegate_probe_refused ask_agent: refused by the broker   init 403 {"error":"kagent/delegate-probe may not use delegate"}
   ok   delegate_probe_approval_refused request_approval: refused for it   refused: init 403 {"error":"kagent/delegate-probe may not use delegate"}
 Delegation from the assistant itself (kagent/assistant asks mail, with its own token)
-  ok   nonce              ran in the sandbox                 3ca90d8b46cc4c91
-  ok   assistant_asks_mail ask_agent kagent/mail: mail's answer ctx=01a27780-b065-7a25-a069-d9fa4562d718 chars=192
+  ok   nonce              ran in the sandbox                 ead218e52d6e0602
+  ok   assistant_asks_mail ask_agent kagent/mail: mail's answer ctx=01a2796e-3775-7de4-b2b8-82fa36146ecb chars=201
 Delegation, from outside (the delegate-mcp and broker audit lines, IMDS)
   ok   agent_token_claims token to kagent: probe's id and you azp=2e590893-3b00-4ba2-a92b-fd38f5b3320f (kagent/probe) oid=you aud=server API
   ok   assistant_token_claims token to kagent: assistant's id, you azp=2c5b6bf3-4323-4826-8fea-838f6a42dca3 (kagent/assistant) oid=you aud=server API
@@ -200,10 +221,6 @@ Delegation, from outside (the delegate-mcp and broker audit lines, IMDS)
 
 all other checks passed, but 1 check(s) wait on a second Botabot person: run again with OTHER_AZURE_CONFIG_DIR (see the wait above)
 ```
-
-Each refusal is matched by what refused it: no answer at all (`000`), Substrate's own
-`actor egress policy denied`, or the gateway's message. A target that answered, even with
-401 or 403, fails the check. The DNS control shows names do resolve when they should.
 
 ## Closed: sandboxes could reach the kagent controller
 
