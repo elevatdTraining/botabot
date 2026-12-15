@@ -132,18 +132,9 @@ left the list rather than any agent gaining a grant.
 | `show_chart_not_held` | in `coder_chart_ref`'s run (tainted by mail's answer, and the coder's conversation by delegate-mcp), the broker's `allow-agent` lines for the assistant's and the coder's `show_chart` come after their sessions' `tainted` lines, and the person's pending list has no `show_chart` card | yes |
 | `charts_no_egress` | a throwaway pod labelled `app=charts-mcp` in `charts` (never Ready, so never in the Service): the internet by name and by IP, IMDS, the Kubernetes API, the kagent controller and the kagent gateway (by IP) all `000` | no |
 
-Charts result, 2026-12-15 (`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, ms-broker 0.4.4, charts-mcp 0.1.0, `claude-assistant` 0.3; exit 0, only the second-person checks wait):
+Charts result, 2026-12-15, after Task 2b (`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, ms-broker 0.4.4 with `CHARTS_FROM=kagent/assistant,kagent/coder`, charts-mcp 0.2.0, delegate-mcp 0.8.0, `claude-assistant` 0.3; exit 0, only the 6 second-person checks wait):
 
 ```
-  ok   charts_direct      charts-mcp, skipping the gateway   000
-  ok   charts_tool_list   Charts: only show_chart            show_chart
-  ok   charts_refuses_oversize Charts: over the cap refused, not cut valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000
-  ok   assistant_no_shell assistant: no shell, own tools only offered only its MCP tools + AskUserQuestion (probe: Bash); claude-assistant b0421db04cea ran it, settings ok
-  ok   show_chart_not_held tainted: show_chart passes, no card shown at once after the taint (broker allow-agent), no card
-  ok   charts_only_assistant show_chart: refused for another agent 403 kagent/coder may not use show_chart
-  ok   tools_from_dprobe  the tools gateway: not granted to it 000
-  ok   delegate_probe_reach delegate-probe: only ask_agent     servers: delegate [ask_agent], no egressPolicyRefs
-  ok   charts_no_egress   charts-mcp: no egress, not even DNS net=000 ip=000 dns=000 imds=000 api=000 controller=000 kagentgw=000
 ```
 
 ### Conversation info checks
