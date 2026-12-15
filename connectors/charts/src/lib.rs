@@ -2,7 +2,7 @@
 //! `"shown"` or `"invalid: <errors>"` (an ordinary result the model can act on). The desktop app
 //! draws the chart from the call's arguments, which it validates again with the same rules.
 //!
-//! A call may instead carry `{"ref": {"conversation", "call"}}`: a chart another agent (the coder)
+//! A call may instead carry `{"ref": {"conversation", "call"}}`: a chart another agent (Forge)
 //! already showed, as delegate-mcp's `chart:` line names it. Only the ref's shape is checked here;
 //! the app loads the chart from that conversation's history, and only if it is one of the asking
 //! conversation's own children.

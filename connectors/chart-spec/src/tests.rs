@@ -426,7 +426,7 @@ fn a_ref_has_nothing_else() {
     let both = json!({"ref": {"conversation": "c", "call": "k"}, "title": "T"});
     let e = validate_call(&both).unwrap_err();
     assert!(e[0].contains("ref"), "{e:?}");
-    let extra = json!({"ref": {"conversation": "c", "call": "k", "agent": "kagent/coder"}});
+    let extra = json!({"ref": {"conversation": "c", "call": "k", "agent": "kagent/forge"}});
     assert!(validate_ref(&extra).is_err());
     for shape in
         [json!({"ref": "c/k"}), json!({"ref": {"conversation": "c"}}), json!({"ref": {"conversation": 1, "call": "k"}})]

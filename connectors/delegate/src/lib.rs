@@ -10,10 +10,10 @@
 //!
 //! Answer rules per target ([`Limits`], `ANSWER_LIMITS`): mail's answers (any `TAINTING_TARGETS`
 //! target's) are always cut to 6000 characters with links removed; a target listed in
-//! `ANSWER_LIMITS` (the coder: 12000, links kept) gets its own rules, but only while the parent
+//! `ANSWER_LIMITS` (Forge: 12000, links kept) gets its own rules, but only while the parent
 //! session hasn't seen mail (the broker's `POST /taint/status`; unknown counts as tainted). Once
 //! it has, every target gets the strict rules, and the child's own conversation is tainted too, so
-//! what the coder then does outbound needs the person's confirmation like the parent's would. The
+//! what Forge then does outbound needs the person's confirmation like the parent's would. The
 //! taint is in place before the child can run anything: a new child conversation is created first
 //! (kagent's MCP `create_session`, with the person's token, no message: nothing runs), then marked
 //! (`POST /taint` with its id; it must succeed), and only then is the task sent, with that id. A
@@ -21,7 +21,7 @@
 //! theirs and the target's) and marked before the task is sent. Any failure before the send: the
 //! task isn't sent.
 //!
-//! Charts a delegate showed (the coder's own `show_chart` calls) travel by reference, not as
+//! Charts a delegate showed (Forge's own `show_chart` calls) travel by reference, not as
 //! numbers in the answer: when the turn's stream showed any, its stored task is read back
 //! (`GetTask`, the person's token) and the answer gets one line per chart answered `shown`,
 //! `chart: {"conversation":"<child>","call":"<call id>"}`, at most [`MAX_CHARTS`] ([`chart_lines`]).
@@ -457,7 +457,7 @@ impl Config {
         Ok(map)
     }
 
-    /// `target=chars[,keep-links];...`, e.g. `kagent/coder=12000,keep-links`: 1 to 32000 characters.
+    /// `target=chars[,keep-links];...`, e.g. `kagent/forge=12000,keep-links`: 1 to 32000 characters.
     pub fn parse_limits(s: &str) -> anyhow::Result<BTreeMap<String, Limits>> {
         let mut map = BTreeMap::new();
         for entry in s.split(';').map(str::trim).filter(|e| !e.is_empty()) {
@@ -1193,7 +1193,7 @@ impl Delegate {
             session: c.session.clone(),
             target: target.to_string(),
         };
-        // A target that isn't a data source (the coder) may be working for a parent that has seen
+        // A target that isn't a data source (Forge) may be working for a parent that has seen
         // mail: then its own conversation is tainted too, so its outbound steps need the person's
         // confirmation, and its answer comes back under the strict rules. A data source's (mail's)
         // answers are strict anyway, and its conversation has no outbound tools.
@@ -1994,20 +1994,20 @@ mod tests {
         assert_eq!(lines[2], "Question 2: Which folders? Choices (pick any): Inbox | Sent");
         let long = json!({"extensions": [HITL_EXTENSION], "metadata": {HITL_EXTENSION: {"type": "ask_user_request",
             "questions": [{"question": "q".repeat(1000), "choices": vec!["c"; 50]}]}}});
-        let text = needs_input_text("coder", Some(&long));
+        let text = needs_input_text("forge", Some(&long));
         let q = text.lines().nth(1).unwrap();
         assert!(q.contains(&format!("{}…", "q".repeat(QUESTION_CHARS))), "{q}");
         assert_eq!(q.matches(" | ").count(), MAX_CHOICES - 1);
         let approval = json!({"extensions": [HITL_EXTENSION], "metadata": {HITL_EXTENSION: {"type": "tool_approval_request",
             "tools": [{"id": "a", "name": "Bash", "args": {}}]}}});
-        let text = needs_input_text("coder", Some(&approval));
+        let text = needs_input_text("forge", Some(&approval));
         assert!(
-            text.starts_with("coder wanted the person's approval for a tool call and can't get it through delegation"),
+            text.starts_with("forge wanted the person's approval for a tool call and can't get it through delegation"),
             "{text}"
         );
-        assert!(text.contains("Don't ask coder to do this through ask_agent again"), "{text}");
+        assert!(text.contains("Don't ask forge to do this through ask_agent again"), "{text}");
         assert!(text.ends_with("approval to call: Bash"), "{text}");
-        assert!(needs_input_text("coder", None).ends_with("It didn't say what it needed."));
+        assert!(needs_input_text("forge", None).ends_with("It didn't say what it needed."));
         // Without the extension declared, the payload isn't read.
         let mut undeclared = ask_status();
         undeclared["extensions"] = json!([]);

@@ -90,7 +90,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
 /// Sessions: `a` (mail, created by oid-a), `b` (mail, oid-b), `c` (mail, oid-c, never linked),
 /// `sched` (a service account, as a run with no person behind it), `assist` and `assist-b` (the
 /// assistant, for oid-a and oid-b), `probe` (mail-probe, oid-a), `dprobe` (kagent/probe, oid-a),
-/// `coder` (an agent with no identity, on no list unless a test adds it).
+/// `forge` (an agent with no identity, on no list unless a test adds it).
 async fn lab_with(ttl: Duration) -> Lab {
     let sessions = vec![
         session("a", creator_id(ISSUER, "oid-a")),
@@ -100,7 +100,7 @@ async fn lab_with(ttl: Duration) -> Lab {
         FakeSession { agent: "assistant".into(), ..session("assist", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "mail-probe".into(), ..session("probe", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "probe".into(), ..session("dprobe", creator_id(ISSUER, "oid-a")) },
-        FakeSession { agent: "coder".into(), ..session("coder", creator_id(ISSUER, "oid-a")) },
+        FakeSession { agent: "forge".into(), ..session("forge", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "assistant".into(), ..session("assist-b", creator_id(ISSUER, "oid-b")) },
         FakeSession { agent: "assistant".into(), ..session("sched-assist", "system:serviceaccount:kagent:x".into()) },
     ];
@@ -452,7 +452,7 @@ async fn delegate_authz_returns_three_headers() {
 async fn delegate_refuses_other_callers() {
     let lab = lab().await;
     lab.linked("oid-a").await;
-    for (who, agent) in [("probe", "kagent/mail-probe"), ("a", "kagent/mail"), ("coder", "kagent/coder")] {
+    for (who, agent) in [("probe", "kagent/mail-probe"), ("a", "kagent/mail"), ("forge", "kagent/forge")] {
         let r = lab.delegate(Some(&actor(who))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
         assert_eq!(r.json(), json!({ "error": format!("{agent} may not use delegate") }));
@@ -651,7 +651,7 @@ async fn agent_without_consent_is_a_setup_gap() {
 
     // An allowed caller with no agent identity is the same gap.
     let mut c = config(&lab.entra_url, Duration::from_secs(600));
-    c.mail_agents.push("kagent/coder".into());
+    c.mail_agents.push("kagent/forge".into());
     let broker = Broker::new(
         c,
         Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
@@ -665,7 +665,7 @@ async fn agent_without_consent_is_a_setup_gap() {
         .put(&Link { oid: "oid-a".into(), upn: "a".into(), refresh_token: Secret::new(rt), linked_at: String::new() })
         .await
         .unwrap();
-    let r = call(authz_router(broker, Purpose::Mail), "GET", "/", Some(&actor("coder"))).await;
+    let r = call(authz_router(broker, Purpose::Mail), "GET", "/", Some(&actor("forge"))).await;
     assert_eq!(r.json(), json!({"error": crate::authz::NOT_SET_UP}), "{}", r.body);
 }
 
@@ -1025,7 +1025,7 @@ async fn agent_token_concurrent_is_single_flight() {
 #[tokio::test]
 async fn unknown_agent_refused() {
     let lab = lab().await;
-    let r = lab.token("kagent/coder", "oid-sam", Purpose::Mail).await;
+    let r = lab.token("kagent/forge", "oid-sam", Purpose::Mail).await;
     assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
     assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token request");
     assert!(lab.entra.imds.lock().unwrap().is_empty(), "no IMDS call");
@@ -1098,7 +1098,7 @@ fn agent_ids_parse() {
     let ids = AgentIds::parse("kagent/assistant=aaa-1, kagent/mail=bbb-2,,").unwrap();
     assert_eq!(ids.identity("kagent/assistant"), Some("aaa-1"));
     assert_eq!(ids.identity("kagent/mail"), Some("bbb-2"));
-    assert_eq!(ids.identity("kagent/coder"), None);
+    assert_eq!(ids.identity("kagent/forge"), None);
     assert_eq!(ids.identity("mail"), None);
     assert!(AgentIds::parse("").unwrap().map.is_empty());
     for bad in ["kagent/mail", "kagent/mail=", "=abc", "mail=abc", "kagent/mail=a,kagent/mail=b", "kagent/mail=a b"] {
@@ -1371,8 +1371,8 @@ async fn show_chart_only_for_charts_from() {
     testutil::log_lines();
     let lab = lab().await;
     let call = rpc("show_chart", chart()).to_string();
-    // The assistant and the coder pass.
-    for who in ["assist", "coder"] {
+    // The assistant and Forge pass.
+    for who in ["assist", "forge"] {
         let r = lab.charts("POST", Some(&actor(who)), call.clone()).await;
         assert_eq!(r.status, StatusCode::OK, "{who}: {}", r.body);
     }
@@ -1431,7 +1431,7 @@ async fn charts_route_housekeeping_passes_and_unreadable_is_refused() {
     // A body the broker can't read with certainty never passes here, whoever sends it: a
     // duplicate key could name another tool to the gateway than to the broker.
     let dup = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","name":"show_chart"}}"#;
-    for who in ["assist", "coder"] {
+    for who in ["assist", "forge"] {
         for body in [dup, "", "{nope"] {
             let r = lab.charts("POST", Some(&actor(who)), body).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {body:?}: {}", r.body);
@@ -1440,8 +1440,9 @@ async fn charts_route_housekeeping_passes_and_unreadable_is_refused() {
 }
 
 #[test]
-fn charts_from_defaults_to_the_assistant_and_coder() {
-    assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/coder"]);
+fn charts_from_defaults_to_the_assistant_and_forge() {
+    // Forge was kagent/coder: the old name is on no list (that agent no longer exists).
+    assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/forge"]);
     assert_eq!(crate::charts_from(Some(" kagent/assistant ,")), ["kagent/assistant"]);
 }
 
@@ -1715,7 +1716,7 @@ async fn batch_answer_by_other_person_is_404() {
     // The batch's status is the asking session's only: another session's id is 404.
     assert_eq!(lab.approval(&batch, "session-assist-b", 0).await.status, StatusCode::NOT_FOUND);
     // A session asked for under the wrong agent, or a person's batch from someone else's session.
-    let r = lab.ask_approval("session-assist", "kagent/coder", json!([search("a")]), "why").await;
+    let r = lab.ask_approval("session-assist", "kagent/forge", json!([search("a")]), "why").await;
     assert!(r.status.is_client_error(), "{}", r.body);
 }
 

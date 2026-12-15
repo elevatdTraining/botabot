@@ -54,18 +54,18 @@ value; rmcp's own logging is held to errors, and nothing below info is ever writ
 id is 1 to 64 characters of `A-Za-z0-9_-`; unknown fields are refused. The server checks the shape
 only, answers `shown`, and logs `show_chart ref` without the ids.
 
-The `coder` agent can call `show_chart` itself. After its turn, `delegate-mcp` reads the coder's
+Forge (`kagent/forge`, the coding agent) can call `show_chart` itself. After its turn, `delegate-mcp` reads Forge's
 stored task from kagent and adds one line per chart to its answer:
-`chart: {"conversation":"<coder conversation>","call":"<call id>"}` (at most 8; the ids come from
+`chart: {"conversation":"<Forge conversation>","call":"<call id>"}` (at most 8; the ids come from
 kagent, never from the model; a chart counts only if its call got `shown`). The assistant shows
 each with `{"ref": ...}` and doesn't retype the numbers. The app resolves a ref only when the
-conversation is one of this conversation's own coder children, loads the call with the person's
+conversation is one of this conversation's own Forge children, loads the call with the person's
 sign-in, and validates the chart again. Otherwise: "This chart couldn't be loaded".
 
 ## Who can call it
 
 It sits behind the `tools` gateway (`lab/cluster/charts.yaml`). The route's ext_authz asks
-`ms-broker`, whose `CHARTS_FROM` (`kagent/assistant,kagent/coder`) refuses any other agent with
+`ms-broker`, whose `CHARTS_FROM` (`kagent/assistant,kagent/forge`) refuses any other agent with
 403. The `charts` namespace has no egress at all, not even DNS, and only the `tools` gateway pods
 can reach it on 8080.
 

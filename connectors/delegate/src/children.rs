@@ -1,7 +1,7 @@
 //! Where each parent conversation's child conversations are remembered, so a restart of
-//! delegate-mcp doesn't start the coder (or mail) afresh: one ConfigMap per parent (person, caller,
+//! delegate-mcp doesn't start Forge (or mail) afresh: one ConfigMap per parent (person, caller,
 //! session) in delegate-mcp's own namespace, holding only ids — `data` maps each target
-//! (`kagent.coder` for `kagent/coder`) to `<child context id> <binding>`, the binding being a hash
+//! (`kagent.forge` for `kagent/forge`) to `<child context id> <binding>`, the binding being a hash
 //! of (person, caller, parent session, target) that [`KubeChildren::get`] checks, so an entry
 //! copied to another parent's ConfigMap (or another target's key) is discarded, not used. The
 //! ConfigMap's name is a hash of the person, caller and session, so none is spelled out; the annotation
@@ -66,7 +66,7 @@ impl Parent {
     }
 }
 
-/// A target as a ConfigMap data key: `kagent/coder` → `kagent.coder` (agent refs are
+/// A target as a ConfigMap data key: `kagent/forge` → `kagent.forge` (agent refs are
 /// `[a-z0-9-]/[a-z0-9-]`, so the dot can't be ambiguous).
 pub fn key(target: &str) -> String {
     target.replace('/', ".")

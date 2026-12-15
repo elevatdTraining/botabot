@@ -1,6 +1,6 @@
 [package]
 name = "ms-broker"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.95"
 description = "Links each person's Microsoft 365 once (Entra Agent ID) and answers the mail and delegate gateways' ext_authz with an agent token for that person"

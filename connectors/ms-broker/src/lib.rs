@@ -148,10 +148,10 @@ pub fn delegate_from(setting: Option<&str>) -> Vec<String> {
 }
 
 /// The agents that may call `show_chart` (any tool on the charts route, [`CHARTS_PATH`]):
-/// `CHARTS_FROM`, default `kagent/assistant,kagent/coder` (the coder shows the charts it makes;
+/// `CHARTS_FROM`, default `kagent/assistant,kagent/forge` (Forge shows the charts it makes;
 /// the probe, which holds the same origin, is the agent the isolation check proves refused).
 pub fn charts_from(setting: Option<&str>) -> Vec<String> {
-    agent_list(setting, &["kagent/assistant", "kagent/coder"])
+    agent_list(setting, &["kagent/assistant", "kagent/forge"])
 }
 
 /// An id that goes into a URL: letters, digits, `-` and `.` only.

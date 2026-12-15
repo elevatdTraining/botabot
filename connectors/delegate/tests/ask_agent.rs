@@ -437,7 +437,7 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
     let (meter_url, meter) = fake_meter().await;
     let config = Config {
         targets: Config::parse_targets(
-            "kagent/assistant=kagent/mail,kagent/coder;kagent/probe=kagent/mail,kagent/coder",
+            "kagent/assistant=kagent/mail,kagent/forge;kagent/probe=kagent/mail,kagent/forge",
         )
         .unwrap(),
         tainting: BTreeSet::from(["kagent/mail".to_string()]),
@@ -446,7 +446,7 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
         timeout,
         approval_from: BTreeSet::from(["kagent/assistant".to_string()]),
         approval_wait: Duration::from_secs(120),
-        limits: Config::parse_limits("kagent/coder=12000,keep-links").unwrap(),
+        limits: Config::parse_limits("kagent/forge=12000,keep-links").unwrap(),
         meter: Config::meter_from(Some(meter_url), Some(METER_TOKEN.into())).unwrap().map(quick_retry),
     };
     serve(Delegate::new(config.clone()).unwrap(), config, kagent, broker, meter).await
@@ -556,7 +556,7 @@ async fn tools_list_is_ask_agent_with_target_enum() {
     assert_eq!(names, BTreeSet::from(["ask_agent", "request_approval"]), "{list}");
     let ask = tools.iter().find(|t| t["name"] == "ask_agent").unwrap();
     let schema = &ask["inputSchema"];
-    assert_eq!(schema["properties"]["agent"]["enum"], json!(["kagent/coder", "kagent/mail"]), "{schema}");
+    assert_eq!(schema["properties"]["agent"]["enum"], json!(["kagent/forge", "kagent/mail"]), "{schema}");
     assert_eq!(schema["properties"]["task"]["type"], "string");
     let required: BTreeSet<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(required, BTreeSet::from(["agent", "task"]));
@@ -569,9 +569,9 @@ async fn target_not_allowed() {
     assert_eq!(v["error"], "I can't ask kagent/mail-probe", "{v}");
     let v = ask(&e.url, ASSISTANT, "kagent/nobody", "hi").await;
     assert_eq!(v["error"], "I can't ask kagent/nobody", "{v}");
-    for delegate in ["kagent/mail", "kagent/coder"] {
+    for delegate in ["kagent/mail", "kagent/forge"] {
         let stranger = Who { caller: Some(delegate), ..ASSISTANT };
-        for target in ["kagent/mail", "kagent/coder"] {
+        for target in ["kagent/mail", "kagent/forge"] {
             let v = ask(&e.url, stranger, target, "hi").await;
             assert_eq!(v["error"], format!("I can't ask {target}"), "a delegate can't delegate: {v}");
         }
@@ -784,9 +784,9 @@ async fn no_taint_for_other_targets() {
     let e = env().await;
     e.script(&[Reply::Complete("ctx-c", "code answer")]);
     let probe = Who { caller: Some("kagent/probe"), ..ASSISTANT };
-    let v = ask(&e.url, probe, "kagent/coder", "hi").await;
+    let v = ask(&e.url, probe, "kagent/forge", "hi").await;
     assert_eq!(v["answer"], "code answer", "{v}");
-    assert_eq!(e.seen()[0].path, "/agents/kagent/coder");
+    assert_eq!(e.seen()[0].path, "/agents/kagent/forge");
     assert!(e.taints().is_empty());
 }
 
@@ -979,7 +979,7 @@ async fn request_approval_stops_waiting_when_the_client_cancels() {
 
 // --- Per-target answer rules, the child's taint, and kept child conversations ---
 
-/// 9000 characters with a link at the start: longer than the strict cap, shorter than the coder's.
+/// 9000 characters with a link at the start: longer than the strict cap, shorter than Forge's.
 fn long_answer() -> String {
     format!("see https://github.com/o/r/pull/1 {}", "x".repeat(9000))
 }
@@ -1000,32 +1000,32 @@ impl Env {
 const PERSON_A: &str = "h.eyJvaWQiOiJwZXJzb24tYSJ9.s";
 const PERSON_B: &str = "h.eyJvaWQiOiJwZXJzb24tYiJ9.s";
 
-/// The coder, for a conversation that hasn't seen mail: the long cap, links kept, nothing tainted.
+/// Forge, for a conversation that hasn't seen mail: the long cap, links kept, nothing tainted.
 #[tokio::test]
-async fn coder_untainted_answer_is_long_with_links() {
+async fn forge_untainted_answer_is_long_with_links() {
     let e = env().await;
     e.script(&[Reply::Long("ctx-c", long_answer())]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
     assert_eq!(v["answer"].as_str().unwrap(), long_answer(), "{v}");
     assert_eq!((v["links_removed"].as_u64(), v["truncated"].as_bool()), (Some(0), Some(false)));
     assert_eq!(e.statuses(), vec!["sess-1".to_string()], "the parent's taint was asked");
     assert!(e.taints().is_empty(), "{:?}", e.taints());
-    // Over the coder's cap: cut at 12000.
+    // Over Forge's cap: cut at 12000.
     e.script(&[Reply::Long("ctx-c", "y".repeat(13000))]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "more").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "more").await;
     assert_eq!((v["answer"].as_str().unwrap().chars().count(), v["truncated"].as_bool()), (12000, Some(true)));
 }
 
-/// After mail, the coder's answer follows the strict rules, and its own conversation is tainted
+/// After mail, Forge's answer follows the strict rules, and its own conversation is tainted
 /// (so its outbound steps need the person's confirmation) before it can run anything: the
 /// conversation is created first, with no message, as the person; marked; only then is the task
 /// sent, in it.
 #[tokio::test]
-async fn coder_tainted_parent_is_strict_and_taints_the_child() {
+async fn forge_tainted_parent_is_strict_and_taints_the_child() {
     let e = env().await;
     e.script(&[Reply::Complete("ctx-m", "mail answer"), Reply::Long("ctx-unused", long_answer())]);
     ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
     let answer = v["answer"].as_str().unwrap();
     assert!(answer.starts_with("see [link removed] x"), "{answer:.60}");
     assert_eq!(answer.chars().count(), 6000);
@@ -1034,14 +1034,14 @@ async fn coder_tainted_parent_is_strict_and_taints_the_child() {
     let tools = e.tools();
     assert_eq!(tools.len(), 1, "{tools:?}");
     assert_eq!(tools[0].0, "create_session");
-    assert_eq!(tools[0].1["agent"], json!({"namespace": "kagent", "name": "coder"}));
+    assert_eq!(tools[0].1["agent"], json!({"namespace": "kagent", "name": "forge"}));
     assert!(tools[0].1.get("message").is_none(), "created without a message: {}", tools[0].1);
     assert_eq!(tools[0].2, "Bearer tok-person-secret");
     assert_eq!(
         e.taints(),
         vec![
             ("/taint".to_string(), json!({"session": "sess-1", "agent": "kagent/assistant"})),
-            ("/taint".to_string(), json!({"session": "made-1", "agent": "kagent/coder"})),
+            ("/taint".to_string(), json!({"session": "made-1", "agent": "kagent/forge"})),
         ]
     );
     let sent = &e.seen()[1];
@@ -1049,14 +1049,14 @@ async fn coder_tainted_parent_is_strict_and_taints_the_child() {
     assert!(sent.tainted, "the child was tainted before the task reached kagent");
     // The next ask in the same child conversation: checked as the person's, tainted again, then sent.
     e.script(&[Reply::Complete("ctx-unused", "short")]);
-    assert_eq!(ask(&e.url, ASSISTANT, "kagent/coder", "again").await["answer"], "short");
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/forge", "again").await["answer"], "short");
     assert_eq!(e.taints().len(), 3);
     assert_eq!(e.tools()[1].0, "get_session");
     assert_eq!(e.tools()[1].1["session_id"], "made-1");
     let sent = &e.seen()[2];
     assert_eq!(sent.body["params"]["message"]["contextId"], "made-1");
     assert!(sent.tainted);
-    assert!(log_lines().iter().any(|l| l.contains("target=kagent/coder") && l.contains("parent_tainted=true")));
+    assert!(log_lines().iter().any(|l| l.contains("target=kagent/forge") && l.contains("parent_tainted=true")));
 }
 
 /// Mail's answers are strict whatever ANSWER_LIMITS says, and mail asks never ask the broker.
@@ -1070,11 +1070,11 @@ async fn mail_is_always_strict() {
     assert!(e.statuses().is_empty());
     assert!(e.tools().is_empty(), "mail's conversation isn't made ahead: {:?}", e.tools());
     let mut c = e.config.clone();
-    c.limits = Config::parse_limits("kagent/mail=12000,keep-links;kagent/coder=12000,keep-links").unwrap();
+    c.limits = Config::parse_limits("kagent/mail=12000,keep-links;kagent/forge=12000,keep-links").unwrap();
     assert_eq!(c.limits_for("kagent/mail", false), delegate_mcp::Limits::STRICT);
-    assert_eq!(c.limits_for("kagent/coder", true), delegate_mcp::Limits::STRICT);
+    assert_eq!(c.limits_for("kagent/forge", true), delegate_mcp::Limits::STRICT);
     assert_eq!(c.limits_for("kagent/other", false), delegate_mcp::Limits::STRICT);
-    assert_eq!(c.limits_for("kagent/coder", false), delegate_mcp::Limits { max_chars: 12000, keep_links: true });
+    assert_eq!(c.limits_for("kagent/forge", false), delegate_mcp::Limits { max_chars: 12000, keep_links: true });
 }
 
 /// The broker can't say whether the parent is tainted: taken as tainted.
@@ -1083,9 +1083,9 @@ async fn unknown_parent_taint_is_strict() {
     let e = env().await;
     e.broker.status_fails.store(true, std::sync::atomic::Ordering::SeqCst);
     e.script(&[Reply::Long("ctx-unused", long_answer())]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
     assert_eq!(v["answer"].as_str().unwrap().chars().count(), 6000, "{v}");
-    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "made-1", "agent": "kagent/coder"}))]);
+    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "made-1", "agent": "kagent/forge"}))]);
     assert!(e.seen()[0].tainted);
 }
 
@@ -1095,7 +1095,7 @@ async fn unknown_parent_taint_is_strict() {
 async fn child_taint_failure_sends_nothing() {
     let e = env_with(StatusCode::INTERNAL_SERVER_ERROR, Duration::from_secs(10)).await;
     e.taint_session("sess-1");
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
     assert!(v.get("answer").is_none(), "{v}");
     assert!(v["error"].as_str().unwrap().contains("wasn't asked"), "{v}");
     assert!(e.seen().is_empty(), "the task reached kagent: {:?}", e.seen());
@@ -1105,10 +1105,10 @@ async fn child_taint_failure_sends_nothing() {
     // A remembered child that can't be marked isn't asked either.
     let e = env().await;
     e.script(&[Reply::Complete("ctx-c", "first")]);
-    ask(&e.url, ASSISTANT, "kagent/coder", "one").await;
+    ask(&e.url, ASSISTANT, "kagent/forge", "one").await;
     e.taint_session("sess-1");
     *e.broker.status_override.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "two").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "two").await;
     assert!(v["error"].as_str().unwrap().contains("wasn't asked"), "{v}");
     assert_eq!(v["context_id"], "ctx-c");
     assert_eq!(e.seen().len(), 1, "the second task reached kagent");
@@ -1120,8 +1120,8 @@ async fn create_failure_sends_nothing() {
     let e = env().await;
     e.taint_session("sess-1");
     e.kagent.create_fails.store(true, std::sync::atomic::Ordering::SeqCst);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
-    assert!(v["error"].as_str().unwrap().starts_with("could not start coder's conversation"), "{v}");
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
+    assert!(v["error"].as_str().unwrap().starts_with("could not start forge's conversation"), "{v}");
     assert!(e.seen().is_empty());
     assert!(e.taints().is_empty());
 }
@@ -1132,11 +1132,11 @@ async fn create_failure_sends_nothing() {
 async fn remembered_child_not_theirs_is_not_tainted() {
     let e = env().await;
     e.script(&[Reply::Complete("ctx-c", "first"), Reply::Complete("ctx-unused", "second")]);
-    ask(&e.url, ASSISTANT, "kagent/coder", "one").await;
+    ask(&e.url, ASSISTANT, "kagent/forge", "one").await;
     // ctx-c now belongs to someone else, as far as kagent is concerned.
-    e.kagent.sessions.lock().unwrap().insert("ctx-c".into(), ("kagent/coder".into(), "Bearer someone-else".into()));
+    e.kagent.sessions.lock().unwrap().insert("ctx-c".into(), ("kagent/forge".into(), "Bearer someone-else".into()));
     e.taint_session("sess-1");
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "two").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "two").await;
     assert_eq!(v["context_id"], "made-1", "{v}");
     assert!(!e.taints().iter().any(|(_, b)| b["session"] == "ctx-c"), "{:?}", e.taints());
     assert!(e.seen()[1].tainted);
@@ -1150,8 +1150,8 @@ async fn children_are_per_person() {
     e.script(&[Reply::Complete("ctx-a", "one"), Reply::Complete("ctx-b", "two")]);
     let a = Who { token: Some(PERSON_A), ..ASSISTANT };
     let b = Who { token: Some(PERSON_B), ..ASSISTANT };
-    assert_eq!(ask(&e.url, a, "kagent/coder", "one").await["context_id"], "ctx-a");
-    assert_eq!(ask(&e.url, b, "kagent/coder", "two").await["context_id"], "ctx-b");
+    assert_eq!(ask(&e.url, a, "kagent/forge", "one").await["context_id"], "ctx-a");
+    assert_eq!(ask(&e.url, b, "kagent/forge", "two").await["context_id"], "ctx-b");
     assert!(e.seen()[1].body["params"]["message"].get("contextId").is_none(), "{:?}", e.seen()[1].body);
     assert_eq!(delegate_mcp::person_of(PERSON_A), "person-a");
 }
@@ -1245,11 +1245,11 @@ async fn child_conversation_survives_a_restart() {
     )
     .await;
     e.script(&[Reply::Complete("ctx-c", "made it"), Reply::Complete("ctx-unused", "again")]);
-    assert_eq!(ask(&first.url, ASSISTANT, "kagent/coder", "write it task-secret").await["context_id"], "ctx-c");
+    assert_eq!(ask(&first.url, ASSISTANT, "kagent/forge", "write it task-secret").await["context_id"], "ctx-c");
     let maps = kube.maps.lock().unwrap().clone();
     let cm = &maps[&name("-", "kagent/assistant", "sess-1")];
-    let bound = binding("-", "kagent/assistant", "sess-1", "kagent/coder");
-    assert_eq!(cm["data"], json!({"kagent.coder": format!("ctx-c {bound}")}));
+    let bound = binding("-", "kagent/assistant", "sess-1", "kagent/forge");
+    assert_eq!(cm["data"], json!({"kagent.forge": format!("ctx-c {bound}")}));
     assert_eq!(cm["metadata"]["labels"]["botabot.dev/delegate-children"], "true");
     assert!(!cm.to_string().contains("sess-1") && !cm.to_string().contains("task-secret"), "{cm}");
     assert!(kube.auth.lock().unwrap().iter().all(|a| a == "Bearer sa-token"));
@@ -1262,15 +1262,15 @@ async fn child_conversation_survives_a_restart() {
         e.meter.clone(),
     )
     .await;
-    let v = ask(&second.url, ASSISTANT, "kagent/coder", "again").await;
+    let v = ask(&second.url, ASSISTANT, "kagent/forge", "again").await;
     assert_eq!(v["context_id"], "ctx-c", "{v}");
     assert_eq!(e.seen()[1].body["params"]["message"]["contextId"], "ctx-c");
     // A stale one is forgotten in the store too.
     e.script(&[Reply::NotFound, Reply::Complete("ctx-n", "new")]);
-    assert_eq!(ask(&second.url, ASSISTANT, "kagent/coder", "three").await["context_id"], "ctx-n");
+    assert_eq!(ask(&second.url, ASSISTANT, "kagent/forge", "three").await["context_id"], "ctx-n");
     assert_eq!(
         kube.maps.lock().unwrap()[&name("-", "kagent/assistant", "sess-1")]["data"],
-        json!({"kagent.coder": format!("ctx-n {bound}")})
+        json!({"kagent.forge": format!("ctx-n {bound}")})
     );
     // An entry copied from another parent's ConfigMap (or under another target) isn't used.
     {
@@ -1281,7 +1281,7 @@ async fn child_conversation_survives_a_restart() {
     }
     e.script(&[Reply::Complete("ctx-9", "nine")]);
     let other = Who { session: Some("sess-9"), ..ASSISTANT };
-    assert_eq!(ask(&second.url, other, "kagent/coder", "nine").await["context_id"], "ctx-9");
+    assert_eq!(ask(&second.url, other, "kagent/forge", "nine").await["context_id"], "ctx-9");
     assert!(e.seen().last().unwrap().body["params"]["message"].get("contextId").is_none());
     assert!(log_lines().iter().any(|l| l.contains("isn't bound to this parent")));
     // The sweep keeps a parent used now and removes one idle past the TTL; it leaves a ConfigMap
@@ -1311,17 +1311,17 @@ async fn children_store_errors_fail_open() {
         .with_store(KubeChildren::new(&api, "delegate", &token_file(), None).unwrap());
     let env2 = serve(d, e.config.clone(), e.kagent.clone(), e.broker.clone(), e.meter.clone()).await;
     e.script(&[Reply::Complete("ctx-c", "fine")]);
-    assert_eq!(ask(&env2.url, ASSISTANT, "kagent/coder", "write").await["answer"], "fine");
+    assert_eq!(ask(&env2.url, ASSISTANT, "kagent/forge", "write").await["answer"], "fine");
     assert!(log_lines().iter().any(|l| l.contains("children store")));
 }
 
 #[test]
 fn config_parses_limits() {
-    let l = Config::parse_limits(" kagent/coder=12000,keep-links ; kagent/x=500 ").unwrap();
-    assert_eq!(l["kagent/coder"], delegate_mcp::Limits { max_chars: 12000, keep_links: true });
+    let l = Config::parse_limits(" kagent/forge=12000,keep-links ; kagent/x=500 ").unwrap();
+    assert_eq!(l["kagent/forge"], delegate_mcp::Limits { max_chars: 12000, keep_links: true });
     assert_eq!(l["kagent/x"], delegate_mcp::Limits { max_chars: 500, keep_links: false });
     assert!(Config::parse_limits("").unwrap().is_empty());
-    for bad in ["kagent/coder", "kagent/coder=0", "kagent/coder=40000", "kagent/coder=10,links", "x=10"] {
+    for bad in ["kagent/forge", "kagent/forge=0", "kagent/forge=40000", "kagent/forge=10,links", "x=10"] {
         assert!(Config::parse_limits(bad).is_err(), "{bad:?}");
     }
 }
@@ -1367,19 +1367,19 @@ async fn reports_new_child() {
     assert_eq!(person, "Bearer tok-person-secret", "the person's own Authorization, as sent to kagent");
     ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
     assert_eq!(e.wait_links(2).await.len(), 1, "a reused child isn't reported again");
-    // Tainted parent: the coder's child is made up front and reported, once.
+    // Tainted parent: Forge's child is made up front and reported, once.
     e.script(&[Reply::Long("ctx-unused", long_answer()), Reply::Complete("ctx-unused", "again")]);
-    ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
-    assert_eq!(e.wait_links(2).await[1], link("sess-1", "made-1", "kagent/coder"));
-    ask(&e.url, ASSISTANT, "kagent/coder", "again").await;
-    assert_eq!(e.wait_links(3).await.len(), 2, "the remembered coder child isn't reported again");
+    ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
+    assert_eq!(e.wait_links(2).await[1], link("sess-1", "made-1", "kagent/forge"));
+    ask(&e.url, ASSISTANT, "kagent/forge", "again").await;
+    assert_eq!(e.wait_links(3).await.len(), 2, "the remembered Forge child isn't reported again");
     // A stale child: the fresh one is reported.
     let other = Who { session: Some("sess-r2"), ..ASSISTANT };
     e.script(&[Reply::Complete("ctx-r2", "one"), Reply::NotFound, Reply::Complete("ctx-r3", "two")]);
-    ask(&e.url, other, "kagent/coder", "one").await;
-    ask(&e.url, other, "kagent/coder", "two").await;
+    ask(&e.url, other, "kagent/forge", "one").await;
+    ask(&e.url, other, "kagent/forge", "two").await;
     let links = e.wait_links(4).await;
-    assert_eq!(links[2..], [link("sess-r2", "ctx-r2", "kagent/coder"), link("sess-r2", "ctx-r3", "kagent/coder")]);
+    assert_eq!(links[2..], [link("sess-r2", "ctx-r2", "kagent/forge"), link("sess-r2", "ctx-r3", "kagent/forge")]);
 }
 
 /// An untainted child is reported when its id first shows in the stream, while its turn runs.
@@ -1388,8 +1388,8 @@ async fn reports_untainted_child_mid_turn() {
     let e = env_with(StatusCode::NO_CONTENT, Duration::from_secs(30)).await;
     e.script(&[Reply::Hang("ctx-mid")]);
     let url = e.url.clone();
-    let pending = tokio::spawn(async move { ask(&url, ASSISTANT, "kagent/coder", "slow").await });
-    assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-mid", "kagent/coder")]);
+    let pending = tokio::spawn(async move { ask(&url, ASSISTANT, "kagent/forge", "slow").await });
+    assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-mid", "kagent/forge")]);
     assert!(!pending.is_finished(), "reported before the turn ended");
     pending.abort();
 }
@@ -1415,7 +1415,7 @@ async fn meter_down_does_not_fail_ask() {
     e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-unused", "fine")]);
     let started = std::time::Instant::now();
-    assert_eq!(ask(&e.url, ASSISTANT, "kagent/coder", "hi").await["answer"], "fine");
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/forge", "hi").await["answer"], "fine");
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     assert!(e.seen()[0].tainted, "still made, marked, then sent");
     // meter unreachable.
@@ -1532,13 +1532,13 @@ fn config_meter() {
     assert!(Config::meter_from(Some("http://m?x=1".into()), Some("t".into())).is_err());
 }
 
-// --- charts the coder showed: passed on as `chart:` lines, from the stored task ---
+// --- charts Forge showed: passed on as `chart:` lines, from the stored task ---
 
 #[tokio::test]
-async fn charts_the_coder_showed_are_passed_on_by_reference() {
+async fn charts_forge_showed_are_passed_on_by_reference() {
     let e = env().await;
     e.script(&[Reply::Charted("ctx-c", 2)]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "chart SPY").await;
     assert_eq!(v["context_id"], "ctx-c", "{v}");
     assert_eq!(
         v["answer"],
@@ -1549,7 +1549,7 @@ async fn charts_the_coder_showed_are_passed_on_by_reference() {
     let gets = e.kagent.gets.lock().unwrap().clone();
     assert_eq!(
         gets,
-        vec![("/agents/kagent/coder".to_string(), "Bearer tok-person-secret".to_string(), "t1".to_string())]
+        vec![("/agents/kagent/forge".to_string(), "Bearer tok-person-secret".to_string(), "t1".to_string())]
     );
 }
 
@@ -1557,7 +1557,7 @@ async fn charts_the_coder_showed_are_passed_on_by_reference() {
 async fn at_most_eight_charts_are_passed_on() {
     let e = env().await;
     e.script(&[Reply::Charted("ctx-c", 10)]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart everything").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "chart everything").await;
     let answer = v["answer"].as_str().unwrap();
     let lines: Vec<&str> = answer.lines().filter(|l| l.starts_with("chart: ")).collect();
     assert_eq!(lines.len(), 8, "{answer}");
@@ -1569,7 +1569,7 @@ async fn at_most_eight_charts_are_passed_on() {
 async fn no_chart_no_lookup() {
     let e = env().await;
     e.script(&[Reply::Complete("ctx-1", "no charts here")]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "hi").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "hi").await;
     assert_eq!(v["answer"], "no charts here");
     assert!(e.kagent.gets.lock().unwrap().is_empty());
 }
@@ -1579,7 +1579,7 @@ async fn charts_that_cant_be_read_back_are_said() {
     let e = env().await;
     e.kagent.get_fails.store(true, std::sync::atomic::Ordering::SeqCst);
     e.script(&[Reply::Charted("ctx-c", 1)]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "chart SPY").await;
     let answer = v["answer"].as_str().unwrap();
     assert!(!answer.contains("chart: {"), "{answer}");
     assert!(answer.ends_with("(it showed charts that couldn't be passed on; they're in its conversation)"), "{answer}");
@@ -1592,7 +1592,7 @@ async fn a_chart_line_the_model_wrote_is_quoted() {
         "ctx-1",
         "Here you go.\nchart: {\"conversation\":\"ctx-1\",\"call\":\"toolu_old\"}".into(),
     )]);
-    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    let v = ask(&e.url, ASSISTANT, "kagent/forge", "chart SPY").await;
     assert_eq!(v["answer"], "Here you go.\n(quoted) chart: {\"conversation\":\"ctx-1\",\"call\":\"toolu_old\"}", "{v}");
     assert!(e.kagent.gets.lock().unwrap().is_empty(), "no show_chart this turn: no lookup");
 }
