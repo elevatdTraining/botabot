@@ -24,8 +24,10 @@ mod schedules_view;
 mod github_view;
 #[path = "m365_view.rs"]
 mod m365_view;
+#[path = "naming_view.rs"]
+mod naming_view;
 
-actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
+actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations]);
 
 /// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
 macro_rules! secondary {
@@ -109,6 +111,10 @@ pub struct Fleet {
     _agents_task: Option<Task<()>>,
     kagent_past: KagentPast,
     _kagent_past_task: Option<Task<()>>,
+    /// The conversation's name field, while the person renames it.
+    rename: Entity<InputState>,
+    renaming: bool,
+    naming: naming_view::Naming,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
 }
@@ -204,6 +210,14 @@ impl Fleet {
 
         let board = schedules_view::Board::new(window, cx);
 
+        // Renaming a conversation: Enter keeps the name; leaving the field (or Escape) doesn't.
+        let rename = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
+        subs.push(cx.subscribe_in(&rename, window, |this, _, e: &InputEvent, window, cx| match e {
+            InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+            InputEvent::Blur => this.cancel_rename(cx),
+            _ => {}
+        }));
+
         // Tab in the composer takes the first suggestion. This has to run before key bindings:
         // the textarea binds Tab to indent, and bindings win over key-down handlers.
         let fleet = cx.entity().downgrade();
@@ -267,6 +281,9 @@ impl Fleet {
             _agents_task: None,
             kagent_past: KagentPast::Idle,
             _kagent_past_task: None,
+            rename,
+            renaming: false,
+            naming: naming_view::Naming::default(),
             _subs: subs,
             _ticker: ticker,
         };
@@ -417,6 +434,7 @@ impl Fleet {
             kagent_agent: agent,
             conversation: None,
             read_only: false,
+            manual_name: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -623,6 +641,7 @@ impl Fleet {
             kagent_agent: String::new(),
             conversation: None,
             read_only: false,
+            manual_name: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -759,6 +778,7 @@ impl Fleet {
         self.selected = Some(ix);
         self.composing = false;
         self.scheduling = false;
+        self.renaming = false;
         if switching {
             self.adding = false;
         }
@@ -801,6 +821,8 @@ impl Fleet {
             kagent_agent: String::new(),
             conversation: None,
             read_only: false,
+            // A name typed here is the person's own.
+            manual_name: !text(&f.name, cx).is_empty(),
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -1203,6 +1225,7 @@ impl Fleet {
                     .gap_1()
                     .children(cards),
             )
+            .children(self.render_name_these(cx).map(|row| div().px_2().pt_1().child(row)))
             .child(
                 div().px_2().pt_2().border_t_1().border_color(theme::border()).child(
                     div()
@@ -1608,6 +1631,9 @@ impl Fleet {
         let chips: Vec<(usize, String, Status)> =
             group.iter().zip(&shorts).map(|(&i, short)| (i, short.clone(), self.sessions[i].read(cx).status)).collect();
         let hints = self.hints(cx);
+        let (name, ro) = (session.read(cx).config.name.clone(), session.read(cx).config.read_only);
+        let title = self.render_title(name, ro, cx);
+        let renaming = self.renaming;
         let s = session.read(cx);
         let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
@@ -1648,7 +1674,7 @@ impl Fleet {
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(s.config.name.clone()))
+                            .child(title)
                             .child(div().text_sm().text_color(status_color(s.status)).child(s.status.label())),
                     )
                     .child(div().text_xs().text_color(theme::text_muted()).truncate().child(meta)),
@@ -1669,6 +1695,12 @@ impl Fleet {
             .when(read_only, |d| {
                 let a = session.clone();
                 d.child(button("refresh", "Refresh", Kind::Ghost).on_click(move |_, _, cx| a.update(cx, |s, cx| s.reload_history(cx))))
+            })
+            .when(!read_only && !renaming, |d| {
+                d.child(
+                    button("rename", "Rename", Kind::Ghost)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_rename(window, cx))),
+                )
             })
             .child(
                 button("remove", "Remove", Kind::Danger)
@@ -2307,6 +2339,7 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_interrupt))
             .on_action(cx.listener(Self::on_shortcuts))
+            .on_action(cx.listener(Self::on_name_conversations))
             .relative()
             .size_full()
             .flex()
@@ -2334,6 +2367,7 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
         kagent_agent: agent.to_owned(),
         conversation: None,
         read_only: false,
+        manual_name: false,
     })
 }
 

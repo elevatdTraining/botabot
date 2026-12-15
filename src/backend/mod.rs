@@ -109,6 +109,10 @@ pub struct SessionConfig {
     /// work for the assistant). Its transcript is loaded; nothing is sent to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The person named this conversation (typed in the form, or renamed it): it's never named
+    /// automatically. meter's `manual_name` says the same for other devices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_name: bool,
 }
 
 /// Commands from the UI to a running session.

@@ -7,6 +7,7 @@ mod catchup;
 mod commands;
 mod fleet;
 mod history;
+mod naming;
 mod server;
 mod session;
 mod settings;
@@ -27,6 +28,7 @@ fn main() {
             items: vec![
                 MenuItem::action("Settings…", fleet::OpenSettings),
                 MenuItem::action("Keyboard Shortcuts", fleet::ShowShortcuts),
+                MenuItem::action("Name These for Me", fleet::NameConversations),
                 MenuItem::separator(),
                 MenuItem::action("Quit Botabot", fleet::Quit),
             ],

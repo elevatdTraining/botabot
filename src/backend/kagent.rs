@@ -387,11 +387,15 @@ pub(crate) fn base_url(kagent_url: &str) -> &str {
 
 /// Calls one of kagent's MCP tools (stateless streamable HTTP) and returns the raw reply.
 fn mcp_call(kagent_url: &str, tool: &str, arguments: Value) -> anyhow::Result<String> {
+    mcp_call_with(kagent_url, bearer("")?.as_deref(), tool, arguments)
+}
+
+/// [`mcp_call`] with the token already in hand.
+fn mcp_call_with(kagent_url: &str, token: Option<&str>, tool: &str, arguments: Value) -> anyhow::Result<String> {
     let url = format!("{}/mcp", base_url(kagent_url));
-    let token = bearer("")?;
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}});
-    let resp = with_auth(agent().post(&url), token.as_deref())
+    let resp = with_auth(agent().post(&url), token)
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2025-06-18")
         .send_json(&body)
@@ -491,6 +495,86 @@ fn parse_session_list(text: &str) -> anyhow::Result<Vec<PastKagentSession>> {
             })
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Conversation names: kagent's `rename_session`, meter's `/conversation-meta`, `/namer`.
+// All reached through the kagent gateway with the person's own token (`bearer("")`).
+// ---------------------------------------------------------------------------
+
+/// meter's naming state for one kagent context: whether the person named the conversation
+/// themselves, and after how many of their messages it was last named automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Meta {
+    pub manual_name: bool,
+    pub named_turns: u8,
+}
+
+/// Naming calls are small; a stuck gateway mustn't hold a naming thread for long.
+const NAMING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn naming_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(NAMING_TIMEOUT))
+        .build()
+        .into()
+}
+
+fn meta_url(kagent_url: &str, ctx: &str) -> String {
+    format!("{}/conversation-meta/{ctx}", base_url(kagent_url))
+}
+
+/// `GET /conversation-meta/{ctx}` from meter.
+pub fn meta(kagent_url: &str, token: Option<&str>, ctx: &str) -> anyhow::Result<Meta> {
+    let url = meta_url(kagent_url, ctx);
+    let mut resp = with_auth(naming_agent().get(&url), token).call().with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
+    }
+    Ok(resp.body_mut().read_json()?)
+}
+
+/// `PUT /conversation-meta/{ctx}`: replaces the whole [`Meta`].
+pub fn put_meta(kagent_url: &str, token: Option<&str>, ctx: &str, meta: &Meta) -> anyhow::Result<()> {
+    let url = meta_url(kagent_url, ctx);
+    let resp = with_auth(naming_agent().put(&url), token).send_json(meta).with_context(|| format!("PUT {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
+    }
+    Ok(())
+}
+
+/// The longest message sent to `/namer`, in characters (the first words carry the topic).
+pub const NAMER_MESSAGE_CHARS: usize = 1000;
+
+/// Asks namer for a name for conversation `ctx` from the person's first (and second) message.
+/// `Ok(None)`: namer has no usable name, keep the current one. Any other answer (404 not yours
+/// or no such conversation, 401, 400, 413, 429) is an error starting `HTTP <status>`.
+pub fn name_conversation(kagent_url: &str, token: Option<&str>, ctx: &str, messages: &[String]) -> anyhow::Result<Option<String>> {
+    let url = format!("{}/namer", base_url(kagent_url));
+    let messages: Vec<String> = messages.iter().take(2).map(|m| m.chars().take(NAMER_MESSAGE_CHARS).collect()).collect();
+    let body = json!({"context": ctx, "messages": messages});
+    let mut resp = with_auth(naming_agent().post(&url), token).send_json(&body).with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
+    }
+    let reply: Value = resp.body_mut().read_json().context("namer's reply isn't JSON")?;
+    Ok(reply.get("name").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// An error from [`name_conversation`] that is namer's rate limit.
+pub fn is_rate_limited(e: &anyhow::Error) -> bool {
+    format!("{e:#}").starts_with("HTTP 429")
+}
+
+/// Renames kagent session `ctx` (kagent's `rename_session` MCP tool).
+pub fn rename_session(kagent_url: &str, token: Option<&str>, ctx: &str, name: &str) -> anyhow::Result<()> {
+    let text = mcp_call_with(kagent_url, token, "rename_session", json!({"session_id": ctx, "name": name}))?;
+    mcp_result("rename_session", &text).map(|_| ())
 }
 
 /// The session's prompts, oldest first (one per turn; replies aren't fetched).

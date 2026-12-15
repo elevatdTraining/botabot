@@ -34,7 +34,7 @@ impl Fleet {
     }
 
     /// Called whenever a session changes: when a kagent turn ends, ask the broker whether the
-    /// agent tried to use GitHub before it was linked.
+    /// agent tried to use GitHub before it was linked, and maybe name the conversation.
     pub(super) fn watch_turns(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
         let s = session.read(cx);
         let (status, kagent) = (s.status, s.config.backend == BackendKind::Kagent);
@@ -44,6 +44,9 @@ impl Fleet {
         let turn_ended = before == Some(Status::Working) && status != Status::Working;
         if kagent && self.account.is_some() && turn_ended {
             self.refresh_github(cx);
+        }
+        if kagent && turn_ended {
+            self.name_after_turn(session, cx);
         }
         if kagent {
             self.watch_m365(&agent, context.as_deref(), turn_ended, cx);
