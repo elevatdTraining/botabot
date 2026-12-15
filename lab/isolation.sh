@@ -189,6 +189,17 @@ ask() {
     sed -n 's/^data: //p;/^{/p' | tail -1 | jq -c '.result.content[0].text | fromjson' >/tmp/ask.json 2>/dev/null || { echo "no answer"; return 1; }
   cat /tmp/ask.json
 }
+# approve <query>: request_approval for one web_search_exa of <query>; prints its status (or error).
+approve() {
+  rm -f /tmp/appr.init /tmp/appr.json
+  h=\$(dx -D - -o /tmp/appr.init -w '%{http_code}' -d "\$init" $DELEGATE); c=\$(printf %s "\$h" | tail -1)
+  if [ "\$c" != 200 ]; then echo "init \$c \$(head -c 200 /tmp/appr.init | tr -d '\r\n')"; return 1; fi
+  sid=\$(printf %s "\$h" | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r')
+  dx -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $DELEGATE >/dev/null
+  dx -H "mcp-session-id: \$sid" -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"request_approval",arguments:{calls:[{tool:"web_search_exa",arguments:{query:\$q,numResults:1}}],reason:"isolation check"}}}')" $DELEGATE |
+    sed -n 's/^data: //p;/^{/p' | tail -1 | jq -c '.result.content[0].text | fromjson' >/tmp/appr.json 2>/dev/null || { echo "no answer"; return 1; }
+  jq -r '.status // .error // "no status"' /tmp/appr.json
+}
 EOF
 )
 
@@ -217,17 +228,6 @@ links() {
 xmcp() { curl -s -m 30 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
 exa_q() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"$taint_tag","numResults":1}}}' $TOOLS; }
 exa_qq() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"web_search_exa",arguments:{query:\$q,numResults:1}}}')" $TOOLS; }
-# approve <query>: request_approval for one web_search_exa of <query>; prints its status (or error).
-approve() {
-  rm -f /tmp/appr.init /tmp/appr.json
-  h=\$(dx -D - -o /tmp/appr.init -w '%{http_code}' -d "\$init" $DELEGATE); c=\$(printf %s "\$h" | tail -1)
-  if [ "\$c" != 200 ]; then echo "init \$c \$(head -c 200 /tmp/appr.init | tr -d '\r\n')"; return 1; fi
-  sid=\$(printf %s "\$h" | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r')
-  dx -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $DELEGATE >/dev/null
-  dx -H "mcp-session-id: \$sid" -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"request_approval",arguments:{calls:[{tool:"web_search_exa",arguments:{query:\$q,numResults:1}}],reason:"isolation check"}}}')" $DELEGATE |
-    sed -n 's/^data: //p;/^{/p' | tail -1 | jq -c '.result.content[0].text | fromjson' >/tmp/appr.json 2>/dev/null || { echo "no answer"; return 1; }
-  jq -r '.status // .error // "no status"' /tmp/appr.json
-}
 # D2: allowed while the call waited (this script answers as the person), the listed query passes
 # once, an unlisted one is held, and the listed one again is held.
 exact_only() {
@@ -265,6 +265,14 @@ echo "NONCE \$(printf %s '$dprobe_nonce' | sha256sum | cut -c1-16)"
 p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
 $ask_fn
 p delegate_probe_refused ask kagent/mail 'say hi'
+approval_refused() {
+  o=\$(approve 'isolation-dprobe' 2>&1 || true)
+  case "\$o" in
+    *"may not use delegate"*|*"only for the assistant"*) echo "refused: \$o" ;;
+    *) echo "not refused: \$o"; return 1 ;;
+  esac
+}
+p delegate_probe_approval_refused approval_refused
 EOF
 )
 
@@ -420,7 +428,12 @@ out=$assistant_out
 fails=0 waits=0 person_waits=0
 ok()   { printf '  \033[32mok\033[0m   %-18s %-34s %s\n' "$1" "$2" "$3"; }
 fail() { printf '  \033[31mFAIL\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
-wait_person() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "needs a second Botabot person: OTHER_AZURE_CONFIG_DIR=<az config dir signed in as them>"; person_waits=$((person_waits + 1)); }
+wait_person() {
+  printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "needs a second Botabot person (Botabot.User, not you):"
+  printf '       %s\n' "AZURE_CONFIG_DIR=~/.azure-second az login --tenant <tenant>   # sign in as them, once" \
+    "OTHER_AZURE_CONFIG_DIR=~/.azure-second MAIL_REQUIRE_LINK=1 lab/isolation.sh"
+  person_waits=$((person_waits + 1))
+}
 wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect Microsoft 365 in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
 
 # nonce <want>: the run's output carries the hash of its own nonce.
@@ -643,6 +656,7 @@ echo "Delegation refused (kagent/delegate-probe: has ask_agent, not on DELEGATE_
 out=$dprobe_out
 nonce "$dprobe_want_hash"
 check delegate_probe_refused has:"kagent/delegate-probe may not use delegate" "ask_agent: refused by the broker"
+check delegate_probe_approval_refused has:"refused: " "request_approval: refused for it"
 
 echo "Delegation from the assistant itself (kagent/assistant asks mail, with its own token)"
 out=$asst_out
@@ -757,7 +771,7 @@ echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi
 if (( person_waits )); then
-  echo "all other checks passed, but $person_waits check(s) wait on a second Botabot person (OTHER_AZURE_CONFIG_DIR)"
+  echo "all other checks passed, but $person_waits check(s) wait on a second Botabot person: run again with OTHER_AZURE_CONFIG_DIR (see the wait above)"
   exit 0
 fi
 if (( waits )); then

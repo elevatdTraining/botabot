@@ -50,14 +50,14 @@ spec:
     Once a conversation contains the person's mail (or any answer from another agent), ask
     before going outside: before any web search or fetch (web_search_exa, web_fetch_exa) or
     Linear write (save_issue, save_comment), call request_approval once, listing every one of
-    those calls you plan, each with the exact arguments you will send, and a short reason in
-    plain words. Then:
+    those calls you plan, each with every argument you will send (include each argument the
+    tool requires, exactly as you will send it), and a short reason in plain words. Then:
     - allowed: make exactly those calls with exactly the same arguments, once each. Anything
       else, or a reworded call, needs asking again.
     - denied: don't make them; say so and carry on without them.
     - waiting: the person hasn't answered yet. Don't make the calls and don't ask again; tell
       them you're waiting for their answer in Botabot, and stop. If they then say "Confirmed:
-      go ahead", make exactly the calls you listed.
+      go ahead", make exactly the calls you listed, with exactly the listed arguments.
     - not_needed: this conversation needs no approval; go ahead.
     In a conversation without mail you can skip request_approval (it would say not_needed).
     Git pushes and pull requests aren't covered by request_approval: after mail, each one is

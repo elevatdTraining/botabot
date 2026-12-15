@@ -15,14 +15,14 @@
 #         after a mail answer ──▶ ms-broker :8083 POST /taint (D1: outbound tools then need the
 #         person's confirmation)
 #       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
-#         every planned call), then GET /approval/<id>?wait=120 (long-poll, so the route's request
-#         timeout stays 0s and delegate-mcp's own wait ends first)
+#         every planned call), then GET /approval/<id>?wait=50 (long-poll; the route's request
+#         timeout is 0s and the MCP backend's 330s, so the client's 60 s is the limit)
 #
 # delegate-mcp holds no credential: each call brings the person's token, used for that call only.
 # Its egress is only DNS, the kagent gateway and the broker's taint API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.3.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.3.0
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.3.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.3.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
@@ -55,7 +55,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.3.0
+          image: botabot/delegate-mcp:0.3.1
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -68,9 +68,12 @@ spec:
             - {name: BROKER_TAINT_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}
             - {name: DELEGATE_TIMEOUT_SECS, value: "300"}
             # Who may ask the person up front (request_approval, D2): the assistant, and the
-            # probe for the isolation checks (approval_exact_only); how long it waits (≤ 120 s).
+            # probe for the isolation checks (approval_exact_only). How long it waits: under the
+            # 60 s after which the assistant's MCP client gives up on a tool call (seen live:
+            # the call was dropped at 60.0 s through Substrate's egress). After that the tool
+            # says "waiting"; a later Allow resumes the turn with the app's message.
             - {name: APPROVAL_FROM, value: "kagent/assistant,kagent/probe"}
-            - {name: APPROVAL_WAIT_SECS, value: "120"}
+            - {name: APPROVAL_WAIT_SECS, value: "50"}
           readinessProbe:
             tcpSocket: {port: http}
           securityContext:
@@ -159,6 +162,13 @@ spec:
           port: 8080
           path: /mcp
           protocol: StreamableHTTP
+          # The MCP proxy's own upstream timeout (10 s unless set, separate from the route's
+          # timeouts.request): a tools/call here waits up to 300 s (ask_agent) or 50 s
+          # (request_approval). Found live: at 10 s the gateway answered 500 "upstream call
+          # timeout" and delegate-mcp saw the call cancelled.
+          policies:
+            http:
+              requestTimeout: 330s
 ---
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
@@ -190,7 +200,7 @@ spec:
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: delegate}
       timeouts:
-        request: 0s # a delegate's turn runs up to DELEGATE_TIMEOUT_SECS (5 minutes); request_approval waits up to 2
+        request: 0s # a delegate's turn runs up to DELEGATE_TIMEOUT_SECS (5 minutes); request_approval waits up to 50 s
 ---
 # Whose session, which agent? The broker (ext_authz on :8082) answers 200 with the calling
 # agent's Agent ID token for the session's person (Botabot server API), x-botabot-caller and
@@ -224,6 +234,13 @@ spec:
   description: Ask another of your agents (e.g. mail) and get its answer, as the same person.
   protocol: STREAMABLE_HTTP
   url: http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
+  # A tool call here runs long: ask_agent up to DELEGATE_TIMEOUT_SECS (300 s), request_approval up
+  # to APPROVAL_WAIT_SECS (50 s). kagent's default (30 s) would cut both for clients that honour
+  # it (the ADK runtime, tool discovery). The Claude harness ignores both fields (kagent
+  # translator/claude/mcp.go: "ignores unsupported fields timeout"): there the assistant's MCP
+  # client gives up after 60 s (seen live), which is why APPROVAL_WAIT_SECS is 50.
+  timeout: 330s
+  sseReadTimeout: 330s
   actorJwt:
     audiences: [kagent-agent-info]
     expirationSeconds: 900
