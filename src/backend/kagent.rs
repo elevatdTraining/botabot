@@ -726,7 +726,7 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
     if proto != Proto::V1 {
         return Err(anyhow!("restoring history needs kagent 1.x"));
     }
-    let tasks = list_tasks(&target, token.as_deref(), proto, context)?;
+    let tasks = list_tasks(&agent(), &target, token.as_deref(), proto, context, usize::MAX)?;
     if tasks.is_empty() {
         return Err(anyhow!(
             "kagent has no turns for session {context}; it may have been deleted with its agent"
@@ -743,12 +743,20 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
     Ok(events)
 }
 
-/// Every turn (task) of conversation `context`, with its history and artifacts, as the token's
-/// person may see it (kagent shows only their own).
-fn list_tasks(target: &Target, token: Option<&str>, proto: Proto, context: &str) -> anyhow::Result<Vec<Value>> {
+/// The turns (tasks) of conversation `context`, with their history and artifacts, as the token's
+/// person may see them (kagent shows only their own): at most `max_pages` pages of 100, through
+/// `http` (whose timeouts apply).
+fn list_tasks(
+    http: &ureq::Agent,
+    target: &Target,
+    token: Option<&str>,
+    proto: Proto,
+    context: &str,
+    max_pages: usize,
+) -> anyhow::Result<Vec<Value>> {
     let mut tasks = Vec::new();
     let mut page_token = String::new();
-    loop {
+    for _ in 0..max_pages {
         let body = rpc("ListTasks", json!({
             "contextId": context,
             "historyLength": 100,
@@ -756,7 +764,7 @@ fn list_tasks(target: &Target, token: Option<&str>, proto: Proto, context: &str)
             "pageSize": 100,
             "pageToken": page_token,
         }));
-        let mut resp = post(&target.endpoint(proto), &body, false, token, proto)?;
+        let mut resp = post_with(http, &target.endpoint(proto), &body, false, token, proto)?;
         let reply: Value = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_json()?;
         if let Some(err) = reply.get("error") {
             return Err(anyhow!("kagent couldn't list this session's turns: {err}"));
@@ -772,14 +780,33 @@ fn list_tasks(target: &Target, token: Option<&str>, proto: Proto, context: &str)
 }
 
 /// A `show_chart` call's arguments in some stored turns, by the call's id: an artifact part of
-/// type `function_call` whose tool is `show_chart` (any prefix). Arguments kept as text are
+/// type `function_call` whose tool is `show_chart` (any prefix), whose result (a
+/// `function_response` part with that id) was exactly `shown`. Arguments kept as text are
 /// parsed. None when there is no such call.
 pub fn find_chart_call(tasks: &[Value], call: &str) -> Option<Value> {
-    tasks
-        .iter()
-        .flat_map(|t| t.get("artifacts").and_then(Value::as_array).into_iter().flatten())
-        .flat_map(|a| a.get("parts").and_then(Value::as_array).into_iter().flatten())
-        .filter(|p| p.pointer("/metadata/kagent.dev~1a2a~1part-type").and_then(Value::as_str) == Some("function_call"))
+    let parts = || {
+        tasks
+            .iter()
+            .flat_map(|t| t.get("artifacts").and_then(Value::as_array).into_iter().flatten())
+            .flat_map(|a| a.get("parts").and_then(Value::as_array).into_iter().flatten())
+    };
+    let of_type = |p: &&Value, kind: &str| p.pointer("/metadata/kagent.dev~1a2a~1part-type").and_then(Value::as_str) == Some(kind);
+    let shown = parts().filter(|p| of_type(p, "function_response")).filter_map(|p| p.get("data")).any(|d| {
+        let r = d.get("response");
+        let text = match (r.and_then(|r| r.get("result")), r.and_then(|r| r.get("content"))) {
+            (Some(Value::String(t)), _) => t.clone(),
+            (Some(c @ Value::Array(_)), _) | (_, Some(c @ Value::Array(_))) => super::stream_json::content_text(c),
+            _ => String::new(),
+        };
+        d.get("id").and_then(Value::as_str) == Some(call)
+            && d.get("name").and_then(Value::as_str).is_some_and(crate::chart_view::is_show_chart)
+            && text.trim() == "shown"
+    });
+    if !shown {
+        return None;
+    }
+    parts()
+        .filter(|p| of_type(p, "function_call"))
         .filter_map(|p| p.get("data"))
         .find(|d| {
             d.get("id").and_then(Value::as_str) == Some(call)
@@ -792,18 +819,34 @@ pub fn find_chart_call(tasks: &[Value], call: &str) -> Option<Value> {
         })
 }
 
-/// The arguments of `show_chart` call `call` in `agent`'s conversation `ctx`, loaded with the
-/// person's own sign-in (kagent shows a conversation only to its person). None when the
-/// conversation has no such call.
-pub fn chart_args(kagent_url: &str, agent: &str, ctx: &str, call: &str) -> anyhow::Result<Option<Value>> {
+/// The longest a chart reference's load may take, end to end per request.
+const CHART_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The most pages (of 100 turns) read from a child conversation to find a chart.
+const CHART_LOAD_PAGES: usize = 10;
+
+/// `agent`'s conversation `ctx`, the turns a chart reference is looked up in, loaded once for all
+/// of its refs with the person's own sign-in (kagent shows a conversation only to its person):
+/// each request at most [`CHART_LOAD_TIMEOUT`], at most [`CHART_LOAD_PAGES`] pages.
+pub fn child_tasks(kagent_url: &str, agent: &str, ctx: &str) -> anyhow::Result<Vec<Value>> {
     if !is_context_id(ctx) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let config = SessionConfig { kagent_url: kagent_url.to_owned(), kagent_agent: agent.to_owned(), ..Default::default() };
     let target = target(&config)?;
     let token = bearer(agent)?;
-    let tasks = list_tasks(&target, token.as_deref(), Proto::V1, ctx)?;
-    Ok(find_chart_call(&tasks, call))
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(CHART_LOAD_TIMEOUT))
+        .build()
+        .into();
+    list_tasks(&http, &target, token.as_deref(), Proto::V1, ctx, CHART_LOAD_PAGES)
+}
+
+/// The arguments of `show_chart` call `call` in `agent`'s conversation `ctx` ([`child_tasks`],
+/// [`find_chart_call`]). None when the conversation has no such call.
+#[cfg(test)]
+pub fn chart_args(kagent_url: &str, agent: &str, ctx: &str, call: &str) -> anyhow::Result<Option<Value>> {
+    Ok(find_chart_call(&child_tasks(kagent_url, agent, ctx)?, call))
 }
 
 /// A task's state as kagent has it now (`GetTask`), or None when it can't be read.
@@ -962,8 +1005,19 @@ fn post(
     token: Option<&str>,
     proto: Proto,
 ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
+    post_with(&agent(), url, body, stream, token, proto)
+}
+
+fn post_with(
+    http: &ureq::Agent,
+    url: &str,
+    body: &Value,
+    stream: bool,
+    token: Option<&str>,
+    proto: Proto,
+) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     let accept = if stream { "text/event-stream" } else { "application/json" };
-    let resp = versioned(with_auth(agent().post(url), token), proto)
+    let resp = versioned(with_auth(http.post(url), token), proto)
         .header("Accept", accept)
         .send_json(body)
         .with_context(|| format!("POST {url}"))?;
@@ -1403,21 +1457,32 @@ mod tests {
     fn finds_a_chart_call_by_id() {
         let chart = json!({"type": "line", "title": "T", "x": {"kind": "number"}, "series": [{"name": "a", "points": [[1, 2]]}]});
         let part = |data: Value, kind: &str| json!({"parts": [{"data": data, "metadata": {"kagent.dev/a2a/part-type": kind}}]});
+        let result = |id: &str, name: &str, text: &str| {
+            part(json!({"id": id, "name": name, "response": {"result": [{"type": "text", "text": text}]}}), "function_response")
+        };
         let tasks = vec![
             json!({"id": "t1", "contextId": "c", "artifacts": [
                 part(json!({"id": "toolu_1", "name": "mcp__polygon__polygon_daily_bars", "args": {"ticker": "SPY"}}), "function_call"),
-                part(json!({"id": "toolu_2", "name": "mcp__charts__show_chart", "response": {"result": [{"type": "text", "text": "shown"}]}}), "function_response"),
+                result("toolu_1", "mcp__polygon__polygon_daily_bars", "shown"),
+                result("toolu_2", "mcp__charts__show_chart", "shown"),
             ]}),
             json!({"id": "t2", "contextId": "c", "artifacts": [
                 part(json!({"id": "toolu_2", "name": "mcp__charts__show_chart", "args": chart}), "function_call"),
                 part(json!({"id": "toolu_3", "name": "mcp__charts__show_chart", "args": chart.to_string()}), "function_call"),
+                result("toolu_3", "mcp__charts__show_chart", "shown"),
                 part(json!({"id": "toolu_4", "name": "mcp__charts__show_chart", "args": chart}), "text"),
+                result("toolu_4", "mcp__charts__show_chart", "shown"),
+                part(json!({"id": "toolu_5", "name": "mcp__charts__show_chart", "args": chart}), "function_call"),
+                part(json!({"id": "toolu_6", "name": "mcp__charts__show_chart", "args": chart}), "function_call"),
+                result("toolu_6", "mcp__charts__show_chart", "invalid: title: empty"),
             ]}),
         ];
         assert_eq!(find_chart_call(&tasks, "toolu_2"), Some(chart.clone()));
         assert_eq!(find_chart_call(&tasks, "toolu_3"), Some(chart.clone()), "arguments kept as text are read");
         assert_eq!(find_chart_call(&tasks, "toolu_1"), None, "not a show_chart call");
         assert_eq!(find_chart_call(&tasks, "toolu_4"), None, "not a function_call part");
+        assert_eq!(find_chart_call(&tasks, "toolu_5"), None, "no result: never shown");
+        assert_eq!(find_chart_call(&tasks, "toolu_6"), None, "refused, not shown");
         assert_eq!(find_chart_call(&tasks, "toolu_9"), None);
     }
 
@@ -1431,7 +1496,7 @@ mod tests {
     #[ignore]
     fn live_chart_ref() {
         use crate::chart_view::{ChartStep, Plot, resolve};
-        use crate::session::{Entry, child_agents};
+        use crate::session::{Entry, offered_charts};
         let url = std::env::var("BOTABOT_LIVE_KAGENT").expect("BOTABOT_LIVE_KAGENT");
         let context = std::env::var("BOTABOT_LIVE_CONTEXT").expect("BOTABOT_LIVE_CONTEXT");
         let config = SessionConfig {
@@ -1441,7 +1506,10 @@ mod tests {
             ..Default::default()
         };
         let entries = crate::history::entries_from_events(load_history(&config).unwrap(), 400);
-        let children = child_agents(&entries);
+        // As the app does: only the refs delegate-mcp offered, from that handoff's child.
+        let offered = offered_charts(&entries);
+        let children: Vec<(String, String)> = offered.iter().map(|(c, a, _)| (c.clone(), a.clone())).collect();
+        println!("OFFERED {}", offered.iter().map(|(c, _, k)| format!("{c}/{k}")).collect::<Vec<_>>().join(","));
         println!("CHILDREN {}", children.iter().map(|(c, a)| format!("{a}={c}")).collect::<Vec<_>>().join(","));
         let describe = |step: &ChartStep| match step {
             ChartStep::Drawn(d) => {
@@ -1457,7 +1525,11 @@ mod tests {
         for e in &entries {
             let Entry::Tool { step, .. } = e else { continue };
             let Some(ChartStep::Loading(r)) = step.chart.as_deref() else { continue };
-            let step = resolve(r, &children, |agent| chart_args(&url, agent, &r.conversation, &r.call));
+            let step = if offered.iter().any(|(c, _, k)| *c == r.conversation && *k == r.call) {
+                resolve(r, &children, |agent| chart_args(&url, agent, &r.conversation, &r.call))
+            } else {
+                ChartStep::Unloadable
+            };
             println!("CHARTREF {} {} {}", r.conversation, r.call, describe(&step));
             let mut other = r.clone();
             other.conversation = format!("{}x", r.conversation.trim_end_matches('x'));

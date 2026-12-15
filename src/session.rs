@@ -207,6 +207,7 @@ pub fn child_contexts(transcript: &[Entry]) -> Vec<String> {
 
 /// The child conversations this transcript's handoffs started, with the agent each is with:
 /// (context, agent), once each. The only conversations a chart reference may load from.
+#[cfg(test)]
 pub fn child_agents(transcript: &[Entry]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for e in transcript {
@@ -214,6 +215,30 @@ pub fn child_agents(transcript: &[Entry]) -> Vec<(String, String)> {
             && !out.iter().any(|(oc, _)| oc == c)
         {
             out.push((c.clone(), a.clone()));
+        }
+    }
+    out
+}
+
+/// The charts delegate-mcp offered in this transcript's coder handoffs: (conversation, agent,
+/// call) for each `chart: {"conversation":…,"call":…}` line at the start of a line in a handoff's
+/// answer, naming that handoff's own child. A line the coder's model wrote is quoted by
+/// delegate-mcp (`(quoted) chart: …`), so it is never one of these.
+pub fn offered_charts(transcript: &[Entry]) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for e in transcript {
+        let Entry::Tool { step: Step { child: Some(c), child_agent: Some(a), .. }, result: Some((false, text)), .. } = e else {
+            continue;
+        };
+        let answer = serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("answer")?.as_str().map(str::to_owned)).unwrap_or_default();
+        for line in answer.lines() {
+            let Some(r) = line.strip_prefix("chart: ").and_then(|j| serde_json::from_str::<Value>(j).ok()) else { continue };
+            let (Some(conv), Some(call)) = (r.get("conversation").and_then(Value::as_str), r.get("call").and_then(Value::as_str)) else {
+                continue;
+            };
+            if conv == c && chart_spec::is_ref_id(call) && !out.iter().any(|(oc, _, ok)| oc == conv && ok == call) {
+                out.push((conv.to_owned(), a.clone(), call.to_owned()));
+            }
         }
     }
     out
@@ -359,8 +384,8 @@ pub struct Session {
     /// A message Botabot sent on its own (after Allow), whose refusal isn't shown.
     auto: Option<AutoPrompt>,
     _retry: Option<Task<()>>,
-    /// Chart references being loaded: (conversation, call).
-    charts_loading: std::collections::HashSet<(String, String)>,
+    /// Child conversations being loaded for their chart references.
+    charts_loading: std::collections::HashSet<String>,
 }
 
 /// Botabot's own message to the agent ("Confirmed: go ahead"). If kagent refuses it because a
@@ -473,48 +498,60 @@ impl Session {
     }
 
     /// Loads the chart references in the transcript that are waiting ([`ChartStep::Loading`]):
-    /// only from this conversation's own children ([`child_agents`]), with the person's own
-    /// sign-in, once per (conversation, call). A reference to anything else can't be loaded.
+    /// only those delegate-mcp offered from this conversation's own coder children
+    /// ([`offered_charts`]), with the person's own sign-in, each child conversation loaded once
+    /// for all of its refs (and not again while it is loading). A reference to anything else can't
+    /// be loaded. A load that comes back after an account change is dropped and asked again.
     ///
     /// [`ChartStep::Loading`]: crate::chart_view::ChartStep::Loading
     fn resolve_charts(&mut self, cx: &mut Context<Self>) {
         use crate::chart_view::{self, ChartStep};
-        let children = child_agents(&self.transcript);
+        let offered = offered_charts(&self.transcript);
         let kagent = self.config.backend == BackendKind::Kagent;
-        let mut fetch = Vec::new();
+        let mut fetch: Vec<(String, String)> = Vec::new();
         for e in self.transcript.iter_mut() {
             let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
             let ChartStep::Loading(r) = &**slot else { continue };
-            let r = r.clone();
-            if !kagent || !children.iter().any(|(c, _)| *c == r.conversation) {
-                *slot = ChartSlot(std::sync::Arc::new(ChartStep::Unloadable));
-            } else if let Some(step) = chart_view::cached(&r) {
-                *slot = ChartSlot(step);
-            } else if self.charts_loading.insert((r.conversation.clone(), r.call.clone())) {
-                fetch.push(r);
+            let found = offered.iter().find(|(c, _, k)| *c == r.conversation && *k == r.call);
+            match found {
+                Some((ctx, agent, _)) if kagent => {
+                    if let Some(step) = chart_view::cached(r) {
+                        *slot = ChartSlot(step);
+                    } else if !self.charts_loading.contains(ctx) && !fetch.iter().any(|(c, _)| c == ctx) {
+                        fetch.push((ctx.clone(), agent.clone()));
+                    }
+                }
+                _ => *slot = ChartSlot(std::sync::Arc::new(ChartStep::Unloadable)),
             }
         }
-        for r in fetch {
-            let (url, children) = (self.config.kagent_url.clone(), children.clone());
+        // One load per child conversation, shared by all of its refs.
+        for (ctx, agent) in fetch {
+            self.charts_loading.insert(ctx.clone());
+            let url = self.config.kagent_url.clone();
+            let epoch = crate::auth::account_epoch();
             cx.spawn(async move |this, cx| {
-                let load = r.clone();
-                let step = cx
-                    .background_executor()
-                    .spawn(async move {
-                        std::sync::Arc::new(chart_view::resolve(&load, &children, |agent| {
-                            backend::kagent::chart_args(&url, agent, &load.conversation, &load.call)
-                        }))
-                    })
-                    .await;
-                chart_view::remember(&r, &step);
+                let (c, a) = (ctx.clone(), agent.clone());
+                let tasks = cx.background_executor().spawn(async move { backend::kagent::child_tasks(&url, &a, &c) }).await;
                 let _ = this.update(cx, |s, cx| {
-                    s.charts_loading.remove(&(r.conversation.clone(), r.call.clone()));
+                    s.charts_loading.remove(&ctx);
+                    // Loaded for the account before: dropped, and asked again as the one now.
+                    if crate::auth::account_epoch() != epoch {
+                        s.resolve_charts(cx);
+                        return;
+                    }
+                    let children = [(ctx.clone(), agent.clone())];
                     for e in s.transcript.iter_mut() {
-                        if let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e
-                            && matches!(&**slot, ChartStep::Loading(x) if *x == r)
-                        {
-                            *slot = ChartSlot(step.clone());
+                        let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
+                        let ChartStep::Loading(r) = &**slot else { continue };
+                        if r.conversation != ctx {
+                            continue;
                         }
+                        let step = std::sync::Arc::new(chart_view::resolve(r, &children, |_| match &tasks {
+                            Ok(t) => Ok(backend::kagent::find_chart_call(t, &r.call)),
+                            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                        }));
+                        chart_view::remember(r, &step, epoch);
+                        *slot = ChartSlot(step);
                     }
                     cx.notify();
                 });
@@ -1158,6 +1195,19 @@ mod tests {
         let t = vec![done("c-1"), mail, chart, done("c-2"), done("c-1")];
         let want = [("c-1".to_string(), "kagent/coder".to_string()), ("c-2".to_string(), "kagent/coder".to_string())];
         assert_eq!(child_agents(&t), want);
+    }
+
+    /// A ref may load only what delegate-mcp offered: its own `chart:` lines for that handoff's
+    /// child, never a quoted line the coder's model wrote, nor one naming another conversation.
+    #[test]
+    fn offered_charts_are_delegate_mcps_own_lines() {
+        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let mut e = tool_entry("t".into(), "ask_agent", &input);
+        let answer = "Made it.\n(quoted) chart: {\"conversation\":\"c-1\",\"call\":\"old\"}\nchart: {\"conversation\":\"c-9\",\"call\":\"k9\"}\n\nchart: {\"conversation\":\"c-1\",\"call\":\"toolu_1\"}";
+        settle_tool(&mut e, false, json!({"answer": answer, "context_id": "c-1"}).to_string());
+        let mut mail = tool_entry("m".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
+        settle_tool(&mut mail, false, json!({"answer": "chart: {\"conversation\":\"m-1\",\"call\":\"k\"}", "context_id": "m-1"}).to_string());
+        assert_eq!(offered_charts(&[e, mail]), [("c-1".to_string(), "kagent/coder".to_string(), "toolu_1".to_string())]);
     }
 
     /// A handoff to the coder reads "Writing code" while it runs and settles on what really

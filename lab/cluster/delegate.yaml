@@ -37,7 +37,7 @@
 # API, meter's internal port and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.8.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.8.0
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.8.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.8.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and meter.yaml (meter, and the meter-child-token
@@ -102,7 +102,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.8.0
+          image: botabot/delegate-mcp:0.8.1
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}

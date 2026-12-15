@@ -203,8 +203,9 @@ pub fn resolve(
     }
 }
 
-/// Loaded references' steps, per (conversation, call).
-type Loaded = std::sync::Mutex<HashMap<(String, String), Arc<ChartStep>>>;
+/// Loaded references' steps, per (conversation, call), with the account epoch
+/// ([`crate::auth::account_epoch`]) they were loaded under.
+type Loaded = std::sync::Mutex<HashMap<(String, String), (u64, Arc<ChartStep>)>>;
 
 /// Loaded references, for this run of the app.
 fn loaded() -> &'static Loaded {
@@ -212,18 +213,23 @@ fn loaded() -> &'static Loaded {
     LOADED.get_or_init(Default::default)
 }
 
-/// A reference's step if it was loaded before.
+/// A reference's step if it was loaded before, by the account signed in now (an account change
+/// forgets every one).
 pub fn cached(r: &ChartRef) -> Option<Arc<ChartStep>> {
-    loaded().lock().ok()?.get(&(r.conversation.clone(), r.call.clone())).cloned()
+    let now = crate::auth::account_epoch();
+    let mut m = loaded().lock().ok()?;
+    m.retain(|_, (epoch, _)| *epoch == now);
+    m.get(&(r.conversation.clone(), r.call.clone())).map(|(_, s)| s.clone())
 }
 
 /// Keeps a reference's loaded step (a drawn chart or a fallback; a failed load is tried again
-/// next time).
-pub fn remember(r: &ChartRef, step: &Arc<ChartStep>) {
-    if matches!(**step, ChartStep::Drawn(_) | ChartStep::Fallback(_))
+/// next time), loaded under account epoch `epoch`: nothing when the account has changed since.
+pub fn remember(r: &ChartRef, step: &Arc<ChartStep>, epoch: u64) {
+    if epoch == crate::auth::account_epoch()
+        && matches!(**step, ChartStep::Drawn(_) | ChartStep::Fallback(_))
         && let Ok(mut m) = loaded().lock()
     {
-        m.insert((r.conversation.clone(), r.call.clone()), step.clone());
+        m.insert((r.conversation.clone(), r.call.clone()), (epoch, step.clone()));
     }
 }
 
@@ -1042,6 +1048,20 @@ mod tests {
         // A ref that points at another ref: not followed.
         let again = json!({"ref": {"conversation": "ctx-c", "call": "toolu_2"}});
         assert_eq!(resolve(&chart_ref("ctx-c", "toolu_1"), &children, |_| Ok(Some(again))), ChartStep::Unloadable);
+    }
+
+    #[test]
+    fn the_cache_forgets_on_an_account_change() {
+        let r = chart_ref("ctx-cache", "toolu_c");
+        let step = Arc::new(model(&small_chart()));
+        let before = crate::auth::account_epoch();
+        remember(&r, &step, before);
+        assert!(cached(&r).is_some());
+        crate::auth::note_account_change();
+        assert!(cached(&r).is_none(), "another account must not see it");
+        // A load started under the old account lands nowhere.
+        remember(&r, &step, before);
+        assert!(cached(&r).is_none());
     }
 
     #[test]
