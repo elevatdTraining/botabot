@@ -196,3 +196,14 @@
 - [ ] **Step 2:** Add the shortcuts table to `README.md`.
 - [ ] **Step 3:** Comment on BOT-18 that `meter` rows must be archived/deleted with their conversation.
 - [ ] **Step 4:** Commit.
+
+### Task 12: Starred conversations
+
+**Spec:** design doc, "Addendum (2026-12-15): Starred conversations".
+
+**Files:** connectors/meter (Meta `starred`, migration, GET/PUT, optional batch read), src/naming.rs or a new src/star.rs (meta client), src/fleet.rs (row star, header Star/Unstar, Starred section, `leads()` order), src/settings.rs (SHORTCUTS: ⌘D/Ctrl+D), lab/isolation.sh, README shortcuts, docs/wiki/Isolation.md if the route table changes.
+
+- [ ] Tests first: meter — `starred` round-trips, a PUT without `starred` keeps it, a migrated old DB reads false, not-owned → identical 404. App — `leads()` puts starred first and ⌘1–9 follow it; toggling is optimistic and reverts on failure; results across an account change are dropped; read-only views can't be starred.
+- [ ] Implement; redeploy meter (bump version); verify live (star/unstar your own conversation, random id → 404).
+- [ ] Add the isolation check; re-run `MAIL_REQUIRE_LINK=1 lab/isolation.sh`.
+- [ ] Commit.

@@ -129,3 +129,18 @@ Details in `2026-12-14-conversation-info-spike.md`.
   `gen_ai.response.id` is precautionary.
 - The session id is the contextId, both lowercase (`sub` matches the app's stored `resume`).
 - kagent 1.0.1 `/mcp` has `rename_session {session_id, name}`, where an empty name clears it.
+
+## Addendum (2026-12-15): Starred conversations
+
+**Intent.** The person wants to favourite conversations so they sit at the top of the sidebar.
+
+**Approaches.** (a) Star stored in meter's per-person conversation Meta (picked by the person): follows them to other devices and the future web client; costs a small meter change and redeploy. (b) Local only in fleet.json: simpler, but doesn't travel.
+
+**Design.**
+- meter `Meta` gains `starred: bool` (default false; schema migration via user_version). `GET/PUT /conversation-meta/{ctx}` carry it; same owner check, identical 404, ids and flags only. A PUT that omits `starred` must not clear it (read-modify-write as with manual_name).
+- App: a star on each sidebar row (shown on hover, filled when starred), **Star / Unstar** beside Rename in the conversation header, and ⌘D / Ctrl+D. Starring applies to the conversation's lead context; read-only coder views can't be starred and move with their conversation.
+- Sidebar: a **Starred** section at the top, then the rest in today's order. ⌘1–9 and number hints follow the displayed order (one `leads()` source of truth).
+- Load stars for all conversations at startup and on sign-in (respect the account epoch: drop results across sign-out/sign-in); optimistic toggle, reverted with a quiet note if the PUT fails; per-person rate limits respected (batch/space the startup reads or add a list endpoint `GET /conversation-meta?ids=…` owner-checked per id — builder's call, but never more than the gateway limit allows).
+- Isolation: a live check that starring a random id returns the identical 404; cross-person variant in the second-person wait set.
+
+**Left to the builder:** exact icon, hover behaviour, whether starred rows keep their own relative order (default: most recent first, like the rest).
