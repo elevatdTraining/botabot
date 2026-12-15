@@ -1,0 +1,18 @@
+[package]
+name = "meter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Per-conversation model usage from the llm agentgateway: records, delegated-child rollup, cost from a price table"
+license = "Apache-2.0"
+
+[dependencies]
+# Bundled SQLite: no system library in the container image.
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+anyhow = "1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
