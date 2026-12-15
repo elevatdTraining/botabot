@@ -21,7 +21,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-assistant@sha256:94aeea5e9ea77d65f9acc544649393d8592c5405d15919aca497e7689c8826e7
+    image: 172.18.0.250:5000/botabot/claude-assistant@sha256:b0421db04cea108e9355a14f0b611ff8ba19afd70a56df93f3b84173b4f6a677
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

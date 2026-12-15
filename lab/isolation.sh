@@ -806,7 +806,7 @@ fi
 #  - that image's managed settings: dontAsk with bypass off, allow rules only those tools and only
 #    from managed settings, the built-ins denied (AskUserQuestion not), only its MCP servers and
 #    kagent_hitl, HTTP hooks to loopback only, MCP_TOOL_TIMEOUT 330000; no curl, jq or python3.
-asst_tools="AskUserQuestion,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__get_issue,mcp__linear__list_comments,mcp__linear__list_issue_labels,mcp__linear__list_issue_statuses,mcp__linear__list_issues,mcp__linear__list_projects,mcp__linear__list_teams,mcp__linear__list_users,mcp__linear__save_comment,mcp__linear__save_issue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news,mcp__charts__show_chart"
+asst_tools="AskUserQuestion,mcp__charts__show_chart,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__get_issue,mcp__linear__list_comments,mcp__linear__list_issue_labels,mcp__linear__list_issue_statuses,mcp__linear__list_issues,mcp__linear__list_projects,mcp__linear__list_teams,mcp__linear__list_users,mcp__linear__save_comment,mcp__linear__save_issue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
 assistant_no_shell() {
   local r since
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
