@@ -69,6 +69,9 @@ pub const MAX_BATCH_CALLS: usize = 20;
 pub const FULL_CHARS: usize = 4000;
 /// The most unanswered batches one session may have.
 pub const MAX_OPEN_BATCHES: usize = 5;
+/// The most body the tools gateway forwards to ext_authz (`forwardBody.maxSize`, exa.yaml and
+/// linear.yaml); a longer one arrives cut to this size, so a body this long is unreadable.
+pub const FORWARDED_MAX: usize = 1 << 20;
 /// The longest an approval's long-poll waits.
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
 /// Why a held call can't be allowed, for the person: it has characters they can't see.
@@ -710,6 +713,10 @@ impl<'de> Visitor<'de> for StrictVisitor {
 /// stream) or a DELETE (closing the MCP session); on a POST it's unreadable: the gateway may have
 /// dropped a body too big to forward, so it fails closed.
 fn gated_calls(method: &Method, body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
+    if body.len() >= FORWARDED_MAX {
+        // The gateway cuts a longer body to this size (seen with mocks): never read a prefix.
+        return Err(());
+    }
     if body.iter().all(u8::is_ascii_whitespace) {
         return if method == Method::POST { Err(()) } else { Ok(Vec::new()) };
     }
@@ -1227,6 +1234,11 @@ mod tests {
         assert_eq!(got, vec![("save_issue".to_string(), Value::Null)]);
         assert!(gated_calls(&Method::GET, b"  \n").unwrap().is_empty());
         assert!(gated_calls(&Method::POST, b"  \n").is_err(), "an empty POST is unreadable");
+        // A body as long as the gateway's cap may be a cut one, even if its prefix parses.
+        let mut cut = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec();
+        cut.resize(FORWARDED_MAX, b' ');
+        assert!(gated_calls(&Method::POST, &cut).is_err());
+        assert!(gated_calls(&Method::POST, &cut[..FORWARDED_MAX - 1]).unwrap().is_empty());
         for bad in [&b"nope"[..], b"null", b"[null]", br#"{"a":1,"a":2}"#, br#"{"method":"tools/call","params":[]}"#] {
             assert!(gated_calls(&Method::POST, bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }

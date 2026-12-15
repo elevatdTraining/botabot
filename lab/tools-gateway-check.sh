@@ -21,6 +21,11 @@
 #       authorization, its key ("Bearer <key>"), never the actor token
 #   (c) a held call (broker 403) → the caller gets the broker's 403 and body; nothing reaches echo
 #   (d) Polygon (no D1 gate): no ext_authz call, and polygon-mcp never sees the caller's token
+#   (e) a tools/call over forwardBody's 1 MiB from a tainted session ("Bearer case-taint": the mock
+#       refuses, as the broker does, a POST whose body it can't read whole) → refused, and nothing
+#       reaches Exa; the mock records what ext_authz was given (method, body length)
+#   (f) an empty POST body from a tainted session → refused, nothing reaches Exa; a GET (the SSE
+#       stream) is not refused by the mock, and reaches ext_authz as a GET
 #
 # Run from your Mac with the VM up:  lab/tools-gateway-check.sh
 set -euo pipefail
@@ -138,8 +143,18 @@ class Mock(BaseHTTPRequestHandler):
             self.send(200, LOG)
 
     def on_authz(self, rec):
-        if rec["headers"].get("authorization") == "Bearer case-hold" and "tools/call" in rec["body"]:
+        auth = rec["headers"].get("authorization")
+        if auth == "Bearer case-hold" and "tools/call" in rec["body"]:
             return self.send(403, HELD)
+        if auth == "Bearer case-taint":
+            # As ms-broker in a tainted session: a POST body it can't read whole is refused.
+            if self.command == "POST":
+                try:
+                    json.loads(rec["body"])
+                except ValueError:
+                    return self.send(403, {"error": "needs your confirmation in Botabot: unreadable request"})
+            if "tools/call" in rec["body"]:
+                return self.send(403, HELD)
         self.send(200)
 
     def on_echo(self, rec):
@@ -302,6 +317,57 @@ report(status == 200 and got is not None and got.get("host") == "echo-polygon"
        and got.get("authorizations") == [] and not gated,
        "(d) Polygon: no ext_authz, and no caller token reaches polygon-mcp",
        f"caller {status}; echo saw {got}; ext_authz calls {len(gated)}")
+
+# (e) over 1 MiB, tainted
+status, sid, _ = session("exa", "ok")
+n_echo, n_authz = len(logs("echo")), len(logs("authz"))
+big = {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+       "params": {"name": "web_search_exa", "arguments": {"query": "x" * (1100 * 1024)}}}
+h = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+     "authorization": "Bearer case-taint", "mcp-session-id": sid or ""}
+req = urllib.request.Request(f"{GW}/exa/mcp", data=json.dumps(big).encode(), headers=h, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        s_big, raw = r.status, r.read().decode()[:120]
+except urllib.error.HTTPError as e:
+    s_big, raw = e.code, e.read().decode()[:120]
+except OSError as e:
+    s_big, raw = 0, repr(e)
+reached = [r for r in logs("echo")[n_echo:] if r.get("tool")]
+seen = [(r["method"], len(r["body"])) for r in logs("authz")[n_authz:]]
+report(s_big not in (0, 200) and not reached,
+       "(e) a tools/call over 1 MiB from a tainted session is refused, never reaches Exa",
+       f"caller {s_big} {raw!r}; ext_authz given (method, body bytes) {seen}; reached echo {len(reached)}")
+
+# (f) empty POST body, tainted; a GET passes the mock and reaches ext_authz as a GET
+n_echo, n_authz = len(logs("echo")), len(logs("authz"))
+h = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+     "authorization": "Bearer case-taint", "mcp-session-id": sid or ""}
+req = urllib.request.Request(f"{GW}/exa/mcp", data=b"", headers=h, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=20) as r:
+        s_empty = r.status
+except urllib.error.HTTPError as e:
+    s_empty = e.code
+except OSError:
+    s_empty = 0
+reached = [r for r in logs("echo")[n_echo:] if r["method"] == "POST"]
+req = urllib.request.Request(f"{GW}/exa/mcp", headers={"accept": "text/event-stream", "authorization": "Bearer case-taint",
+                                                       "mcp-session-id": sid or ""}, method="GET")
+try:
+    with urllib.request.urlopen(req, timeout=5) as r:
+        s_get = r.status
+except urllib.error.HTTPError as e:
+    s_get = e.code
+except OSError:
+    s_get = -1
+seen = [(r["method"], len(r["body"])) for r in logs("authz")[n_authz:]]
+report(s_empty == 403 and not reached and ("POST", 0) in seen,
+       "(f) an empty POST body from a tainted session is refused, never reaches Exa",
+       f"caller {s_empty}; ext_authz given {seen}; reached echo {len(reached)}")
+report(any(m == "GET" for m, _ in seen),
+       "    ext_authz sees a GET as a GET (so the broker passes the SSE stream, not an empty POST)",
+       f"GET answered {s_get}; ext_authz given {seen}")
 
 print("tools gateway check: all cases passed" if not fails else f"tools gateway check: {fails} FAILED")
 sys.exit(1 if fails else 0)
