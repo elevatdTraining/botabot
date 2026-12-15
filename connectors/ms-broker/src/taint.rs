@@ -3,7 +3,8 @@
 //!
 //! - **`:8083`** (internal, from `delegate-mcp` and `git-broker` only):
 //!   `POST /taint {"session"}` marks a session tainted (204), persisted in the store so a restart
-//!   can't clear it. `POST /taint/check {actor_token, op, summary}` answers git-broker:
+//!   can't clear it. `POST /taint/status {"session"}` answers delegate-mcp: `{"tainted": bool}`.
+//!   `POST /taint/check {actor_token, op, summary}` answers git-broker:
 //!   `{"allow": bool, "message"?}`; ops starting `git push ` or `pull request ` are gated.
 //! - **`:8084`** (the tools gateway's ext_authz, with the request's body): the JSON-RPC body (one
 //!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]). With none,
@@ -827,6 +828,7 @@ pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
     Router::new()
         .route("/taint", post(taint::<S>))
         .route("/taint/check", post(check::<S>))
+        .route("/taint/status", post(status::<S>))
         .route("/approval", post(ask_approval::<S>))
         .route("/approval/{id}", get(approval_status::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
@@ -870,6 +872,22 @@ async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
     b.taints.tainted.lock().unwrap().insert(session.clone());
     log::info!("audit session={} decision=tainted", session.escape_default());
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// delegate-mcp's question before it picks a delegate's answer rules: `{"tainted": bool}` for
+/// `{"session"}`. 502 when the store can't be read (delegate-mcp then applies the strict rules).
+async fn status<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
+    let session = match serde_json::from_slice::<TaintBody>(&body) {
+        Ok(t) if !t.session.trim().is_empty() && t.session.len() <= 256 => t.session,
+        _ => return error_json(StatusCode::BAD_REQUEST, "expected {\"session\": \"<session id>\"}"),
+    };
+    match is_tainted(&b, &session).await {
+        Ok(tainted) => axum::Json(json!({ "tainted": tainted })).into_response(),
+        Err(e) => {
+            log::error!("audit session={} decision=status-error error={e:#}", session.escape_default());
+            error_json(StatusCode::BAD_GATEWAY, "couldn't read the taint")
+        }
+    }
 }
 
 #[derive(Deserialize)]

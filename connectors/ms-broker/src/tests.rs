@@ -2033,3 +2033,21 @@ async fn taint_sweep_removes_only_deleted_sessions() {
     assert!(crate::taint::sweep(&down, Duration::ZERO).await.is_err());
     assert!(down.store().is_tainted("session-gone").await.unwrap());
 }
+
+/// delegate-mcp asks whether a parent session is tainted before it picks a delegate's answer
+/// rules (a tainted parent gets the strict ones for every target).
+#[tokio::test]
+async fn taint_status_answers_for_a_session() {
+    let lab = lab().await;
+    let r = lab.taint_api("/taint/status", json!({"session": "session-x"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json(), json!({"tainted": false}));
+    lab.taint("session-x").await;
+    let r = lab.taint_api("/taint/status", json!({"session": "session-x"})).await;
+    assert_eq!(r.json(), json!({"tainted": true}));
+    assert_eq!(lab.taint_api("/taint/status", json!({"session": "session-y"})).await.json(), json!({"tainted": false}));
+    for body in [json!({}), json!({"session": ""}), json!({"session": "x".repeat(300)}), json!("x")] {
+        let r = lab.taint_api("/taint/status", body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
+    }
+}
