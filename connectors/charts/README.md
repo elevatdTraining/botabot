@@ -20,18 +20,20 @@ value; rmcp's own logging is held to errors, and nothing below info is ever writ
 
     {"type": "line" | "area" | "bar" | "candlestick" | "pie",
      "title": text ≤80, "subtitle": text ≤120 (optional),
-     "x": {"kind": "date" | "category" | "number", "label": text (optional)},
-     "y": {"label": text, "unit": text ≤12, "format": "number" | "percent" | "currency"} (optional, each field optional),
+     "x": {"kind": "date" | "category" | "number", "label": text ≤40 (optional)},
+     "y": {"label": text ≤40, "unit": text ≤12, "format": "number" | "percent" | "currency"} (optional, each field optional),
      "series": [{"name": text ≤40, "points": [[x, y], ...]}]}
 
 - Candlestick points are `[x, open, high, low, close]`; high ≥ open, close; low ≤ open, close.
-- Dates are `YYYY-MM-DD` (real calendar days). Every x in every series is of `x.kind`.
+- Dates are `YYYY-MM-DD` (real calendar days, years 1900–2100). Category labels are at most 40
+  characters. Every x in every series is of `x.kind`.
 - 1–8 series, at most 2,000 points in total. A pie chart: one series, x.kind `category`, at most
   12 slices, values ≥ 0 adding up to more than 0.
 - `format: "percent"` means the value is a fraction: 0.05 is 5%.
 - Points are sorted by x for drawing (dates and numbers; categories keep the order given). The same
   x twice in one series is an error.
-- Strings are plain text: control characters (C0, DEL, C1) and bidi controls are removed; a blank
+- Strings are plain text: control characters (C0, DEL, C1), format characters (Cf: bidi
+  controls, zero-width characters, U+2060, U+FEFF) and U+2028/U+2029 are removed; a blank
   optional string is dropped. Unknown fields are refused.
 - Anything over a cap is refused, never cut short. At most 10 errors are listed, then a count.
 

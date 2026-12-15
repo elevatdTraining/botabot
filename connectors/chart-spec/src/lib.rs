@@ -29,6 +29,13 @@ pub const MAX_TITLE: usize = 80;
 pub const MAX_SUBTITLE: usize = 120;
 pub const MAX_SERIES_NAME: usize = 40;
 pub const MAX_UNIT: usize = 12;
+/// An x or y axis label.
+pub const AXIS_LABEL_MAX: usize = 40;
+/// A category x value (a bar, a pie slice).
+pub const CATEGORY_MAX: usize = 40;
+/// Dates are accepted from 1900-01-01 to 2100-12-31.
+pub const MIN_YEAR: u32 = 1900;
+pub const MAX_YEAR: u32 = 2100;
 /// Errors listed before the rest are summed up as "... and N more".
 pub const MAX_ERRORS: usize = 10;
 
@@ -86,8 +93,9 @@ impl ChartType {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Axis {
-    /// Plain text.
+    /// Plain text, at most 40 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 40)))]
     pub label: Option<String>,
     /// date: every x is a "YYYY-MM-DD" string. category: every x is a label string. number:
     /// every x is a number. The same for every series.
@@ -108,8 +116,9 @@ pub enum XKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct YAxis {
-    /// Plain text.
+    /// Plain text, at most 40 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 40)))]
     pub label: Option<String>,
     /// Plain text, at most 12 characters, e.g. "USD" or "bps".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,8 +220,8 @@ pub fn check(mut chart: Chart) -> Result<Chart, Vec<String>> {
 
     required_text(&mut errs, "title", &mut chart.title, MAX_TITLE);
     optional_text(&mut errs, "subtitle", &mut chart.subtitle, MAX_SUBTITLE);
-    optional_text(&mut errs, "x.label", &mut chart.x.label, usize::MAX);
-    optional_text(&mut errs, "y.label", &mut chart.y.label, usize::MAX);
+    optional_text(&mut errs, "x.label", &mut chart.x.label, AXIS_LABEL_MAX);
+    optional_text(&mut errs, "y.label", &mut chart.y.label, AXIS_LABEL_MAX);
     optional_text(&mut errs, "y.unit", &mut chart.y.unit, MAX_UNIT);
 
     let n = chart.series.len();
@@ -312,12 +321,19 @@ fn check_point(p: &mut Point, chart_type: ChartType, kind: XKind) -> Option<Stri
     match (kind, &mut *x) {
         (XKind::Date, XValue::Text(t)) if is_date(t) => {}
         (XKind::Date, other) => {
-            return Some(format!("x.kind is date, so x must be a \"YYYY-MM-DD\" date; got {}", short(other)));
+            return Some(format!(
+                "x.kind is date, so x must be a \"YYYY-MM-DD\" date from 1900 to 2100; got {}",
+                short(other)
+            ));
         }
         (XKind::Category, XValue::Text(t)) => {
             *t = sanitize(t);
-            if t.is_empty() {
+            let len = t.chars().count();
+            if len == 0 {
                 return Some("x.kind is category, so x must be a non-empty label".into());
+            }
+            if len > CATEGORY_MAX {
+                return Some(format!("a category label is at most {CATEGORY_MAX} characters, got {len}"));
             }
         }
         (XKind::Category, other) => {
@@ -394,6 +410,9 @@ fn is_date(s: &str) -> bool {
     }
     let num = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(0);
     let (y, m, d) = (num(0..4), num(5..7), num(8..10));
+    if !(MIN_YEAR..=MAX_YEAR).contains(&y) {
+        return false;
+    }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
     let days = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -406,14 +425,15 @@ fn is_date(s: &str) -> bool {
 }
 
 /// Plain text for a label: tab, newline and carriage return become a space; every other control
-/// character (C0, DEL, C1) and every bidi control is removed; runs of whitespace become one
-/// space; the ends are trimmed.
+/// character (C0, DEL, C1), every format character (Cf: bidi controls, zero-width characters,
+/// U+2060, U+FEFF, ...) and U+2028/U+2029 are removed; runs of spaces become one space; the ends
+/// are trimmed.
 pub fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending_space = false;
     for c in s.chars() {
         let c = if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c };
-        if c.is_control() || is_bidi_control(c) {
+        if !is_plain(c) {
             continue;
         }
         if c == ' ' {
@@ -429,9 +449,11 @@ pub fn sanitize(s: &str) -> String {
     out
 }
 
-/// The bidi formatting characters: ALM, LRM, RLM, the embeddings and overrides, the isolates.
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Not a control (Cc), format (Cf: bidi controls, zero-width characters, U+2060, U+FEFF, soft
+/// hyphen, tags) or line/paragraph separator (Zl, Zp) character.
+fn is_plain(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    !matches!(get_general_category(c), G::Control | G::Format | G::LineSeparator | G::ParagraphSeparator)
 }
 
 // --- Point as a JSON array ---
@@ -544,7 +566,7 @@ impl schemars::JsonSchema for Point {
             "type": "array",
             "minItems": 2,
             "maxItems": 5,
-            "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+            "items": {"anyOf": [{"type": "string", "maxLength": 40}, {"type": "number"}]}
         })
     }
 }

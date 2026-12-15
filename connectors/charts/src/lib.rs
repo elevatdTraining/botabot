@@ -21,10 +21,10 @@ pub const DESCRIPTION: &str = "Show the person a chart in this conversation: lin
 Pass the data itself; call it once per chart, then write a short summary of what the chart shows. \
 Arguments: {\"type\": \"line\"|\"area\"|\"bar\"|\"candlestick\"|\"pie\", \"title\": text (at most 80 characters), \
 \"subtitle\": optional text (at most 120, e.g. \"rebased to 100 on 1 Oct\"), \
-\"x\": {\"kind\": \"date\"|\"category\"|\"number\", \"label\": optional text}, \
-\"y\": optional {\"label\": text, \"unit\": text (at most 12, e.g. \"USD\"), \"format\": \"number\"|\"percent\"|\"currency\"}, \
+\"x\": {\"kind\": \"date\"|\"category\"|\"number\", \"label\": optional text (at most 40)}, \
+\"y\": optional {\"label\": text (at most 40), \"unit\": text (at most 12, e.g. \"USD\"), \"format\": \"number\"|\"percent\"|\"currency\"}, \
 \"series\": [{\"name\": text (at most 40), \"points\": [[x, y], ...]}]}. \
-Candlestick points are [x, open, high, low, close]. Dates are \"YYYY-MM-DD\". Every x in every series is of x.kind. \
+Candlestick points are [x, open, high, low, close]. Dates are \"YYYY-MM-DD\" (1900 to 2100); a category label is at most 40 characters. Every x in every series is of x.kind. \
 Limits: at most 8 series and 2,000 points in total; a pie chart has one series of at most 12 categories, values 0 or more. \
 format \"percent\" means each value is a fraction: 0.05 is shown as 5%, so pass 0.05, not 5. \
 Points are drawn in x order (categories in the order given); the same x twice in one series is refused. \

@@ -331,3 +331,52 @@ fn schema_carries_the_caps() {
         assert!(text.contains(&format!("\"{t}\"")), "{t} missing from {text}");
     }
 }
+
+// --- fix round 1: axis label and category caps, strict plain text, year range ---
+
+#[test]
+fn axis_label_caps() {
+    for (axis, field) in [("x", "x.label"), ("y", "y.label")] {
+        let mut v = line(json!([{"name": "a", "points": [["2026-01-01", 1]]}]));
+        v[axis]["label"] = json!("l".repeat(AXIS_LABEL_MAX));
+        assert!(validate(&v).is_ok(), "{field} at the limit");
+        v[axis]["label"] = json!("l".repeat(AXIS_LABEL_MAX + 1));
+        one_error_mentions(v, field);
+    }
+}
+
+#[test]
+fn category_cap() {
+    let bar = |label: String| json!({"type": "bar", "title": "T", "x": {"kind": "category"}, "series": [{"name": "a", "points": [[label, 1]]}]});
+    let c = validate(&bar("c".repeat(CATEGORY_MAX))).unwrap();
+    assert_eq!(c.series[0].points[0].x(), &XValue::Text("c".repeat(CATEGORY_MAX)), "never truncated");
+    let e = errors(bar("c".repeat(CATEGORY_MAX + 1)));
+    assert!(e.iter().any(|m| m.starts_with("series[0].points[0]") && m.contains("at most 40")), "{e:?}");
+}
+
+#[test]
+fn sanitize_strips_format_and_line_separators() {
+    // Cf: zero-width space/joiners, word joiner, BOM, soft hyphen; Zl and Zp.
+    assert_eq!(sanitize("a\u{200b}b\u{200c}c\u{200d}d\u{2060}e\u{feff}f\u{00ad}g"), "abcdefg");
+    assert_eq!(sanitize("one\u{2028}two\u{2029}three"), "onetwothree");
+    assert_eq!(sanitize("\u{e0041}tag"), "tag");
+}
+
+#[test]
+fn years_are_1900_to_2100() {
+    for d in ["1900-01-01", "2100-12-31"] {
+        assert!(validate(&line(json!([{"name": "a", "points": [[d, 1]]}]))).is_ok(), "{d}");
+    }
+    for d in ["1899-12-31", "2101-01-01", "0000-01-01", "9999-12-31"] {
+        one_error_mentions(line(json!([{"name": "a", "points": [[d, 1]]}])), "series[0].points[0]");
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn schema_carries_the_label_caps() {
+    let s = serde_json::to_value(schemars::schema_for!(Chart)).unwrap();
+    assert_eq!(s["$defs"]["Axis"]["properties"]["label"]["maxLength"], AXIS_LABEL_MAX);
+    assert_eq!(s["$defs"]["YAxis"]["properties"]["label"]["maxLength"], AXIS_LABEL_MAX);
+    assert_eq!(s["$defs"]["Point"]["items"]["anyOf"][0]["maxLength"], CATEGORY_MAX);
+}
