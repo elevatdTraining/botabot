@@ -8,7 +8,7 @@
 //! Environment: `KAGENT_URL` (the `kagent` gateway, required), `METER_CHILD_TOKEN` and
 //! `METER_NAMING_TOKEN` (required, from a Secret), `METER_DB` (default `/var/lib/meter/meter.db`),
 //! `METER_PRICES` (default `/etc/meter/prices.toml`; a missing file means every model is unpriced),
-//! `METER_QUEUE` (batches, default 256), `RUST_LOG`.
+//! `METER_QUEUE` (batches, default 32; also capped at 64 MiB queued), `RUST_LOG`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
     let run = store.begin_run(now())?;
     let queue: usize = env_or("METER_QUEUE", &DEFAULT_QUEUE.to_string()).parse().context("METER_QUEUE")?;
     let (ingest, rx) = Ingest::channel(queue);
-    meter::ingest::spawn_worker(store.clone(), rx);
+    meter::ingest::spawn_worker(store.clone(), &ingest, rx);
     log::info!("meter: run={run} queue={queue}");
 
     {

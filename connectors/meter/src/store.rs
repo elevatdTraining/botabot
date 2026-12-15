@@ -233,20 +233,32 @@ impl Store {
     /// last call, or a conversation with no records at all but kagent activity in a down-window,
     /// is flagged; a conversation with neither records nor activity is not.
     pub fn summary_with_activity(&self, context: &str, prices: &Prices, activity: &[i64]) -> Result<Summary> {
+        self.summary_of(context, prices, activity, &|_| true)
+    }
+
+    /// The delegated descendants of `context` (children, their children, …) as `(context, agent)`,
+    /// in link order.
+    pub fn descendants(&self, context: &str) -> Result<Vec<(String, String)>> {
+        let ctx = context_id(context)?;
+        let conn = self.conn()?;
+        descendants(&conn, &ctx)
+    }
+
+    /// [`Store::summary_with_activity`] counting only the descendants for which `keep(context)`
+    /// holds: a descendant left out contributes nothing (no line, tokens, cost, window or flags).
+    /// The caller keeps only descendants it verified belong to the asking person.
+    pub fn summary_of(
+        &self,
+        context: &str,
+        prices: &Prices,
+        activity: &[i64],
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Summary> {
         let ctx = context_id(context)?;
         let conn = self.conn()?;
 
-        let mut stmt = conn.prepare_cached(
-            "WITH RECURSIVE d(child, agent, ord) AS (
-                 SELECT child, agent, rowid FROM children WHERE parent = ?1
-                 UNION
-                 SELECT c.child, c.agent, c.rowid FROM children c JOIN d ON c.parent = d.child
-             )
-             SELECT child, agent FROM d WHERE child != ?1 ORDER BY ord",
-        )?;
         let descendants: Vec<(String, String)> =
-            stmt.query_map([&ctx], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
+            descendants(&conn, &ctx)?.into_iter().filter(|(c, _)| keep(c)).collect();
 
         let naming = naming_session(&ctx);
         let mut window: Option<(i64, i64)> = None;
@@ -323,6 +335,21 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// `ctx`'s descendants `(context, agent)` in link order.
+fn descendants(conn: &Connection, ctx: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE d(child, agent, ord) AS (
+                 SELECT child, agent, rowid FROM children WHERE parent = ?1
+                 UNION
+                 SELECT c.child, c.agent, c.rowid FROM children c JOIN d ON c.parent = d.child
+             )
+             SELECT child, agent FROM d WHERE child != ?1 ORDER BY ord",
+    )?;
+    let d: Vec<(String, String)> =
+        stmt.query_map([ctx], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(d)
 }
 
 /// One session's usage per model, priced. Uncached input is computed per record and then summed.

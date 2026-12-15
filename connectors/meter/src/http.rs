@@ -3,17 +3,20 @@
 //! Public port (`:8080`, reached only through the `kagent` gateway), owner-checked with the
 //! caller's own token ([`crate::owner`]); a conversation the caller doesn't own is answered exactly
 //! like one that doesn't exist, `404 {"error":"not found"}`:
-//! - `GET /usage/{ctx}` → [`crate::Summary`]
+//! - `GET /usage/{ctx}` → [`crate::Summary`], counting only descendants kagent also shows the caller
 //! - `GET /conversation-meta/{ctx}` → [`crate::Meta`]; `PUT` the whole `Meta` → 204
 //!
 //! Internal port (`:9102`, only delegate-mcp and namer may reach it), each path with its own
 //! bearer token:
-//! - `POST /internal/child` (`METER_CHILD_TOKEN`): `{"parent","child","agent":"namespace/name"}` → 204
+//! - `POST /internal/child` (`METER_CHILD_TOKEN`, plus the person's own `Authorization` value in
+//!   `x-person-authorization`): `{"parent","child","agent":"namespace/name"}` → 204; 403 unless
+//!   kagent shows both conversations to that person
 //! - `POST /internal/naming` (`METER_NAMING_TOKEN`): `{"context","model","input","output",
-//!   "cache_read"?,"cache_write"?,"response_id"?}` → 204
+//!   "cache_read"?,"cache_write"?}` → 204
 //!
 //! Every request logs one line: route, status and the context id (never a token or any text).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -27,10 +30,18 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::owner::{Kagent, Session};
-use crate::{Meta, Prices, Store, UsageRecord, is_agent_name, is_id, is_model_name, is_response_id, naming_session};
+use crate::{Meta, Prices, Store, UsageRecord, is_agent_name, is_id, is_model_name, naming_session};
 
-/// The most delegated descendants whose kagent activity times are fetched for one `/usage`.
-pub const MAX_ACTIVITY_LOOKUPS: usize = 32;
+/// The most delegated descendants checked with kagent for one `/usage`. Descendants past it are
+/// left out and the summary is marked `partial`.
+pub const MAX_CHILD_CHECKS: usize = 64;
+
+/// kagent calls in flight at once for one `/usage`.
+const CHECKS_IN_FLIGHT: usize = 8;
+
+/// The header delegate-mcp forwards the person's own `Authorization` value in, on
+/// `/internal/child`.
+pub const PERSON_AUTHORIZATION: &str = "x-person-authorization";
 
 /// Shared state of both routers. Cheap to clone.
 #[derive(Clone)]
@@ -68,11 +79,17 @@ fn done(route: &str, ctx: &str, resp: Response) -> Response {
     resp
 }
 
+/// Whether a header value is `Bearer <non-empty token>`.
+fn is_bearer(v: &HeaderValue) -> bool {
+    v.to_str()
+        .ok()
+        .and_then(|v| v.trim().split_once(' '))
+        .is_some_and(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
+}
+
 /// The `Authorization` header when it is a non-empty bearer token.
 fn bearer_header(headers: &HeaderMap) -> Option<&HeaderValue> {
-    let v = headers.get(header::AUTHORIZATION)?;
-    let (scheme, token) = v.to_str().ok()?.trim().split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then_some(v)
+    headers.get(header::AUTHORIZATION).filter(|v| is_bearer(v))
 }
 
 /// Compares in time independent of where the first difference is.
@@ -135,27 +152,40 @@ async fn usage(State(app): State<App>, headers: HeaderMap, Path(raw): Path<Strin
     };
     let Some(auth) = bearer_header(&headers).cloned() else { return done(ROUTE, &ctx, not_found()) };
 
-    // The descendants the store knows now, for their kagent activity times.
-    let (store, prices, c) = (app.store.clone(), app.prices.clone(), ctx.clone());
-    let children = match blocking(move || store.summary(&c, &prices)).await {
-        Ok(s) => s.children.into_iter().map(|c| c.context).collect::<Vec<_>>(),
+    // Every descendant the store links to `ctx` counts only if kagent shows it to the caller too
+    // (a link can't make someone else's usage visible), and gives its activity times.
+    let (store, c) = (app.store.clone(), ctx.clone());
+    let descendants = match blocking(move || store.descendants(&c)).await {
+        Ok(d) => d.into_iter().map(|(c, _)| c).collect::<Vec<_>>(),
         Err(e) => return done(ROUTE, &ctx, store_failed(e)),
     };
+    let capped = descendants.len() > MAX_CHILD_CHECKS;
     let mut activity: Vec<i64> = [session.created_at, session.updated_at].into_iter().flatten().collect();
+    let mut owned_children = HashSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(CHECKS_IN_FLIGHT));
     let mut lookups = tokio::task::JoinSet::new();
-    for child in children.into_iter().take(MAX_ACTIVITY_LOOKUPS) {
-        let (kagent, auth) = (app.kagent.clone(), auth.clone());
-        lookups.spawn(async move { kagent.session(&auth, &child).await });
+    for child in descendants.into_iter().take(MAX_CHILD_CHECKS) {
+        let (kagent, auth, slots) = (app.kagent.clone(), auth.clone(), slots.clone());
+        lookups.spawn(async move {
+            let _slot = slots.acquire_owned().await.ok()?;
+            kagent.session(&auth, &child).await
+        });
     }
     while let Some(found) = lookups.join_next().await {
         if let Ok(Some(s)) = found {
             activity.extend([s.created_at, s.updated_at].into_iter().flatten());
+            owned_children.insert(s.id);
         }
     }
 
     let (store, prices, c) = (app.store.clone(), app.prices.clone(), ctx.clone());
-    let resp = match blocking(move || store.summary_with_activity(&c, &prices, &activity)).await {
-        Ok(s) => axum::Json(s).into_response(),
+    let summary = blocking(move || store.summary_of(&c, &prices, &activity, &|d| owned_children.contains(d)));
+    let resp = match summary.await {
+        Ok(mut s) => {
+            // Unchecked descendants are left out, so the total isn't complete.
+            s.partial |= capped;
+            axum::Json(s).into_response()
+        }
         Err(e) => store_failed(e),
     };
     done(ROUTE, &ctx, resp)
@@ -238,6 +268,18 @@ async fn child(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
             ),
         );
     };
+    // Both conversations must be the person's: checked with their own token, which delegate-mcp
+    // forwards for this call only (never stored or logged here).
+    let Some(person) = headers.get(PERSON_AUTHORIZATION).filter(|v| is_bearer(v)) else {
+        return done(ROUTE, &parent, error(StatusCode::UNAUTHORIZED, "the person's authorization is missing"));
+    };
+    let (p_owned, c_owned) = tokio::join!(app.kagent.owns(person, &parent), app.kagent.owns(person, &child));
+    if !(p_owned && c_owned) {
+        log::warn!(
+            "link refused parent={parent} child={child}: not both the person's (parent={p_owned} child={c_owned})"
+        );
+        return done(ROUTE, &parent, error(StatusCode::FORBIDDEN, "not the person's conversations"));
+    }
     let store = app.store.clone();
     let (p, c, a) = (parent.clone(), child.clone(), agent.clone());
     let resp = match blocking(move || store.link_child(&p, &c, &a)).await {
@@ -262,8 +304,8 @@ struct NamingBody {
     cache_read: u64,
     #[serde(default)]
     cache_write: u64,
-    #[serde(default)]
-    response_id: Option<String>,
+    // A `response_id` in the report is ignored: an id already stored for a conversation's own
+    // record must not let a naming report touch that record.
 }
 
 async fn naming(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
@@ -293,7 +335,7 @@ async fn naming(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
         cache_read: b.cache_read,
         cache_write: b.cache_write,
         at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
-        response_id: b.response_id.filter(|id| is_response_id(id)),
+        response_id: None,
         partial: false,
     };
     let store = app.store.clone();

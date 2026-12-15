@@ -90,6 +90,7 @@ async fn rig() -> Rig {
     let store = Arc::new(Store::open(&dir.path().join("meter.db")).unwrap());
     let kagent = MockKagent::default();
     kagent.sessions.lock().unwrap().insert(CTX.into(), rfc3339(now()));
+    kagent.sessions.lock().unwrap().insert(CHILD.into(), rfc3339(now()));
     let kagent_url = spawn(axum::Router::new().route("/mcp", post(mock_mcp)).with_state(kagent.clone())).await;
     let prices = Prices::from_toml_str(
         "[models.\"claude-haiku-4-5\"]\ninput = 1.0\noutput = 5.0\ncache_read = 0.1\ncache_write = 1.25\n",
@@ -103,7 +104,7 @@ async fn rig() -> Rig {
         connector_core::secret::Secret::new(NAMING_TOKEN.into()),
     );
     let (ingest, rx) = meter::ingest::Ingest::channel(16);
-    meter::ingest::spawn_worker(store.clone(), rx);
+    meter::ingest::spawn_worker(store.clone(), &ingest, rx);
     Rig {
         public: spawn(public_router(app.clone())).await,
         internal: spawn(internal_router(app)).await,
@@ -137,9 +138,17 @@ async fn get(url: &str, auth: Option<&str>) -> (u16, Value) {
 }
 
 async fn post_json(url: &str, auth: Option<&str>, body: Value) -> u16 {
+    post_as(url, auth, None, body).await
+}
+
+/// A child report: meter's token, and the person's own token forwarded by delegate-mcp.
+async fn post_as(url: &str, auth: Option<&str>, person: Option<&str>, body: Value) -> u16 {
     let mut req = reqwest::Client::new().post(url).json(&body);
     if let Some(a) = auth {
         req = req.header("authorization", a);
+    }
+    if let Some(p) = person {
+        req = req.header("x-person-authorization", p);
     }
     req.send().await.unwrap().status().as_u16()
 }
@@ -257,19 +266,25 @@ async fn child_link_needs_token() {
     let r = rig().await;
     let url = format!("{}/internal/child", r.internal);
     let body = json!({"parent": CTX, "child": CHILD, "agent": "kagent/mail"});
-    assert_eq!(post_json(&url, None, body.clone()).await, 401);
-    assert_eq!(post_json(&url, Some("Bearer wrong"), body.clone()).await, 401);
+    let person = Some(OWNER);
+    assert_eq!(post_as(&url, None, person, body.clone()).await, 401);
+    assert_eq!(post_as(&url, Some("Bearer wrong"), person, body.clone()).await, 401);
     // The namer's token is not the child token.
-    assert_eq!(post_json(&url, Some(&format!("Bearer {NAMING_TOKEN}")), body.clone()).await, 401);
+    assert_eq!(post_as(&url, Some(&format!("Bearer {NAMING_TOKEN}")), person, body.clone()).await, 401);
     let auth = format!("Bearer {CHILD_TOKEN}");
-    assert_eq!(post_json(&url, Some(&auth), body.clone()).await, 204);
-    assert_eq!(post_json(&url, Some(&auth), body).await, 204, "a repeat link is fine");
+    // Without the person's token nothing can be checked.
+    assert_eq!(post_as(&url, Some(&auth), None, body.clone()).await, 401);
+    assert_eq!(post_as(&url, Some(&auth), person, body.clone()).await, 204);
+    assert_eq!(post_as(&url, Some(&auth), person, body).await, 204, "a repeat link is fine");
     let s = r.store.summary(CTX, &Prices::default()).unwrap();
     assert_eq!(s.children.len(), 1);
     assert_eq!(s.children[0].agent, "kagent/mail");
+    // Both ids were checked with the person's own token, which was never meter's.
+    let seen = r.kagent.seen_auth.lock().unwrap().clone();
+    assert!(seen.len() >= 2 && seen.iter().all(|a| a == OWNER), "{seen:?}");
     // A link back up is refused, never a 500.
     let cycle = json!({"parent": CHILD, "child": CTX, "agent": "kagent/assistant"});
-    assert_eq!(post_json(&url, Some(&auth), cycle).await, 409);
+    assert_eq!(post_as(&url, Some(&auth), person, cycle).await, 409);
     for bad in [
         json!({"parent": CTX, "child": CTX, "agent": "kagent/mail"}),
         json!({"parent": CTX, "child": "naming:x", "agent": "kagent/mail"}),
@@ -277,8 +292,76 @@ async fn child_link_needs_token() {
         json!({"parent": CTX, "child": CHILD}),
         json!("x"),
     ] {
-        assert_eq!(post_json(&url, Some(&auth), bad.clone()).await, 400, "{bad}");
+        assert_eq!(post_as(&url, Some(&auth), person, bad.clone()).await, 400, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn child_link_refused_unless_the_person_owns_both() {
+    let r = rig().await;
+    let url = format!("{}/internal/child", r.internal);
+    let auth = format!("Bearer {CHILD_TOKEN}");
+    let foreign = "01a2dddd-0000-7000-8000-000000000004";
+    // Someone else's conversation as the child, or as the parent.
+    for body in [
+        json!({"parent": CTX, "child": foreign, "agent": "kagent/mail"}),
+        json!({"parent": foreign, "child": CHILD, "agent": "kagent/mail"}),
+    ] {
+        assert_eq!(post_as(&url, Some(&auth), Some(OWNER), body.clone()).await, 403, "{body}");
+    }
+    // The right ids with another person's token.
+    let body = json!({"parent": CTX, "child": CHILD, "agent": "kagent/mail"});
+    assert_eq!(post_as(&url, Some(&auth), Some("Bearer someone-else"), body).await, 403);
+    assert!(r.store.summary(CTX, &Prices::default()).unwrap().children.is_empty());
+    // So the first link for CHILD is still the owner's to make.
+    let body = json!({"parent": CTX, "child": CHILD, "agent": "kagent/mail"});
+    assert_eq!(post_as(&url, Some(&auth), Some(OWNER), body).await, 204);
+}
+
+#[tokio::test]
+async fn usage_excludes_children_the_caller_does_not_own() {
+    let r = rig().await;
+    let foreign = "01a2eeee-0000-7000-8000-000000000005";
+    r.store.record(&record(CTX, "msg_own", 10, 1)).unwrap();
+    r.store.record(&record(foreign, "msg_foreign", 99_999, 77_777)).unwrap();
+    // A forged link straight into the store: kagent doesn't show `foreign` to the owner.
+    r.store.link_child(CTX, foreign, "kagent/secret-agent").unwrap();
+    let (status, body) = get(&format!("{}/usage/{CTX}", r.public), Some(OWNER)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["children"], json!([]));
+    let text = body.to_string();
+    assert!(!text.contains(foreign) && !text.contains("secret-agent") && !text.contains("99999"), "{text}");
+    assert_eq!(body["models"][0]["input"], 10);
+    assert_eq!(body["partial"], false);
+}
+
+#[tokio::test]
+async fn usage_beyond_the_check_cap_is_partial() {
+    let r = rig().await;
+    let n = meter::http::MAX_CHILD_CHECKS + 1;
+    for i in 0..n {
+        let child = format!("01a2f000-0000-7000-8000-{i:012}");
+        r.kagent.sessions.lock().unwrap().insert(child.clone(), rfc3339(now()));
+        r.store.link_child(CTX, &child, "kagent/mail").unwrap();
+    }
+    let (status, body) = get(&format!("{}/usage/{CTX}", r.public), Some(OWNER)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["children"].as_array().unwrap().len(), meter::http::MAX_CHILD_CHECKS);
+    assert_eq!(body["partial"], true, "unchecked children are left out, so the total isn't complete");
+}
+
+#[tokio::test]
+async fn naming_report_cannot_move_a_record() {
+    let r = rig().await;
+    let other = "01a2cccc-0000-7000-8000-000000000003";
+    r.store.record(&record(CTX, "msg_taken", 500, 5)).unwrap();
+    let url = format!("{}/internal/naming", r.internal);
+    let body =
+        json!({"context": other, "model": "claude-haiku-4-5", "input": 1, "output": 1, "response_id": "msg_taken"});
+    assert_eq!(post_json(&url, Some(&format!("Bearer {NAMING_TOKEN}")), body).await, 204);
+    let own = r.store.summary(CTX, &Prices::default()).unwrap();
+    assert_eq!(own.models[0].input, 500, "the conversation's record stays where it was");
+    assert_eq!(r.store.summary(other, &Prices::default()).unwrap().naming.unwrap().input, 1);
 }
 
 #[tokio::test]

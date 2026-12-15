@@ -14,13 +14,15 @@
 //!   `.cache_creation.input_tokens`; a record with neither input nor output is skipped.
 //! - model: `gen_ai.response.model`, else `gen_ai.request.model`.
 //! - `gen_ai.response.id` when it is a valid id, else stored without one.
-//! - partial: an `error` attribute (a cut stream), or a streamed record (`agw.ai.time_to_first_token`)
-//!   with no `gen_ai.response.finish_reasons` (an upstream `event: error` or a client abort).
+//! - partial: an `error` attribute (the spike's cut stream). The spike's upstream `event: error`
+//!   and client-abort records showed no attribute proven to mark them (a missing
+//!   `gen_ai.response.finish_reasons` is unconfirmed on normal streams), so they aren't flagged:
+//!   their output is undercounted (1) without notice until a real record shows a signal.
 //!
 //! The record body (`"POST /v1/messages 200"`) is never decoded. Logs carry counts only.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -37,7 +39,11 @@ use crate::{Store, UsageRecord, is_response_id, session_from_subject};
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Batches waiting for the worker.
-pub const DEFAULT_QUEUE: usize = 256;
+pub const DEFAULT_QUEUE: usize = 32;
+
+/// Bytes of queued bodies, at most (with [`MAX_BODY_BYTES`] per body, the batch bound alone would
+/// allow 256 MiB).
+pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The OTLP logs messages meter reads (opentelemetry-proto `logs/v1`, `collector/logs/v1`,
 /// `common/v1`). Fields meter doesn't need (resources, scopes, bodies, arrays) aren't declared,
@@ -147,8 +153,7 @@ pub fn parse_record(r: &otlp::LogRecord, received_at: i64) -> Parsed {
     let nanos = if r.time_unix_nano > 0 { r.time_unix_nano } else { r.observed_time_unix_nano };
     let at = if nanos > 0 { (nanos / 1_000_000_000) as i64 } else { received_at };
     let response_id = string("gen_ai.response.id").filter(|id| is_response_id(id)).map(str::to_string);
-    let streamed = has("agw.ai.time_to_first_token");
-    let partial = has("error") || (streamed && !has("gen_ai.response.finish_reasons"));
+    let partial = has("error");
     Parsed::Usage(UsageRecord {
         session,
         model,
@@ -209,34 +214,51 @@ pub fn store_batch(store: &Store, body: &[u8], received_at: i64) {
     log::info!("ingest batch stored={stored} skipped={skipped} failed={failed}");
 }
 
-/// The receiving side: a bounded queue to the worker, and the count of batches dropped because it
-/// was full.
+/// The receiving side: a queue to the worker bounded in batches and in bytes, and the count of
+/// batches dropped because it was full.
 #[derive(Clone)]
 pub struct Ingest {
     tx: mpsc::Sender<(i64, Bytes)>,
     dropped: Arc<AtomicU64>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
 }
 
 /// The worker's end of the queue.
 pub type Queue = mpsc::Receiver<(i64, Bytes)>;
 
 impl Ingest {
-    /// A queue of `capacity` batches.
+    /// A queue of `capacity` batches and at most [`DEFAULT_QUEUE_BYTES`].
     pub fn channel(capacity: usize) -> (Ingest, Queue) {
-        let (tx, rx) = mpsc::channel(capacity.max(1));
-        (Ingest { tx, dropped: Arc::new(AtomicU64::new(0)) }, rx)
+        Ingest::with_limits(capacity, DEFAULT_QUEUE_BYTES)
     }
 
-    /// Queues a body; never waits. `false` when it was dropped.
+    /// A queue of `capacity` batches and at most `max_bytes` of bodies.
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> (Ingest, Queue) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let ingest =
+            Ingest { tx, dropped: Arc::new(AtomicU64::new(0)), queued_bytes: Arc::new(AtomicUsize::new(0)), max_bytes };
+        (ingest, rx)
+    }
+
+    /// Queues a body; never waits. `false` when it was dropped (the queue is full in batches or
+    /// bytes).
     pub fn offer(&self, body: Bytes) -> bool {
-        match self.tx.try_send((now(), body)) {
-            Ok(()) => true,
-            Err(_) => {
-                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                log::warn!("ingest queue full: batch dropped (dropped_total_unflushed={n})");
-                false
-            }
+        let len = body.len();
+        let before = self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        let fits = before.saturating_add(len) <= self.max_bytes;
+        if fits && self.tx.try_send((now(), body)).is_ok() {
+            return true;
         }
+        self.taken(len);
+        let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        log::warn!("ingest queue full: batch dropped (dropped_total_unflushed={n})");
+        false
+    }
+
+    /// The worker took a body of `len` bytes off the queue.
+    pub fn taken(&self, len: usize) {
+        self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
     }
 
     /// Notes the batches dropped since the last flush as a gap at `now`.
@@ -252,11 +274,13 @@ impl Ingest {
 }
 
 /// Stores queued batches on a thread of its own (SQLite is blocking) until every sender is gone.
-pub fn spawn_worker(store: Arc<Store>, mut queue: Queue) -> std::thread::JoinHandle<()> {
+pub fn spawn_worker(store: Arc<Store>, ingest: &Ingest, mut queue: Queue) -> std::thread::JoinHandle<()> {
+    let queued_bytes = ingest.queued_bytes.clone();
     std::thread::Builder::new()
         .name("meter-ingest".into())
         .spawn(move || {
             while let Some((at, body)) = queue.blocking_recv() {
+                queued_bytes.fetch_sub(body.len(), Ordering::AcqRel);
                 store_batch(&store, &body, at);
             }
         })
@@ -312,14 +336,15 @@ mod tests {
     }
 
     #[test]
-    fn streams_without_finish_reasons_are_partial() {
+    fn only_an_error_marks_a_stream_partial() {
         let mut a = base();
         a.push(kv("agw.ai.time_to_first_token", Av::IntValue(5)));
+        // A normal stream with no finish_reasons attribute: not partial (unproven signal).
         let Parsed::Usage(r) = parse(a.clone()) else { panic!() };
-        assert!(r.partial);
-        a.push(KeyValue { key: "gen_ai.response.finish_reasons".into(), value: None });
-        let Parsed::Usage(r) = parse(a) else { panic!() };
         assert!(!r.partial);
+        a.push(kv("error", Av::StringValue("response body failed".into())));
+        let Parsed::Usage(r) = parse(a) else { panic!() };
+        assert!(r.partial);
     }
 
     #[test]
@@ -340,6 +365,18 @@ mod tests {
         let mut a = base();
         a.push(kv("url.path", Av::StringValue("/v1/messages/count_tokens".into())));
         assert_eq!(parse(a), Parsed::Skipped);
+    }
+
+    #[test]
+    fn queue_is_bounded_by_bytes() {
+        let (ingest, mut queue) = Ingest::with_limits(100, 10);
+        assert!(ingest.offer(Bytes::from(vec![0u8; 6])));
+        assert!(!ingest.offer(Bytes::from(vec![0u8; 6])), "over the byte budget");
+        assert!(ingest.offer(Bytes::from(vec![0u8; 4])));
+        // The worker taking a batch frees its bytes.
+        let (_, b) = queue.try_recv().unwrap();
+        ingest.taken(b.len());
+        assert!(ingest.offer(Bytes::from(vec![0u8; 6])));
     }
 
     #[test]
