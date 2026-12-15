@@ -1450,3 +1450,209 @@ async fn one_approval_never_passes_a_call_twice_in_a_batch() {
     assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "x"})).await.status, StatusCode::OK);
     assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "x"})).await.status, StatusCode::FORBIDDEN);
 }
+
+// --- D2: asking first (request_approval batches) ---
+
+impl Lab {
+    /// `POST /approval` on the internal taint API, as delegate-mcp sends it.
+    async fn ask_approval(&self, session: &str, caller: &str, calls: Value, reason: &str) -> Reply {
+        let body = json!({"session": session, "caller": caller, "calls": calls, "reason": reason});
+        self.taint_api("/approval", body).await
+    }
+
+    /// `GET /approval/<id>?session=..&wait=<s>`.
+    async fn approval(&self, id: &str, session: &str, wait: u64) -> Reply {
+        let uri = format!("/approval/{id}?session={session}&wait={wait}");
+        call(crate::taint_router(self.broker.clone()), "GET", &uri, None).await
+    }
+
+    async fn answer_batch(&self, oid: &str, batch: &str, allow: bool) -> Reply {
+        let body = json!({ "batch": batch, "allow": allow }).to_string();
+        send(link_router(self.broker.clone()), "POST", "/link/taint/confirm", Some(&botabot(oid)), body).await
+    }
+}
+
+fn search(q: &str) -> Value {
+    json!({"tool": "web_search_exa", "arguments": {"query": q, "numResults": 1}})
+}
+
+#[tokio::test]
+async fn batch_allow_approves_exactly_listed_calls() {
+    testutil::log_lines();
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let calls = json!([search("zz-batch-one"), search("zz-batch-two")]);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", calls, "compare two vendors").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let batch = r.json()["id"].as_str().expect("an id").to_string();
+    assert!(batch.len() == 32 && batch.chars().all(|c| c.is_ascii_hexdigit()), "{batch}");
+
+    // The person sees one entry per call, each naming the batch and its reason.
+    let pending = lab.pending("oid-a").await;
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    for p in &pending {
+        assert_eq!(p["batch"], batch.as_str());
+        assert_eq!(p["reason"], "compare two vendors");
+        assert_eq!(p["session"], "session-assist");
+        assert_eq!(p["tool"], "web_search_exa");
+    }
+    assert!(pending.iter().any(|p| p["summary"] == "{\"numResults\":1,\"query\":\"zz-batch-one\"}"), "{pending:?}");
+
+    // Asking again for the same calls is the same card, not a second one.
+    let again = lab
+        .ask_approval(
+            "session-assist",
+            "kagent/assistant",
+            json!([search("zz-batch-two"), search("zz-batch-one")]),
+            "again",
+        )
+        .await;
+    assert_eq!(again.json()["id"], batch.as_str(), "{}", again.body);
+    assert_eq!(lab.pending("oid-a").await.len(), 2);
+
+    // Before the answer, the listed calls are still held by the gate.
+    let r = lab.tool("assist", "web_search_exa", json!({"query": "zz-batch-one", "numResults": 1})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let held = lab.pending("oid-a").await.into_iter().find(|p| p["batch"].is_null()).expect("D1 hold");
+    assert_eq!(lab.confirm("oid-a", held["id"].as_str().unwrap(), false).await.status, StatusCode::NO_CONTENT);
+
+    let r = lab.answer_batch("oid-a", &batch, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["waiting"], false, "nobody was waiting");
+    assert!(lab.pending("oid-a").await.is_empty());
+    assert_eq!(lab.approval(&batch, "session-assist", 0).await.json()["status"], "allowed");
+
+    // Each listed call passes once (key order is the same call); a reworded query is held.
+    let one = json!({"numResults": 1, "query": "zz-batch-one"});
+    assert_eq!(lab.tool("assist", "web_search_exa", one.clone()).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "web_search_exa", one).await.status, StatusCode::FORBIDDEN);
+    let reworded = json!({"query": "zz-batch-two!", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_search_exa", reworded).await.status, StatusCode::FORBIDDEN);
+    // Another tool with the same arguments, or another session, isn't approved either.
+    let two = json!({"query": "zz-batch-two", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_fetch_exa", two.clone()).await.status, StatusCode::FORBIDDEN);
+    lab.taint("session-assist-b").await;
+    assert_eq!(lab.tool("assist-b", "web_search_exa", two.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "web_search_exa", two.clone()).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "web_search_exa", two).await.status, StatusCode::FORBIDDEN);
+    // Answering again: the batch is gone.
+    assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::NOT_FOUND);
+
+    // Deny approves nothing.
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("zz-denied")]), "r").await;
+    let denied = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.answer_batch("oid-a", &denied, false).await.status, StatusCode::OK);
+    assert_eq!(lab.approval(&denied, "session-assist", 0).await.json()["status"], "denied");
+    let r = lab.tool("assist", "web_search_exa", json!({"query": "zz-denied", "numResults": 1})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Audit lines name the batch's decision, never the arguments or the reason.
+    let logged = testutil::log_lines();
+    assert!(
+        logged.iter().any(|l| l.contains("session=session-assist") && l.contains("decision=approval-asked")),
+        "no ask audit"
+    );
+    assert!(
+        logged.iter().any(|l| l.contains("session=session-assist") && l.contains("decision=approval-allowed")),
+        "no allow audit"
+    );
+    assert!(
+        !logged.iter().any(|l| l.contains("zz-batch-one") || l.contains("compare two vendors")),
+        "arguments or reason logged"
+    );
+}
+
+#[tokio::test]
+async fn batch_answer_by_other_person_is_404() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("a")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    // jamie (oid-b) sees nothing and can't answer; the same 404 as an unknown batch.
+    assert!(lab.pending("oid-b").await.is_empty());
+    let other = lab.answer_batch("oid-b", &batch, true).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    let unknown = lab.answer_batch("oid-b", "00000000000000000000000000000000", true).await;
+    assert_eq!((unknown.status, &unknown.body), (StatusCode::NOT_FOUND, &other.body));
+    assert_eq!(lab.answer_batch("oid-b", &batch, false).await.status, StatusCode::NOT_FOUND);
+    // No sign-in: 401.
+    let body = json!({ "batch": batch, "allow": true }).to_string();
+    let r = send(link_router(lab.broker.clone()), "POST", "/link/taint/confirm", None, body).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // Still waiting for sam, and nothing was approved.
+    assert_eq!(lab.pending("oid-a").await.len(), 1);
+    assert_eq!(lab.approval(&batch, "session-assist", 0).await.json()["status"], "waiting");
+    let r = lab.tool("assist", "web_search_exa", json!({"query": "a", "numResults": 1})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The batch's status is the asking session's only: another session's id is 404.
+    assert_eq!(lab.approval(&batch, "session-assist-b", 0).await.status, StatusCode::NOT_FOUND);
+    // A session asked for under the wrong agent, or a person's batch from someone else's session.
+    let r = lab.ask_approval("session-assist", "kagent/coder", json!([search("a")]), "why").await;
+    assert!(r.status.is_client_error(), "{}", r.body);
+}
+
+#[tokio::test]
+async fn untainted_session_needs_no_approval() {
+    let lab = lab().await;
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("a")]), "why").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json(), json!({"status": "not_needed"}));
+    assert!(lab.pending("oid-a").await.is_empty(), "no card");
+    // Bad requests are refused whatever the taint: no calls, an ungated tool, too many, no reason.
+    lab.taint("session-assist").await;
+    let many: Vec<Value> = (0..21).map(|i| search(&format!("q{i}"))).collect();
+    for (calls, reason) in [
+        (json!([]), "why"),
+        (json!([{"tool": "get_issue", "arguments": {}}]), "why"),
+        (json!([{"tool": "web_search_exa"}]), "why"),
+        (Value::Array(many), "why"),
+        (json!([search("a")]), ""),
+    ] {
+        let r = lab.ask_approval("session-assist", "kagent/assistant", calls.clone(), reason).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{calls}: {}", r.body);
+    }
+    assert!(lab.pending("oid-a").await.is_empty());
+}
+
+#[tokio::test]
+async fn wait_returns_on_answer_and_times_out() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("w")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+
+    // No answer: the wait ends after its time with "waiting".
+    let started = std::time::Instant::now();
+    let r = lab.approval(&batch, "session-assist", 1).await;
+    assert_eq!(r.json()["status"], "waiting", "{}", r.body);
+    assert!(started.elapsed() >= Duration::from_millis(900), "{:?}", started.elapsed());
+
+    // While a wait is open, the pending list says so; the answer ends it at once, and the
+    // person's answer reports that the tool call got it.
+    let waiter = {
+        let broker = lab.broker.clone();
+        let uri = format!("/approval/{batch}?session=session-assist&wait=30");
+        tokio::spawn(async move { call(crate::taint_router(broker), "GET", &uri, None).await })
+    };
+    let mut seen_waiting = false;
+    for _ in 0..50 {
+        if lab.pending("oid-a").await.iter().any(|p| p["waiting"] == true) {
+            seen_waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen_waiting, "the pending entry never said the tool call waits");
+    let started = std::time::Instant::now();
+    let r = lab.answer_batch("oid-a", &batch, true).await;
+    assert_eq!(r.json(), json!({"waiting": true}), "{}", r.body);
+    let got = waiter.await.unwrap();
+    assert_eq!(got.json()["status"], "allowed", "{}", got.body);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+    // The wait is capped at 120 s, and an unknown id is 404.
+    assert_eq!(
+        lab.approval("00000000000000000000000000000000", "session-assist", 0).await.status,
+        StatusCode::NOT_FOUND
+    );
+}

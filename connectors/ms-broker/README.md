@@ -17,7 +17,9 @@ person's long-lived credential, or even their own token: only the agent's. It do
    three-step Agent ID exchange (blueprint T1 with `fmi_path`, then OBO as the agent's identity) for
    the purpose's scope. It returns `authorization: Bearer <agent token>`.
 3. **Taint and confirmations** (D1): `:8083` for `delegate-mcp` and `git-broker`, `:8084` for the
-   tools gateway's ext_authz, and the person's confirmations on `:8080` (`src/taint.rs`).
+   tools gateway's ext_authz, and the person's confirmations on `:8080` (`src/taint.rs`). D2's
+   batches (`request_approval`): `POST /approval` and `GET /approval/<id>?session=&wait=` on
+   `:8083`; the person answers a batch with `POST /link/taint/confirm {batch, allow}`.
 
 Design: `docs/superpowers/specs/2026-12-14-agent-delegation-design.md` (and, for the mail
 gateway, `docs/wiki/Mail-Architecture.md`). The identity lookup is a port of
@@ -64,7 +66,7 @@ On `:8080` (through the `kagent` gateway; all but the callback need a Botabot si
 | `GET /link/m365/callback?code&state` | No Entra token (a browser redirect has none); guarded by the state. Redeems the code as the link app (`client_assertion` = the managed identity's IMDS token, plus the PKCE verifier), verifies the token (audience the blueprint, `<appId>` or `api://<appId>`) and stores the refresh token **only if its oid is the oid that started the link**. 200 "Microsoft 365 connected. You can close this tab."; 403 "You signed in as a different account than the one linking." (nothing stored); 400 for an unknown, used or expired state. |
 | `GET /link/m365/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
 | `POST /link/m365/unlink` | 204; deletes the link and the cached token. |
-| `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations (`src/taint.rs`). |
+| `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations and D2 batches (`src/taint.rs`). |
 | `GET /healthz` | 204 |
 
 On `:8081` and `:8082`, any method and path (the gateway forwards only `Authorization`):
@@ -139,4 +141,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.1
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.3

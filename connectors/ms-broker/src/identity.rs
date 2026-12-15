@@ -129,6 +129,17 @@ impl Identity {
         Ok(Owner { session, creator, agent: format!("{ns}/{name}") })
     }
 
+    /// The person (Entra oid) who created `session` of `agent` (`namespace/name`), from kagent's
+    /// session list: for callers that name the session themselves (delegate-mcp, from the headers
+    /// the broker's own ext_authz set). A session that isn't that agent's isn't found.
+    pub(crate) async fn person_of(&self, session: &str, agent: &str) -> Result<String, IdentityError> {
+        let (ns, name) = agent
+            .split_once('/')
+            .ok_or_else(|| IdentityError::NotAPerson(format!("{agent:?} is not namespace/name")))?;
+        let creator = self.creator_of(session, ns, name).await?;
+        person_from_creator(&creator, &self.issuer)
+    }
+
     pub(crate) async fn creator_of(&self, session: &str, ns: &str, name: &str) -> Result<String, IdentityError> {
         if let Some(c) = self.creators.lock().unwrap().get(session) {
             return Ok(c.clone());

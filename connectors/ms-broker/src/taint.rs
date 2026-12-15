@@ -15,7 +15,15 @@
 //!   denies each. An approval is for that exact call (session, tool, arguments) and is spent by
 //!   the first request that uses it.
 //!
-//! Held calls and approvals live in memory for 24 hours: a restart drops them, and the assistant's
+//! D2, asking first: `POST /approval {session, caller, calls: [{tool, arguments}], reason}` on
+//! `:8083` (from `delegate-mcp`'s `request_approval`) fingerprints each call with [`Call::new`],
+//! the very function the tools gate uses, and holds them as one **batch** for the session's creator
+//! (`{"id"}`); an untainted session gets `{"status": "not_needed"}` and no batch.
+//! `GET /approval/<id>?session=<s>&wait=<secs>` long-polls (at most [`MAX_WAIT`]) for the answer:
+//! `{"status": "allowed"|"denied"|"waiting"}`. Allow records a one-shot approval for each listed
+//! fingerprint, so exactly those calls pass, once each; Deny approves nothing.
+//!
+//! Held calls, batches and approvals live in memory for 24 hours: a restart drops them, and the assistant's
 //! next try holds the call again. Audit lines name the session, person, tool and decision; never
 //! the arguments, the summary or a token.
 
@@ -49,6 +57,10 @@ pub const CONFIRM: &str = "needs your confirmation in Botabot";
 pub const PENDING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A summary's length, in characters.
 pub const SUMMARY_CHARS: usize = 200;
+/// The most calls one batch may list.
+pub const MAX_BATCH_CALLS: usize = 20;
+/// The longest an approval's long-poll waits.
+pub const MAX_WAIT: Duration = Duration::from_secs(120);
 
 /// A call held for the person's confirmation.
 #[derive(Clone, Debug)]
@@ -65,7 +77,8 @@ pub(crate) struct Held {
     until: Instant,
 }
 
-/// What the person's app sees of a held call.
+/// What the person's app sees of a held call, or of one call in a batch (which then names its
+/// batch and reason, and whether the tool call that asked is still waiting for the answer).
 #[derive(Serialize)]
 pub(crate) struct HeldView {
     id: String,
@@ -73,6 +86,63 @@ pub(crate) struct HeldView {
     tool: String,
     summary: String,
     created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<bool>,
+}
+
+/// The calls the assistant asked for up front, held as one card.
+#[derive(Clone, Debug)]
+pub(crate) struct Batch {
+    pub id: String,
+    pub session: String,
+    /// The session creator's oid: the only person who may see or answer it.
+    pub person: String,
+    pub reason: String,
+    pub calls: Vec<Call>,
+    created_at: String,
+    /// `None` until the person answers.
+    answer: Option<bool>,
+    /// `request_approval` calls waiting on the answer right now.
+    waiters: usize,
+    until: Instant,
+}
+
+impl Batch {
+    /// The calls' fingerprints, sorted: two asks for the same calls are the same batch.
+    fn key(&self) -> Vec<&str> {
+        let mut k: Vec<&str> = self.calls.iter().map(|c| c.fingerprint.as_str()).collect();
+        k.sort_unstable();
+        k
+    }
+}
+
+/// A batch's state, for `GET /approval/<id>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Allowed,
+    Denied,
+    Waiting,
+}
+
+impl Answer {
+    fn name(self) -> &'static str {
+        match self {
+            Answer::Allowed => "allowed",
+            Answer::Denied => "denied",
+            Answer::Waiting => "waiting",
+        }
+    }
+    fn of(answer: Option<bool>) -> Answer {
+        match answer {
+            Some(true) => Answer::Allowed,
+            Some(false) => Answer::Denied,
+            None => Answer::Waiting,
+        }
+    }
 }
 
 /// Tainted sessions seen (a cache: the store is the record), held calls and approvals.
@@ -80,12 +150,16 @@ pub(crate) struct HeldView {
 pub struct Taints {
     tainted: Mutex<HashSet<String>>,
     state: Mutex<Book>,
+    /// Woken whenever a batch is answered.
+    answered: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct Book {
     /// id -> held call.
     held: HashMap<String, Held>,
+    /// id -> batch (answered ones stay, for their status, until they expire).
+    batches: HashMap<String, Batch>,
     /// fingerprint -> until when the one-shot approval may be used.
     approved: HashMap<String, Instant>,
 }
@@ -93,7 +167,35 @@ struct Book {
 impl Book {
     fn expire(&mut self, now: Instant) {
         self.held.retain(|_, h| now < h.until);
+        self.batches.retain(|_, b| now < b.until);
         self.approved.retain(|_, until| now < *until);
+    }
+}
+
+/// One `GET /approval` waiting: counted on its batch while it waits, so the person's answer can
+/// say whether the tool call got it. Uncounted on drop (the caller gave up) unless already done.
+struct Waiter<'a> {
+    taints: &'a Taints,
+    id: String,
+    counted: bool,
+}
+
+impl Waiter<'_> {
+    fn uncount(&mut self, st: &mut Book) {
+        if std::mem::take(&mut self.counted)
+            && let Some(b) = st.batches.get_mut(&self.id)
+        {
+            b.waiters = b.waiters.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            let mut st = self.taints.state.lock().unwrap();
+            self.uncount(&mut st);
+        }
     }
 }
 
@@ -143,21 +245,127 @@ impl Taints {
         missing
     }
 
-    /// `person`'s held calls, oldest first.
+    /// `person`'s held calls and the calls of their unanswered batches (one entry per call, id
+    /// `<batch>-<n>`), oldest first.
     pub(crate) fn held_for(&self, person: &str, now: Instant) -> Vec<HeldView> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
-        let mut mine: Vec<&Held> = st.held.values().filter(|h| h.person == person).collect();
-        mine.sort_by_key(|h| h.until);
-        mine.into_iter()
-            .map(|h| HeldView {
-                id: h.id.clone(),
-                session: h.session.clone(),
-                tool: h.tool.clone(),
-                summary: h.summary.clone(),
-                created_at: h.created_at.clone(),
+        let mut mine: Vec<(Instant, usize, HeldView)> = st
+            .held
+            .values()
+            .filter(|h| h.person == person)
+            .map(|h| {
+                let view = HeldView {
+                    id: h.id.clone(),
+                    session: h.session.clone(),
+                    tool: h.tool.clone(),
+                    summary: h.summary.clone(),
+                    created_at: h.created_at.clone(),
+                    batch: None,
+                    reason: None,
+                    waiting: None,
+                };
+                (h.until, 0, view)
             })
-            .collect()
+            .collect();
+        for b in st.batches.values().filter(|b| b.person == person && b.answer.is_none()) {
+            for (n, c) in b.calls.iter().enumerate() {
+                let view = HeldView {
+                    id: format!("{}-{n}", b.id),
+                    session: b.session.clone(),
+                    tool: c.tool.clone(),
+                    summary: c.summary.clone(),
+                    created_at: b.created_at.clone(),
+                    batch: Some(b.id.clone()),
+                    reason: Some(b.reason.clone()),
+                    waiting: Some(b.waiters > 0),
+                };
+                mine.push((b.until, n, view));
+            }
+        }
+        mine.sort_by(|a, b| (a.0, a.1, &a.2.id).cmp(&(b.0, b.1, &b.2.id)));
+        mine.into_iter().map(|(_, _, v)| v).collect()
+    }
+
+    /// Holds `calls` as one batch for `person`, or finds the unanswered batch of this session that
+    /// lists the same calls. Returns its id. Repeated calls in `calls` count once.
+    pub(crate) fn ask(&self, session: &str, person: &str, mut calls: Vec<Call>, reason: &str, now: Instant) -> String {
+        let mut seen = HashSet::new();
+        calls.retain(|c| seen.insert(c.fingerprint.clone()));
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        let batch = Batch {
+            id: hex::encode(random(16)),
+            session: session.to_string(),
+            person: person.to_string(),
+            reason: one_line(reason),
+            calls,
+            created_at: rfc3339_now(),
+            answer: None,
+            waiters: 0,
+            until: now + PENDING_TTL,
+        };
+        if let Some(same) = st
+            .batches
+            .values()
+            .find(|b| b.answer.is_none() && b.session == session && b.person == person && b.key() == batch.key())
+        {
+            return same.id.clone();
+        }
+        let id = batch.id.clone();
+        st.batches.insert(id.clone(), batch);
+        id
+    }
+
+    /// Answers `person`'s unanswered batch `id`: allowed, each of its calls passes once. Returns
+    /// the batch and whether a `request_approval` call was waiting for the answer (and so got it).
+    /// `None` when there's no such batch for this person (someone else's included).
+    pub(crate) fn answer(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<(Batch, bool)> {
+        let mut st = self.state.lock().unwrap();
+        st.expire(now);
+        let b = st.batches.get_mut(id).filter(|b| b.person == person && b.answer.is_none())?;
+        b.answer = Some(allow);
+        let (batch, waiting) = (b.clone(), b.waiters > 0);
+        if allow {
+            for c in &batch.calls {
+                st.approved.insert(c.fingerprint.clone(), now + PENDING_TTL);
+            }
+        }
+        drop(st);
+        self.answered.notify_waiters();
+        Some((batch, waiting))
+    }
+
+    /// Batch `id` of `session`'s state, waiting up to `wait` for the person's answer. `None` when
+    /// there's no such batch for this session.
+    pub(crate) async fn wait(&self, id: &str, session: &str, wait: Duration) -> Option<Answer> {
+        let deadline = tokio::time::Instant::now() + wait.min(MAX_WAIT);
+        let mut waiter = Waiter { taints: self, id: id.to_string(), counted: false };
+        loop {
+            let notified = self.answered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.expire(Instant::now());
+                let Some(b) = st.batches.get_mut(id).filter(|b| b.session == session) else {
+                    waiter.uncount(&mut st);
+                    return None;
+                };
+                if b.answer.is_some() || tokio::time::Instant::now() >= deadline {
+                    let answer = Answer::of(b.answer);
+                    // Uncounted in the same lock as the last look: an answer after this one
+                    // doesn't count it as delivered.
+                    waiter.uncount(&mut st);
+                    return Some(answer);
+                }
+                if !waiter.counted {
+                    b.waiters += 1;
+                    waiter.counted = true;
+                }
+            }
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        }
     }
 
     /// Settles `person`'s held call `id`: allowed, the same call passes once; denied, it's dropped.
@@ -196,7 +404,7 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    /// `tool` with `args` in `session`. The fingerprint is sha256 over the session, the tool and
+    /// `tool` with `args` in `session`: the one fingerprint both the tools gate and batches use. The fingerprint is sha256 over the session, the tool and
     /// the arguments as canonical JSON (keys sorted), so key order doesn't make another call.
     pub(crate) fn new(session: &str, tool: &str, args: &Value) -> Call {
         let canonical = canonical(args);
@@ -381,6 +589,8 @@ pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
     Router::new()
         .route("/taint", post(taint::<S>))
         .route("/taint/check", post(check::<S>))
+        .route("/approval", post(ask_approval::<S>))
+        .route("/approval/{id}", get(approval_status::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -453,6 +663,117 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             log::error!("audit session={} person={} decision=error-store error={e:#}", owner.session, owner.creator);
             error_json(StatusCode::BAD_GATEWAY, "the broker couldn't read the session's taint: try again shortly")
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct AskBody {
+    session: String,
+    caller: String,
+    calls: Vec<AskCall>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct AskCall {
+    tool: String,
+    arguments: Map<String, Value>,
+}
+
+/// delegate-mcp's `request_approval`: `{id}` for a batch the person must answer, or
+/// `{status: "not_needed"}` in an untainted session. The session and caller come from the
+/// headers this broker's own ext_authz (`:8082`) set on the call.
+async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
+    let bad = |m: &str| error_json(StatusCode::BAD_REQUEST, m);
+    let Ok(Strict(v)) = serde_json::from_slice::<Strict>(&body) else {
+        return bad("expected {\"session\", \"caller\", \"calls\": [{\"tool\", \"arguments\"}], \"reason\"}");
+    };
+    let Ok(req) = serde_json::from_value::<AskBody>(v) else {
+        return bad("expected {\"session\", \"caller\", \"calls\": [{\"tool\", \"arguments\"}], \"reason\"}");
+    };
+    if req.session.trim().is_empty() || req.session.len() > 256 || req.caller.len() > 256 {
+        return bad("expected a session and a caller");
+    }
+    if req.calls.is_empty() || req.calls.len() > MAX_BATCH_CALLS {
+        return bad(&format!("list 1 to {MAX_BATCH_CALLS} calls"));
+    }
+    if let Some(c) = req.calls.iter().find(|c| !GATED_TOOLS.contains(&c.tool.as_str())) {
+        return bad(&format!(
+            "{} doesn't need asking first: only {} do",
+            one_line(&c.tool).chars().take(64).collect::<String>(),
+            GATED_TOOLS.join(", ")
+        ));
+    }
+    if req.reason.trim().is_empty() {
+        return bad("say in a few words why you need these calls (reason)");
+    }
+    let (session, caller) = (req.session.as_str(), req.caller.as_str());
+    let tools: Vec<&str> = req.calls.iter().map(|c| c.tool.as_str()).collect();
+    let tools = tools.join(",");
+    if !b.config().delegate_from.iter().any(|a| a == caller) {
+        log::info!(
+            "audit session={} caller={} decision=approval-refused-caller",
+            session.escape_default(),
+            caller.escape_default()
+        );
+        return error_json(StatusCode::FORBIDDEN, &format!("{} may not ask for approval", caller.escape_default()));
+    }
+    let person = match b.identity.person_of(session, caller).await {
+        Ok(p) => p,
+        Err(IdentityError::Unreachable(m)) => {
+            log::warn!("audit decision=error-kagent detail={}", m.escape_default());
+            return error_json(StatusCode::BAD_GATEWAY, "the broker couldn't reach kagent: try again shortly");
+        }
+        Err(e) => {
+            log::info!(
+                "audit session={} decision=approval-refused-session detail={}",
+                session.escape_default(),
+                e.to_string().escape_default()
+            );
+            return error_json(
+                StatusCode::FORBIDDEN,
+                "approval is asked only in a session a person started in Botabot",
+            );
+        }
+    };
+    match is_tainted(&b, session).await {
+        Ok(false) => {
+            audit(session, &person, &tools, "approval-not-needed");
+            axum::Json(json!({ "status": "not_needed" })).into_response()
+        }
+        Ok(true) => {
+            let calls =
+                req.calls.iter().map(|c| Call::new(session, &c.tool, &Value::Object(c.arguments.clone()))).collect();
+            let id = b.taints.ask(session, &person, calls, &req.reason, Instant::now());
+            log::info!("audit session={session} person={person} tool={tools} batch={id} decision=approval-asked");
+            axum::Json(json!({ "id": id })).into_response()
+        }
+        Err(e) => {
+            log::error!("audit session={session} person={person} decision=error-store error={e:#}");
+            error_json(StatusCode::BAD_GATEWAY, "the broker couldn't read the session's taint: try again shortly")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WaitQuery {
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// `GET /approval/<id>?session=<s>&wait=<secs>`: the batch's state, after up to `wait` seconds
+/// (at most [`MAX_WAIT`]) for the person's answer.
+async fn approval_status<S: LinkStore>(
+    State(b): State<Arc<Broker<S>>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<WaitQuery>,
+) -> Response {
+    let wait = Duration::from_secs(q.wait).min(MAX_WAIT);
+    match b.taints.wait(&id, &q.session, wait).await {
+        Some(answer) => axum::Json(json!({ "status": answer.name() })).into_response(),
+        None => error_json(StatusCode::NOT_FOUND, "no such approval for this session"),
     }
 }
 
@@ -541,6 +862,24 @@ async fn tools_check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: Hea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_lists_each_call_once() {
+        let t = Taints::default();
+        let now = Instant::now();
+        let id =
+            t.ask("s", "oid-a", vec![call(json!({"q": 1})), call(json!({"q": 1})), call(json!({"q": 2}))], "r", now);
+        let mine = t.held_for("oid-a", now);
+        assert_eq!(mine.len(), 2);
+        assert!(mine.iter().all(|v| v.batch.as_deref() == Some(id.as_str())));
+        assert!(t.held_for("oid-b", now).is_empty());
+        assert!(t.answer("oid-b", &id, true, now).is_none());
+        let (b, waiting) = t.answer("oid-a", &id, true, now).unwrap();
+        assert_eq!((b.calls.len(), waiting), (2, false));
+        assert!(t.take_approvals(&[call(json!({"q": 1}))], now).is_empty());
+        assert!(t.take_approvals(&[call(json!({"q": 2}))], now).is_empty());
+        assert_eq!(t.take_approvals(&[call(json!({"q": 1}))], now).len(), 1);
+    }
 
     fn call(args: Value) -> Call {
         Call::new("s", "web_search_exa", &args)

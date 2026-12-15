@@ -15,6 +15,9 @@
 //!
 //! D1's confirmations are here too: `GET /link/taint/pending` lists the caller's calls held for
 //! confirmation, `POST /link/taint/confirm {id, allow}` settles one of them (see [`crate::taint`]).
+//! D2's batches show there too (an entry per call, each naming its `batch`); `{batch, allow}`
+//! answers every call in one and returns `{"waiting": bool}`: whether the assistant's
+//! `request_approval` call was waiting and so got the answer (then the app sends no message).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -279,7 +282,10 @@ async fn taint_pending<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: H
 
 #[derive(Deserialize)]
 struct ConfirmBody {
-    id: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    batch: Option<String>,
     allow: bool,
 }
 
@@ -292,14 +298,38 @@ async fn taint_confirm<S: LinkStore>(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    let Ok(req) = serde_json::from_slice::<ConfirmBody>(&body) else {
-        return error_json(StatusCode::BAD_REQUEST, "expected {\"id\": \"...\", \"allow\": true|false}");
-    };
-    // Someone else's id is the same 404 as an unknown one.
-    let Some(held) = b.taints.confirm(&who.oid, &req.id, req.allow, Instant::now()) else {
-        return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
+    let req = match serde_json::from_slice::<ConfirmBody>(&body) {
+        Ok(r) if r.id.is_some() != r.batch.is_some() => r,
+        _ => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "expected {\"id\" or \"batch\": \"...\", \"allow\": true|false}",
+            );
+        }
     };
     let decision = if req.allow { "confirmed" } else { "declined" };
+    if let Some(batch) = &req.batch {
+        // Someone else's batch is the same 404 as an unknown one.
+        let Some((b, waiting)) = b.taints.answer(&who.oid, batch, req.allow, Instant::now()) else {
+            return error_json(StatusCode::NOT_FOUND, "no such request waiting for your answer");
+        };
+        let tools: Vec<&str> = b.calls.iter().map(|c| c.tool.as_str()).collect();
+        let decision = if req.allow { "approval-allowed" } else { "approval-denied" };
+        log::info!(
+            "audit session={} person={} tool={} batch={} calls={} waiting={waiting} decision={decision}",
+            b.session,
+            who.oid,
+            tools.join(","),
+            b.id,
+            b.calls.len()
+        );
+        return axum::Json(json!({ "waiting": waiting })).into_response();
+    }
+    let id = req.id.unwrap_or_default();
+    // Someone else's id is the same 404 as an unknown one.
+    let Some(held) = b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) else {
+        return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
+    };
     log::info!(
         "audit session={} person={} tool={} decision={decision}",
         held.session,
