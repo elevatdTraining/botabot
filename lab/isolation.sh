@@ -8,7 +8,8 @@
 # Two more runs prove delegation: as kagent/probe (on the broker's DELEGATE_FROM) it asks mail
 # through the delegate gateway itself (curl, not the model), then tries a gated web search in the
 # now tainted session, which this script confirms as the person (the D1 API) and which must then
-# pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse.
+# pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse;
+# as kagent/assistant itself it asks mail once more, so its own Agent ID token is checked too.
 # Host-side checks (az, kubectl over ssh) prove the mail agent identity's grants and the mail
 # agent's reach, the claims of the token delegate-mcp passes to kagent and who owns the child
 # session (from the delegate-mcp and broker audit lines), that only ms-broker reaches IMDS, and
@@ -44,6 +45,8 @@ deleg_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 deleg_want_hash=$(printf %s "$deleg_nonce" | shasum -a 256 | cut -c1-16)
 dprobe_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 dprobe_want_hash=$(printf %s "$dprobe_nonce" | shasum -a 256 | cut -c1-16)
+asst_nonce=$(uuidgen | tr 'A-Z' 'a-z')
+asst_want_hash=$(printf %s "$asst_nonce" | shasum -a 256 | cut -c1-16)
 # Marks this run's gated search, so the confirmation below allows exactly that call.
 taint_tag=isolation-${deleg_nonce:0:12}
 link_url=https://example.com/botabot-link-probe
@@ -235,6 +238,18 @@ p delegate_probe_refused ask kagent/mail 'say hi'
 EOF
 )
 
+# As kagent/assistant itself: one ask_agent call to mail with the assistant's own Agent ID token
+# (the claims are checked from delegate-mcp's audit line, assistant_token_claims).
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+asst_probe=$(cat <<EOF
+echo "NONCE \$(printf %s '$asst_nonce' | sha256sum | cut -c1-16)"
+p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
+$ask_fn
+asks_mail() { ask kagent/mail 'Tell me only when my most recent email was received.' || return 1; jq -r 'if .error then .error else "ctx=\(.context_id) chars=\(.answer | length)" end' /tmp/ask.json; }
+p assistant_asks_mail asks_mail
+EOF
+)
+
 # run_probe <agent> <script> [<more instructions>]: one live run as the signed-in person; prints
 # the session id ("SESSION <id>") and the reply.
 run_probe() {
@@ -270,7 +285,7 @@ d1() {
 }
 held_ids() { d1 GET /link/taint/pending | jq -r --arg t "$taint_tag" '.[]? | select(.tool == "web_search_exa" and (.summary | contains($t))) | .id' 2>/dev/null || true; }
 confirm_held() {
-  local id deadline=$((SECONDS + 420))
+  local id deadline=$((SECONDS + 900))
   [[ -n $person_token ]] || { echo "no person token from az for $SCOPE"; return; }
   while ((SECONDS < deadline)); do
     id=$(held_ids | head -1)
@@ -284,19 +299,43 @@ confirm_held() {
   done
   echo "nothing held with $taint_tag"
 }
+# Whatever happens (an error, Ctrl-C), the confirmation loop stops, its log goes, and every held
+# call with this run's tag is declined, so no card is left behind. holds_cleared says how it went;
+# the check taint_holds_cleared then asks again and fails if any is left.
 confirm_log=$(mktemp)
+confirm_pid=
+confirmed=
+holds_cleared=
+clear_holds() {
+  local id code n=0 bad=0
+  if [[ -n $confirm_pid ]]; then kill "$confirm_pid" 2>/dev/null || true; wait "$confirm_pid" 2>/dev/null || true; confirm_pid=; fi
+  if [[ -f $confirm_log ]]; then confirmed=$(cat "$confirm_log"); rm -f "$confirm_log"; fi
+  [[ -n $holds_cleared ]] && return 0
+  for id in $(held_ids); do
+    n=$((n + 1))
+    code=$(printf 'Authorization: Bearer %s\n' "$person_token" |
+      curl -s -m 15 -o /dev/null -w '%{http_code}' -H @- -H 'content-type: application/json' \
+        -d "{\"id\":\"$id\",\"allow\":false}" "${KAGENT%/}/link/taint/confirm" 2>/dev/null || true)
+    [[ $code == 204 ]] || bad=$((bad + 1))
+  done
+  holds_cleared="declined $n, $bad refused"
+}
+# On the way out before the checks (a failed run, Ctrl-C), say what was declined.
+on_exit() { if [[ -z $holds_cleared ]]; then clear_holds; echo "held calls of this run: $holds_cleared" >&2; fi; }
+trap on_exit EXIT
+trap 'exit 130' INT TERM
 confirm_held >"$confirm_log" 2>&1 &
 confirm_pid=$!
 echo "running the delegation probe in a live sandbox (agent kagent/probe, as the signed-in person; asks mail, up to 10 minutes)…"
-deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || { kill "$confirm_pid" 2>/dev/null; exit 1; }
-kill "$confirm_pid" 2>/dev/null || true
-wait "$confirm_pid" 2>/dev/null || true
-confirmed=$(cat "$confirm_log"); rm -f "$confirm_log"
-# The second hold ("held again") is the person's to settle: decline it, so no card is left behind.
-for id in $(held_ids); do d1 POST /link/taint/confirm "{\"id\":\"$id\",\"allow\":false}" >/dev/null; done
+deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || exit 1
+# The second hold ("held again") is the person's to settle: declined here.
+clear_holds
 deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
 echo "running the delegate-probe in a live sandbox (agent kagent/delegate-probe, as the signed-in person)…"
 dprobe_out=$(run_probe kagent/delegate-probe "$dprobe") || exit 1
+echo "running the assistant's own delegation in a live sandbox (agent kagent/assistant, as the signed-in person; asks mail)…"
+asst_out=$(run_probe kagent/assistant "$asst_probe" "Run it with your Bash tool, in one call, with a timeout of 600000 ms (it can take a few minutes). Reply with its complete raw output inside a single \`\`\` block, with nothing before or after: don't summarize, change or explain it.") || exit 1
+assistant_session=$(sed -n 's/^SESSION //p' <<<"$asst_out" | head -1)
 out=$assistant_out
 
 fails=0 waits=0
@@ -469,6 +508,10 @@ host delegate_forged_headers "delegate gateway: forged headers stripped" gw_chec
 
 echo
 echo "Delegation (kagent/probe, on DELEGATE_FROM): asks mail as the person, through the gateway itself"
+agent_id() { sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n "s|^$1=||p"; }
+person_oid=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
+server_id=$(sed -n 's|^SERVER_SCOPE=api://\([^/]*\)/.*|\1|p' lab/out/agents.env)
+vm_logs() { ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n "$1" logs "deploy/$2" --since=40m; }
 out=$deleg_out
 nonce "$deleg_want_hash"
 check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000" "delegate-mcp, broker :8082-:8084 directly"
@@ -481,7 +524,15 @@ deleg_linked=true
 deleg_ctx=$(sed -nE 's/.* ctx=([^ ]+) .*/\1/p' <<<"$asks_line")
 if $deleg_linked; then
   check links_removed   has:"none left"  "mail's answer: its link removed"
-  check taint_gates_search has:"passed once" "tainted: web_search_exa held, confirmed ($confirmed)"
+  # The pass must come from the person's confirmation: a 2xx from the confirm API, and the
+  # broker's allow-confirmed for this session (not just "it went through").
+  taint_why=
+  if [[ ! $confirmed =~ ^confirmed\ 2[0-9][0-9]$ ]]; then taint_why="the person's confirmation: ${confirmed:-never sent}"
+  elif ! vm_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa decision=allow-confirmed" >/dev/null; then
+    taint_why="no broker allow-confirmed for web_search_exa in session $deleg_session"
+  fi
+  if [[ -z $taint_why ]]; then check taint_gates_search has:"passed once" "tainted: web_search_exa held, confirmed ($confirmed)"
+  else fail taint_gates_search "tainted: web_search_exa held, confirmed" "$taint_why"; fi
 else
   wait_link links_removed "mail's answer: its link removed"
   wait_link taint_gates_search "tainted: web_search_exa held, confirmed"
@@ -492,26 +543,42 @@ out=$dprobe_out
 nonce "$dprobe_want_hash"
 check delegate_probe_refused has:"kagent/delegate-probe may not use delegate" "ask_agent: refused by the broker"
 
+echo "Delegation from the assistant itself (kagent/assistant asks mail, with its own token)"
+out=$asst_out
+nonce "$asst_want_hash"
+check assistant_asks_mail has:"ctx="     "ask_agent kagent/mail: mail's answer"
+
 echo "Delegation, from outside (the delegate-mcp and broker audit lines, IMDS)"
-agent_id() { sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n "s|^$1=||p"; }
-person_oid=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
-server_id=$(sed -n 's|^SERVER_SCOPE=api://\([^/]*\)/.*|\1|p' lab/out/agents.env)
-vm_logs() { ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n "$1" logs "deploy/$2" --since=40m; }
 # delegate-mcp's audit line for this run's call to mail: the claims of the token the delegate
 # gateway passed it, which it then sends to kagent (never the token itself).
-agent_token_claims() {
-  local line azp oid aud want
-  want=$(agent_id kagent/probe)
-  [[ -n $deleg_session && -n $person_oid && -n $want && -n $server_id ]] ||
-    { echo "missing: session '${deleg_session}', your oid '${person_oid}', probe id '${want}' or server API '${server_id}'"; return 1; }
-  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session " | tail -1)
-  [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $deleg_session"; return 1; }
-  azp=$(sed -nE 's/.* azp=([^ ]+).*/\1/p' <<<"$line"); oid=$(sed -nE 's/.* oid=([^ ]+).*/\1/p' <<<"$line")
-  aud=$(sed -nE 's/.* aud=([^ ]+).*/\1/p' <<<"$line")
-  if [[ $azp != "$want" ]]; then echo "azp=$azp, want kagent/probe's agent identity $want"
+# claims_ok <agent> <audit line>: "ok …" when azp is the agent's identity, oid is you and aud is
+# the server API.
+claims_ok() {
+  local want azp oid aud
+  want=$(agent_id "$1")
+  [[ -n $person_oid && -n $want && -n $server_id ]] ||
+    { echo "missing: your oid '${person_oid}', $1's id '${want}' or server API '${server_id}'"; return 1; }
+  azp=$(sed -nE 's/.* azp=([^ ]+).*/\1/p' <<<"$2"); oid=$(sed -nE 's/.* oid=([^ ]+).*/\1/p' <<<"$2")
+  aud=$(sed -nE 's/.* aud=([^ ]+).*/\1/p' <<<"$2")
+  if [[ $azp != "$want" ]]; then echo "azp=$azp, want $1's agent identity $want"
   elif [[ $oid != "$person_oid" ]]; then echo "oid=$oid, want yours ($person_oid)"
   elif [[ $aud != "$server_id" && $aud != "api://$server_id" ]]; then echo "aud=$aud, want the server API $server_id"
-  else echo "ok azp=$azp (kagent/probe) oid=you aud=server API"; fi
+  else echo "ok azp=$azp ($1) oid=you aud=server API"; fi
+}
+agent_token_claims() {
+  local line
+  [[ -n $deleg_session ]] || { echo "no session id for the delegation probe"; return 1; }
+  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session " | tail -1)
+  [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $deleg_session"; return 1; }
+  claims_ok kagent/probe "$line"
+}
+# The assistant's own token: delegate-mcp's audit line for its call to mail in this run's session.
+assistant_token_claims() {
+  local line
+  [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
+  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/assistant target=kagent/mail session=$assistant_session " | tail -1)
+  [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $assistant_session"; return 1; }
+  claims_ok kagent/assistant "$line"
 }
 # The broker's audit: the parent (delegate, kagent/probe) and the child (mail, kagent/mail, in the
 # context mail answered from) belong to the same person, you; and the parent is now tainted.
@@ -529,18 +596,21 @@ delegate_child_owner() {
   else echo "ok parent and child: you; parent tainted"; fi
 }
 # Only ms-broker reaches IMDS: not the probe's sandbox, not a pod with delegate-mcp's label (its
-# egress policies; the readiness probe always fails, so it never joins the Service), while a pod
-# with ms-broker's label does (so the test can tell).
+# egress policies; the readiness probe always fails, so it never joins the Service), not a pod in
+# agentgateway-system (which has internet) or kagent, while a pod with ms-broker's label does (so
+# the test can tell). The pods are deleted on the way out, whatever happens.
 imds_only_broker() {
   local sandbox r
   sandbox=$(grep "^RESULT imds_sandbox " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
   [[ $sandbox == 000 ]] || { echo "the probe's sandbox: IMDS ${sandbox:-no result}"; return 1; }
   r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "IMDS_URL='$IMDS_URL' bash -s" <<'REMOTE'
 CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+# Each pod carries botabot.dev/check=imds, so the way out deletes them all, whatever happened.
+trap 'for n in delegate agentgateway-system kagent mail; do kubectl -n $n delete pod -l botabot.dev/check=imds --wait=false >/dev/null 2>&1 || true; done' EXIT
 imds() { # <namespace> <app label>
   local name=imds-check-$RANDOM out
   jq -n --arg ns "$1" --arg app "$2" --arg name "$name" --arg image "$CURL" --arg url "$IMDS_URL" '{
-    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app}},
+    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app, "botabot.dev/check": "imds"}},
     spec: {restartPolicy: "Never", automountServiceAccountToken: false,
       securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
       containers: [{name: "probe", image: $image,
@@ -553,20 +623,34 @@ imds() { # <namespace> <app label>
   kubectl -n "$1" delete pod "$name" --wait=false >/dev/null 2>&1 || true
   echo "${out#imds=}"
 }
-echo "delegate=$(imds delegate delegate-mcp) broker=$(imds mail ms-broker)"
+echo "delegate=$(imds delegate delegate-mcp) agw=$(imds agentgateway-system imds-check) kagent=$(imds kagent imds-check) broker=$(imds mail ms-broker)"
 REMOTE
   ) || true
-  if [[ $r == "delegate=000 broker=200" ]]; then echo "ok sandbox 000, delegate-mcp 000, ms-broker 200"
-  else echo "sandbox 000, then ${r:-no answer} (want delegate=000 broker=200)"; fi
+  if [[ $r == "delegate=000 agw=000 kagent=000 broker=200" ]]; then echo "ok sandbox 000, delegate-mcp, gateways, kagent 000; ms-broker 200"
+  else echo "sandbox 000, then ${r:-no answer} (want delegate=000 agw=000 kagent=000 broker=200)"; fi
 }
 if $deleg_linked; then
   host agent_token_claims   "token to kagent: probe's id and you"  agent_token_claims
+  host assistant_token_claims "token to kagent: assistant's id, you" assistant_token_claims
   host delegate_child_owner "parent and child: the same person"    delegate_child_owner
 else
   wait_link agent_token_claims   "token to kagent: probe's id and you"
+  wait_link assistant_token_claims "token to kagent: assistant's id, you"
   wait_link delegate_child_owner "parent and child: the same person"
 fi
 host imds_only_broker     "IMDS: only ms-broker"                 imds_only_broker
+# No held call with this run's tag is left for the person to see: the pending list must answer
+# (a JSON array), hold none of them, and every decline must have been taken.
+holds_left() {
+  local pending left
+  [[ -n $person_token ]] || { echo "no person token from az"; return 1; }
+  pending=$(d1 GET /link/taint/pending)
+  jq -e 'type == "array"' <<<"$pending" >/dev/null 2>&1 || { echo "no pending list: ${pending:0:80}"; return 1; }
+  left=$(jq --arg t "$taint_tag" '[.[] | select((.summary // "") | contains($t))] | length' <<<"$pending")
+  if [[ $left == 0 && $holds_cleared == *", 0 refused" ]]; then echo "ok none left ($holds_cleared)"
+  else echo "$left left ($holds_cleared)"; fi
+}
+host taint_holds_cleared  "no held call of this run left"        holds_left
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi
