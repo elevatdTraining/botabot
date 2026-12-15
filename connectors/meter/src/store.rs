@@ -7,7 +7,7 @@
 //! value is checked against an id charset and [`crate::MAX_NAME_LEN`] before it is stored):
 //! - `usage(session, model, input, output, cache_read, cache_write, at, response_id, partial)`
 //! - `children(parent, child, agent)`: one parent per child (the first link wins), no cycles
-//! - `meta(context, manual_name, named_turns, starred)` (`starred` since schema 2)
+//! - `meta(context, manual_name, named_turns, starred)` (`starred` since meter 0.1.3; additive, so still version 1)
 //! - `gaps(at, n)`: `n` records known lost around `at`
 //! - `unlinked(parent)`: a child of `parent` whose link delegate-mcp couldn't report, so its
 //!   usage is missing from `parent`'s total (the summary is `partial`)
@@ -29,8 +29,14 @@ use crate::{
     is_response_id, naming_session,
 };
 
-/// The schema this build writes and reads (SQLite `user_version`). 2: `meta.starred`.
-pub const SCHEMA_VERSION: i64 = 2;
+/// The schema this build writes and reads (SQLite `user_version`). `meta.starred` (meter 0.1.3)
+/// is additive with a default, so it didn't change the version: meter 0.1.2 opens the file and
+/// ignores the column.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// meter 0.1.3 marked its files 2 for nothing more than `meta.starred`: such a file is taken back
+/// to 1 (so a rollback to 0.1.2 still opens it), and only when it is exactly that.
+const STARRED_ONLY_VERSION: i64 = 2;
 
 /// Each token count is clamped to this at record time (about 1.1e12), so sums over billions of
 /// records can't overflow SQLite's 64-bit integers.
@@ -100,6 +106,25 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether the file holds exactly the version-1 tables, with `meta.starred` added.
+fn is_v1_with_starred(conn: &Connection) -> Result<bool> {
+    let known = ["usage", "children", "meta", "gaps", "unlinked", "runs"];
+    let mut tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tables.sort();
+    if tables.iter().any(|t| !known.contains(&t.as_str())) {
+        return Ok(false);
+    }
+    let mut meta: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('meta')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    meta.sort();
+    Ok(meta == ["context", "manual_name", "named_turns", "starred"])
+}
+
 /// A conversation context: lowercased, and a plain id.
 fn context_id(context: &str) -> Result<String> {
     let c = context.to_lowercase();
@@ -126,7 +151,12 @@ impl Store {
         let init = || -> Result<()> {
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version > SCHEMA_VERSION {
+            if version == STARRED_ONLY_VERSION {
+                ensure!(
+                    is_v1_with_starred(&conn)?,
+                    "schema version {version} isn't meter 0.1.3's (version 1 plus meta.starred)"
+                );
+            } else if version > SCHEMA_VERSION {
                 bail!("schema version {version} is newer than this meter's {SCHEMA_VERSION}");
             }
             conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -699,7 +729,76 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2);
+        // `starred` is additive (default 0): the version stays 1, so meter 0.1.2 can still open it.
+        assert_eq!(SCHEMA_VERSION, 1);
+    }
+
+    fn version_of(path: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_database_is_version_1_with_starred() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        let s = Store::open(&path).unwrap();
+        s.update_meta("abc", &MetaUpdate { starred: Some(true), ..MetaUpdate::default() }).unwrap();
+        assert!(s.meta("abc").unwrap().starred);
+        drop(s);
+        assert_eq!(version_of(&path), 1);
+    }
+
+    #[test]
+    fn meter_0_1_3s_version_2_is_taken_back_to_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        {
+            let s = Store::open(&path).unwrap();
+            s.update_meta("abc", &MetaUpdate { manual_name: Some(true), named_turns: Some(2), starred: Some(true) })
+                .unwrap();
+        }
+        // What meter 0.1.3 left: the same tables, marked 2.
+        rusqlite::Connection::open(&path).unwrap().pragma_update(None, "user_version", 2).unwrap();
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: true });
+        drop(s);
+        assert_eq!(version_of(&path), 1, "so a rollback to 0.1.2 opens it");
+        // meter 0.1.2's own write still works on the table with `starred`, and keeps the star.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO meta (context, manual_name, named_turns) VALUES ('abc', 0, 1)
+             ON CONFLICT(context) DO UPDATE SET manual_name = excluded.manual_name,
+                                                named_turns = excluded.named_turns",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: false, named_turns: 1, starred: true });
+    }
+
+    #[test]
+    fn a_version_2_that_is_not_0_1_3s_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Version 2 without the starred column.
+        let path = dir.path().join("a.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta (context TEXT NOT NULL PRIMARY KEY, manual_name INTEGER NOT NULL,
+                                    named_turns INTEGER NOT NULL);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        assert!(Store::open(&path).is_err());
+        assert_eq!(version_of(&path), 2, "left as it was");
+        // Version 2 with a table meter doesn't know.
+        let path = dir.path().join("b.db");
+        drop(Store::open(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE later (x INTEGER); PRAGMA user_version = 2;").unwrap();
+        drop(conn);
+        assert!(Store::open(&path).is_err());
     }
 
     #[test]
@@ -977,7 +1076,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
         drop(conn);
         assert!(Store::open(&path).is_err());
     }

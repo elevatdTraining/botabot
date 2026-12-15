@@ -26,7 +26,7 @@
 #        kagent controller, no IMDS.
 #
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.3 . && kind load docker-image --name botabot-lab botabot/meter:0.1.3
+#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.4 . && kind load docker-image --name botabot-lab botabot/meter:0.1.4
 #   docker build -f connectors/meter/Dockerfile --target namer -t botabot/namer:0.1.1 . && kind load docker-image --name botabot-lab botabot/namer:0.1.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/meter.yaml (over ssh), after
@@ -127,7 +127,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: meter
-          image: botabot/meter:0.1.3
+          image: botabot/meter:0.1.4
           imagePullPolicy: Never
           ports:
             - {name: public, containerPort: 8080}
