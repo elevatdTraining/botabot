@@ -81,3 +81,19 @@ The isolation run repeated this. It used computed data, not Polygon, because of 
 4. The coder's answer can be longer than the cap by up to 8 short lines, because the chart lines are added after the scrub. The ids are plain characters only.
 5. ms-broker's default `CHARTS_FROM` in code still says `kagent/assistant,kagent/probe`. The lab overrides it with env. I didn't rebuild the broker.
 6. I didn't rebuild the person's running app or touch it. The binary in target/debug was rebuilt by `cargo test`/`cargo build`, so the next launch picks up ref resolution.
+
+## Fix round 1
+
+Commits: `839b891` (delegate-mcp, ms-broker source), `6f9f05d` (app, lab, isolation, docs), and this report.
+
+- **Important 1 (forged `chart:` lines)**:
+  - delegate-mcp 0.8.1: `quote_chart_lines` prefixes `(quoted) ` to any line of the delegate's scrubbed text that starts with `chart:` (any case, after whitespace). It runs on every answer, before delegate-mcp appends its own lines. Unit and integration tests added.
+  - App: a ref draws only if delegate-mcp offered it. That means an unquoted `chart: {"conversation","call"}` line at the start of a line in a coder handoff's answer, naming that handoff's own child (`session::offered_charts`). `find_chart_call` also now requires the call's `function_response` to be exactly `shown`. Tests added.
+  - New isolation check `chart_ref_forged` (live): in a second turn of the chart conversation, the coder writes a `chart:` line itself, with no tool call, naming the real first-turn chart. It came back `(quoted) chart: …`, and the app's offered refs for the conversation were still only the first turn's.
+  - Note: a ref that delegate-mcp legitimately offered earlier in the same conversation stays drawable. The assistant can re-show it, which is the same chart the person already saw. A forge can't add a new one: calls that were never offered were refused or over the cap, and are not drawn.
+- **Important 2 (unbounded loads)**: `child_tasks` uses its own ureq agent (`timeout_global` 20 s) and reads at most 10 pages of 100 turns. The session loads each child conversation once for all of its refs and skips one that is already loading; `charts_loading` is now keyed by conversation.
+- **Minor 3 (cache and accounts)**: the cache stores the account epoch with each entry and forgets every entry when the account changes. A load that returns under a changed epoch is dropped and asked again as the new account. Test added.
+- **Minor 4 (broker default)**: `charts_from` now defaults to `kagent/assistant,kagent/coder`. Updated the taint.rs docs, the README, and the test, which now shows the probe refused and the coder allowed. 106 tests pass. **Not rebuilt**: the lab sets CHARTS_FROM by env, so this takes effect at the next ms-broker build.
+- **Deploy**: delegate-mcp:0.8.1 built on the VM from `git archive HEAD`. `kubectl diff` showed only the image change; applied and rolled out.
+- **Tests**: app 163 pass; delegate-mcp 11 + 46 pass; ms-broker 106 pass. Clippy is clean for the touched files and crates.
+- **Isolation**: `MAIL_REQUIRE_LINK=1 lab/isolation.sh` exits 0. Final line: "all other checks passed, but 6 check(s) wait on a second Botabot person". It includes `chart_ref_forged ok` and `coder_chart_ref ok` (6 series, 52 rows).
