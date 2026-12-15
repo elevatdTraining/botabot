@@ -339,7 +339,7 @@ impl LinkStore for KubeStore {
         let url = self.path(Some(&taint_secret_name(session)));
         // Read, add, write back with the read's resourceVersion: a write in between is a 409,
         // and the whole step is tried again.
-        for _ in 0..5 {
+        for _ in 0..20 {
             let Some(mut secret) = self.taint_secret(session).await? else { return Ok(false) };
             let now = Counts::from_annotations(&secret["metadata"]["annotations"]).plus(add);
             let a = &mut secret["metadata"]["annotations"];
@@ -568,6 +568,19 @@ pub(crate) mod tests {
         assert!(stored.get("data").is_none_or(Value::is_null), "{stored}");
         assert!(s.is_tainted("s1").await.unwrap());
 
+        // Writes at once: none lost (each retries on the resourceVersion conflict).
+        let s = std::sync::Arc::new(s);
+        let writes: Vec<_> = (0..8)
+            .map(|_| {
+                let s = s.clone();
+                tokio::spawn(async move { s.count("s1", Counts { held: 1, ..Counts::default() }).await.unwrap() })
+            })
+            .collect();
+        for w in writes {
+            assert!(w.await.unwrap());
+        }
+        assert_eq!(s.counts("s1").await.unwrap(), Some(Counts { held: 11, allowed: 1, denied: 2 }));
+
         // A Secret under that name without the label isn't a taint: no counts, none added.
         let mut other = stored.clone();
         other["metadata"]["labels"] = json!({});
@@ -668,13 +681,20 @@ pub(crate) mod tests {
                             if !map.contains_key(&name) {
                                 return (StatusCode::NOT_FOUND, axum::Json(json!({"reason": "NotFound"})));
                             }
-                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            let mut v: Value = serde_json::from_slice(&body).unwrap();
                             assert_eq!(v["metadata"]["name"], json!(name));
+                            // As the API server: a stale resourceVersion is a conflict.
+                            let now = map[&name]["metadata"]["resourceVersion"].as_str().unwrap_or("0").to_string();
+                            if v["metadata"]["resourceVersion"].as_str().is_some_and(|rv| rv != now) {
+                                return (StatusCode::CONFLICT, axum::Json(json!({"reason": "Conflict"})));
+                            }
+                            v["metadata"]["resourceVersion"] = json!((now.parse::<u64>().unwrap_or(0) + 1).to_string());
                             map.insert(name, v.clone());
                             (StatusCode::OK, axum::Json(v))
                         }
                         Method::POST => {
                             let mut v: Value = serde_json::from_slice(&body).unwrap();
+                            v["metadata"]["resourceVersion"] = json!("1");
                             v["metadata"]["creationTimestamp"] = json!(
                                 time::OffsetDateTime::now_utc()
                                     .format(&time::format_description::well_known::Rfc3339)

@@ -33,7 +33,7 @@
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind
 # (see connectors/*/README.md):
 #   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.2
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.2 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.2
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.3 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.3
 #
 # Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
@@ -175,7 +175,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.4.2
+          image: botabot/ms-broker:0.4.3
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway

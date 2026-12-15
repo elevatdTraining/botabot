@@ -341,7 +341,7 @@ async fn taint_confirm<S: LinkStore>(
         let Some((batch, waiting, settled)) = b.taints.answer(&who.oid, batch, req.allow, Instant::now()) else {
             return error_json(StatusCode::NOT_FOUND, "no such request waiting for your answer");
         };
-        crate::taint::count(&b, &batch.session, crate::taint::decided(req.allow, settled)).await;
+        crate::taint::count(&b, &batch.session, crate::taint::decided(req.allow, settled));
         let b = batch;
         let tools: Vec<&str> = b.calls.iter().map(|c| c.tool.as_str()).collect();
         let decision = if req.allow { "approval-allowed" } else { "approval-denied" };
@@ -357,7 +357,7 @@ async fn taint_confirm<S: LinkStore>(
     }
     let id = req.id.unwrap_or_default();
     // Someone else's id is the same 404 as an unknown one.
-    let held = match b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) {
+    let (held, counts) = match b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) {
         Ok(h) => h,
         Err(crate::taint::Settle::NotFound) => {
             return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
@@ -373,7 +373,7 @@ async fn taint_confirm<S: LinkStore>(
         who.oid,
         crate::taint::log_name(&held.tool)
     );
-    crate::taint::count(&b, &held.session, crate::taint::decided(req.allow, 1)).await;
+    crate::taint::count(&b, &held.session, crate::taint::decided(req.allow, counts.into()));
     StatusCode::NO_CONTENT.into_response()
 }
 

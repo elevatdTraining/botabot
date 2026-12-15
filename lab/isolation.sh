@@ -1243,8 +1243,8 @@ host taint_holds_cleared  "no held call of this run left"        holds_left
 # The Info pane's held-call counts (GET /link/taint/summary through the kagent gateway): the
 # delegation probe's conversation, tainted, every hold of it settled above (its search allowed,
 # its card allowed, the rest declined), so the counts add up and nothing waits. A random id gets
-# meter's 404 body; no token is refused at the gateway. (Another person's conversation answering
-# like a random id is proven in ms-broker's tests, summary_is_owner_checked.)
+# meter's 404 body; no token is refused at the gateway; the second person gets exactly the random
+# id's answer for the person's conversation (absent and not-yours look alike).
 summary_answer() { printf 'Authorization: Bearer %s\n' "$1" | curl -s -m 15 -w ' %{http_code}' -H @- "${KAGENT%/}/link/taint/summary?context=$2" 2>/dev/null || true; }
 summary_random=$(summary_answer "$person_token" "$(uuidgen | tr 'A-Z' 'a-z')")
 taint_summary_owner() {
@@ -1259,7 +1259,16 @@ taint_summary_owner() {
   [[ $none == 401 || $none == 403 ]] || { echo "no token: $none (want 401)"; return 1; }
   echo "ok $(jq -c . <<<"$r"); random id 404; no token $none"
 }
+taint_summary_cross_person() {
+  local r
+  r=$(summary_answer "$other_token" "$deleg_session")
+  if [[ $summary_random == '{"error":"not found"} 404' && $r == "$summary_random" ]]; then echo "ok the same as a random id: $r"
+  else echo "got ${r:0:100} (random id: $summary_random)"; fi
+}
 host taint_summary_owner  "held-call counts: yours, add up"      taint_summary_owner
+if [[ -z $other_token ]]; then wait_person taint_summary_cross "held-call counts: another's is 404"
+elif [[ $(jwt_oid "$other_token") == "$(jwt_oid "$person_token")" ]]; then fail taint_summary_cross "held-call counts: another's is 404" "the second sign-in is the same person"
+else host taint_summary_cross "held-call counts: another's is 404" taint_summary_cross_person; fi
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi

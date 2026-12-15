@@ -2074,10 +2074,22 @@ impl Lab {
     }
 
     async fn counts(&self, ctx: &str) -> Value {
+        settled(&self.broker).await;
         let r = self.summary(Some("oid-a"), ctx).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         r.json()
     }
+}
+
+/// Waits until every count write the broker started (off the response path) is done.
+async fn settled<S: LinkStore>(b: &Broker<S>) {
+    for _ in 0..500 {
+        if b.taints.counts_in_flight() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("count writes never finished");
 }
 
 fn counts(held: u64, allowed: u64, denied: u64, pending: u64, tainted: bool) -> Value {
@@ -2133,23 +2145,45 @@ async fn summary_counts_holds_and_answers() {
     assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::OK);
     assert_eq!(lab.counts("session-assist").await, counts(6, 3, 3, 0, true));
 
-    // A call held that matches a card's call is settled with the card: both counted.
+    // One real call held by the gate and listed on a card is one call: held once, waiting once,
+    // decided once (settled with the card).
     let dup = json!({"query": "dup", "numResults": 1});
-    assert_eq!(lab.tool("assist", "web_search_exa", dup).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "web_search_exa", dup.clone()).await.status, StatusCode::FORBIDDEN);
     let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("dup")]), "why").await;
     let batch = r.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(lab.counts("session-assist").await, counts(8, 3, 3, 2, true));
+    assert_eq!(lab.counts("session-assist").await, counts(7, 3, 3, 1, true));
     assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::OK);
-    assert_eq!(lab.counts("session-assist").await, counts(8, 5, 3, 0, true));
+    assert_eq!(lab.counts("session-assist").await, counts(7, 4, 3, 0, true));
+
+    // The other order: on a card first, then tried at the gate while the card waits.
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("card-first")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    let args = json!({"query": "card-first", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_search_exa", args.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.counts("session-assist").await, counts(8, 4, 3, 1, true));
+    assert_eq!(lab.answer_batch("oid-a", &batch, false).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(8, 4, 4, 0, true));
+
+    // Gate-held, put on a card, then settled at the gate before the card: decided once.
+    let args = json!({"query": "gate-first", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_search_exa", args).await.status, StatusCode::FORBIDDEN);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("gate-first")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    let id =
+        lab.pending("oid-a").await.iter().find(|p| p["batch"].is_null()).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(lab.counts("session-assist").await, counts(9, 4, 5, 1, true));
+    assert_eq!(lab.answer_batch("oid-a", &batch, false).await.status, StatusCode::OK);
+    assert_eq!(lab.counts("session-assist").await, counts(9, 4, 5, 0, true));
 
     // A call that can only be denied is held, and denied.
     let r = lab.tool("assist", "web_search_exa", json!({"query": "a\u{200b}b"})).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::CONFLICT);
-    assert_eq!(lab.counts("session-assist").await, counts(9, 5, 3, 1, true));
+    assert_eq!(lab.counts("session-assist").await, counts(10, 4, 5, 1, true));
     assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
-    assert_eq!(lab.counts("session-assist").await, counts(9, 5, 4, 0, true));
+    assert_eq!(lab.counts("session-assist").await, counts(10, 4, 6, 0, true));
 
     // Per session: another of the person's conversations is untouched.
     lab.taint("session-dprobe").await;
@@ -2239,6 +2273,7 @@ async fn summary_counts_survive_restart() {
         let r = send(link_router(first.clone()), "POST", "/link/taint/confirm", Some(&botabot("oid-a")), body).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT);
     }
+    settled(&first).await;
     let token = botabot("oid-a");
     let uri = "/link/taint/summary?context=session-assist";
     assert_eq!(call(link_router(first), "GET", uri, Some(&token)).await.json(), counts(3, 1, 1, 1, true));
@@ -2246,4 +2281,111 @@ async fn summary_counts_survive_restart() {
     assert_eq!(call(link_router(broker()), "GET", uri, Some(&token)).await.json(), counts(3, 1, 1, 0, true));
     let stored = secrets.lock().unwrap().values().map(Value::to_string).collect::<Vec<_>>().join("\n");
     assert!(!stored.contains("zz-restart") && !stored.contains("session-assist"), "{stored}");
+}
+
+/// A store whose count writes never finish (a hung Kubernetes API), for the test below.
+#[derive(Default)]
+struct HungCounts(MemoryStore);
+
+impl LinkStore for HungCounts {
+    async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
+        self.0.get(oid).await
+    }
+    async fn put(&self, link: &Link) -> anyhow::Result<()> {
+        self.0.put(link).await
+    }
+    async fn delete(&self, oid: &str) -> anyhow::Result<()> {
+        self.0.delete(oid).await
+    }
+    async fn taint(&self, session: &str, agent: Option<&str>) -> anyhow::Result<()> {
+        self.0.taint(session, agent).await
+    }
+    async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
+        self.0.is_tainted(session).await
+    }
+    async fn taints(&self) -> anyhow::Result<Vec<crate::store::TaintRecord>> {
+        self.0.taints().await
+    }
+    async fn untaint(&self, name: &str) -> anyhow::Result<()> {
+        self.0.untaint(name).await
+    }
+    async fn count(&self, _: &str, _: crate::Counts) -> anyhow::Result<bool> {
+        std::future::pending().await
+    }
+    async fn counts(&self, session: &str) -> anyhow::Result<Option<crate::Counts>> {
+        self.0.counts(session).await
+    }
+}
+
+/// Answers within 2 s, or the test fails: the response waited on counting.
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), f).await.expect("a response waited on counting")
+}
+
+/// Counting is never on the response path: with count writes that hang, the gate's holds, the
+/// git check, cards and the person's Allow/Deny all answer at once, with the same decisions.
+#[tokio::test]
+async fn hung_count_writes_never_delay_decisions() {
+    let lab = lab().await;
+    let b = Broker::new(
+        lab.broker.config().clone(),
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        HungCounts::default(),
+    )
+    .unwrap();
+    let r = within(send(
+        crate::taint_router(b.clone()),
+        "POST",
+        "/taint",
+        None,
+        json!({"session": "session-assist"}).to_string(),
+    ))
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let body = |q: &str| rpc("web_search_exa", json!({"query": q})).to_string();
+    let assist = actor("assist");
+    let tools = |q: &str| send(crate::tools_authz_router(b.clone()), "POST", "/mcp", Some(&assist), body(q));
+    assert_eq!(within(tools("hung-1")).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(within(tools("hung-2")).await.status, StatusCode::FORBIDDEN);
+    let check = json!({"actor_token": actor("assist"), "op": "git push sam/botabot", "summary": "main"}).to_string();
+    let r = within(send(crate::taint_router(b.clone()), "POST", "/taint/check", None, check)).await;
+    assert_eq!(r.json()["allow"], false, "{}", r.body);
+    let ask =
+        json!({"session": "session-assist", "caller": "kagent/assistant", "calls": [search("hung-3")], "reason": "r"});
+    let r = within(send(crate::taint_router(b.clone()), "POST", "/approval", None, ask.to_string())).await;
+    let batch = r.json()["id"].as_str().expect("a card").to_string();
+
+    let token = botabot("oid-a");
+    let pending = within(call(link_router(b.clone()), "GET", "/link/taint/pending", Some(&token))).await.json();
+    let held: Vec<String> = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["batch"].is_null())
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(held.len(), 3, "{pending}");
+    let confirm =
+        |body: Value| send(link_router(b.clone()), "POST", "/link/taint/confirm", Some(&token), body.to_string());
+    assert_eq!(within(confirm(json!({"id": held[0], "allow": true}))).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(within(confirm(json!({"id": held[1], "allow": false}))).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(within(confirm(json!({"batch": batch, "allow": true}))).await.status, StatusCode::OK);
+    // The decisions stand: the allowed call passes once, the denied one is held again.
+    assert_eq!(within(tools("hung-1")).await.status, StatusCode::OK);
+    assert_eq!(within(tools("hung-2")).await.status, StatusCode::FORBIDDEN);
+    let r = within(send(
+        crate::tools_authz_router(b.clone()),
+        "POST",
+        "/mcp",
+        Some(&actor("assist")),
+        rpc("web_search_exa", json!({"query": "hung-3", "numResults": 1})).to_string(),
+    ))
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // The summary still answers (the writes are what hang, not the reads).
+    let r =
+        within(call(link_router(b.clone()), "GET", "/link/taint/summary?context=session-assist", Some(&token))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(b.taints.counts_in_flight() > 0, "the hung writes were started");
 }

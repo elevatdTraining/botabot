@@ -68,7 +68,7 @@ agent identity's on-behalf-of token names the person too and is refused with 403
 | `GET /link/m365/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
 | `POST /link/m365/unlink` | 204; deletes the link and the cached token. |
 | `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations and D2 batches (`src/taint.rs`). |
-| `GET /link/taint/summary?context=<conversation id>` | `{"held": n, "allowed": n, "denied": n, "pending": n, "tainted": bool}`: the conversation's calls held for the person's OK (each gate hold, once, and each call on a new `request_approval` card), what they decided, and how many wait now. Counts live as number annotations (`botabot.dev/held`, `/allowed`, `/denied`) on the session's taint Secret, so they survive restarts; `pending` is the calls waiting in memory. Ownership: kagent's `get_session` through `KAGENT_GATEWAY_URL` with the caller's own token. Not theirs, unknown, or not an id (`[a-z0-9_-]`, lowercased, at most 128): `404 {"error":"not found"}`, as meter answers. Owned and never tainted: zeros, `tainted: false`. A delegated child's counts are its own conversation's; nothing is summed. |
+| `GET /link/taint/summary?context=<conversation id>` | `{"held": n, "allowed": n, "denied": n, "pending": n, "tainted": bool}`: the conversation's calls held for the person's OK, what they decided, and how many wait now; each real call counts once (held by the gate, on a `request_approval` card, or both). Counts are written in the background, never on a request's path. `held` may exceed `allowed + denied + pending` (holds dropped by a restart or after 24 h): show the numbers, don't derive one from the others. Counts live as number annotations (`botabot.dev/held`, `/allowed`, `/denied`) on the session's taint Secret, so they survive restarts; `pending` is the calls waiting in memory. Ownership: kagent's `get_session` through `KAGENT_GATEWAY_URL` with the caller's own token. Not theirs, unknown, or not an id (`[a-z0-9_-]`, lowercased, at most 128): `404 {"error":"not found"}`, as meter answers. Owned and never tainted: zeros, `tainted: false`. A delegated child's counts are its own conversation's; nothing is summed. |
 | `GET /healthz` | 204 |
 
 On `:8081` and `:8082`, any method and path (the gateway forwards only `Authorization`):
@@ -145,4 +145,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.2 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.2
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.3 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.3
