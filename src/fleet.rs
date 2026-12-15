@@ -322,6 +322,7 @@ impl Fleet {
         });
         self._subs.push(cx.observe(&session, |this, s, cx| {
             this.watch_turns(&s, cx);
+            this.refresh_unnamed(cx);
             cx.notify()
         }));
         self._subs.push(cx.subscribe(&session, |this, _, _: &crate::session::ConfigChanged, cx| this.save(cx)));
@@ -435,6 +436,7 @@ impl Fleet {
             conversation: None,
             read_only: false,
             manual_name: false,
+            auto_named: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -465,6 +467,7 @@ impl Fleet {
                         this.account = Some(acct);
                         // A different person may have signed in: their account, not the last one's.
                         this.m365 = Default::default();
+                        this.naming.reset();
                         this.clear_confirmations();
                         this.refresh_m365(cx);
                         this.poll_confirmations(cx);
@@ -481,6 +484,8 @@ impl Fleet {
         auth::sign_out();
         self.account = None;
         self.m365 = Default::default();
+        // Names on their way back were asked for by the signed-out person: dropped.
+        self.naming.reset();
         self.clear_confirmations();
         // The agents' questions were the signed-out person's: the next person never sees them.
         for session in self.sessions.clone() {
@@ -642,6 +647,7 @@ impl Fleet {
             conversation: None,
             read_only: false,
             manual_name: false,
+            auto_named: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -823,6 +829,7 @@ impl Fleet {
             read_only: false,
             // A name typed here is the person's own.
             manual_name: !text(&f.name, cx).is_empty(),
+            auto_named: false,
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -876,6 +883,7 @@ impl Fleet {
         let session = self.sessions.remove(ix);
         session.update(cx, |s, cx| s.stop(cx));
         self.save(cx);
+        self.refresh_unnamed(cx);
         if self.sessions.is_empty() {
             self.selected = None;
             self.new_conversation(window, cx);
@@ -2385,6 +2393,7 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
         conversation: None,
         read_only: false,
         manual_name: false,
+        auto_named: false,
     })
 }
 

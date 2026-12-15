@@ -424,6 +424,8 @@ impl Session {
     /// While the agent waits for the answer to its question, it's held and goes once the question
     /// is answered or closed.
     pub fn send_auto(&mut self, text: String, cx: &mut Context<Self>) {
+        // Naming tells these apart from the person's own messages by their text.
+        debug_assert!(crate::naming::is_automatic(&text), "list {text:?} in naming::is_automatic");
         let held = self.open_question().is_some();
         self.auto = Some(AutoPrompt { text: text.clone(), retried: false, swallow_finish: false, retry_at_turn_end: false, held, shown: !held });
         if held {

@@ -86,10 +86,28 @@ fn is_format(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{00AD}')
 }
 
-/// The person's messages in the order they were sent, blank ones left out.
+/// A message Botabot sent on the person's behalf ([`crate::session::Session::send_auto`]), told
+/// apart by its exact text, live and in kagent's history alike: it's not the person's, so it
+/// neither counts as a turn nor goes to namer. Every automatic message must be listed here.
+pub fn is_automatic(text: &str) -> bool {
+    text.trim() == crate::backend::confirm::CONFIRMED
+}
+
+/// The person's messages in the order they were sent: blank and automatic ones left out.
 pub fn person_messages(mut timed: Vec<(SystemTime, String)>) -> Vec<String> {
     timed.sort_by_key(|(at, _)| *at);
-    timed.into_iter().map(|(_, t)| t.trim().to_owned()).filter(|t| !t.is_empty()).collect()
+    timed
+        .into_iter()
+        .map(|(_, t)| t.trim().to_owned())
+        .filter(|t| !t.is_empty() && !is_automatic(t))
+        .collect()
+}
+
+/// Whether naming after a turn may replace the conversation's current name: not one the person
+/// gave, and either a placeholder or one namer gave (`auto_named`). A name kept from before
+/// names were tracked (typed in the form) is left alone.
+pub fn may_auto_name(name: &str, agents: &[String], manual: bool, auto_named: bool) -> bool {
+    !manual && (auto_named || is_placeholder(name, agents))
 }
 
 /// After the person's `turns_done`-th message: asks namer for a name when [`should_name`] says
@@ -116,8 +134,14 @@ pub fn auto_name(
     let Some(name) = kagent::name_conversation(kagent_url, token, lead_ctx, messages)?.as_deref().and_then(clean_name) else {
         return Ok(None);
     };
-    let named_turns = u8::try_from(turns_done).unwrap_or(u8::MAX);
-    kagent::put_meta(kagent_url, token, lead_ctx, &Meta { named_turns, ..meta })?;
+    // The person may have renamed it (here or elsewhere) while namer thought: their name wins,
+    // and manual_name is never written back as false.
+    let now = kagent::meta(kagent_url, token, lead_ctx)?;
+    if now.manual_name {
+        return Ok(None);
+    }
+    let named_turns = u8::try_from(turns_done).unwrap_or(u8::MAX).max(now.named_turns);
+    kagent::put_meta(kagent_url, token, lead_ctx, &Meta { manual_name: false, named_turns })?;
     Ok(Some(name))
 }
 
@@ -343,6 +367,67 @@ mod tests {
         assert!(!batch_candidate("New conversation", &agents, false, false, true), "kagent hasn't got it yet");
         assert!(!batch_candidate("New conversation", &agents, false, true, false), "nothing said yet");
         assert!(!batch_candidate("Trip to Lisbon", &agents, false, true, true), "already named");
+    }
+
+    /// Allow on a confirmation sends "Confirmed: go ahead" for the person: the second message
+    /// namer sees is the one they typed next, live and after a reload from kagent.
+    #[test]
+    fn automatic_messages_are_not_the_persons() {
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let live = vec![
+            (t(1), "Book my Lisbon trip".to_owned()),
+            (t(2), crate::backend::confirm::CONFIRMED.to_owned()),
+            (t(3), "Make it the second week of March".to_owned()),
+        ];
+        let want = msgs(&["Book my Lisbon trip", "Make it the second week of March"]);
+        assert_eq!(person_messages(live), want);
+        assert_eq!(person_messages(vec![(t(1), "Book my Lisbon trip".into()), (t(2), "Confirmed: go ahead".into())]).len(), 1, "no second turn yet");
+
+        use crate::backend::SessionEvent;
+        let replay = vec![
+            SessionEvent::At(t(1)),
+            SessionEvent::UserPrompt("Book my Lisbon trip".into()),
+            SessionEvent::AssistantText("Shall I send it?".into()),
+            SessionEvent::At(t(2)),
+            SessionEvent::UserPrompt("Confirmed: go ahead".into()),
+            SessionEvent::At(t(3)),
+            SessionEvent::UserPrompt("Make it the second week of March".into()),
+        ];
+        let timed = crate::history::timed_entries_from_events(replay, 100)
+            .into_iter()
+            .filter_map(|(at, e)| if let crate::session::Entry::User(t) = e { Some((at, t)) } else { None })
+            .collect();
+        assert_eq!(person_messages(timed), want);
+    }
+
+    /// A name typed in the form before names were tracked ("botabot") survives the second message.
+    #[test]
+    fn an_older_typed_name_is_kept() {
+        let agents = msgs(&["kagent/assistant", "kagent/k8s-helper"]);
+        assert!(!may_auto_name("botabot", &agents, false, false));
+        assert!(may_auto_name("botabot", &agents, false, true), "namer's own name is updated at turn 2");
+        assert!(may_auto_name("New conversation", &agents, false, false));
+        assert!(may_auto_name("assistant + k8s-helper", &agents, false, false));
+        assert!(!may_auto_name("New conversation", &agents, true, false));
+        assert!(!may_auto_name("Trip", &agents, true, true), "manual wins");
+    }
+
+    /// The person renamed it while namer was thinking: no name, and meta isn't overwritten.
+    #[test]
+    fn a_rename_during_naming_wins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gets = Arc::new(AtomicUsize::new(0));
+        let g = gets.clone();
+        let (url, log) = mock(move |method, path, _| match (method, path) {
+            ("GET", _) => {
+                let manual = g.fetch_add(1, Ordering::SeqCst) > 0;
+                (200, serde_json::to_string(&Meta { manual_name: manual, named_turns: 0 }).unwrap())
+            }
+            ("POST", "/namer") => (200, json!({"name": "Trip to Lisbon"}).to_string()),
+            _ => (204, String::new()),
+        });
+        assert_eq!(auto_name(&url, None, "c1", 1, &msgs(&["hi"]), false).unwrap(), None);
+        assert!(!calls(&log).iter().any(|(m, _)| m == "PUT"), "manual_name never written back as false");
     }
 
     #[test]
