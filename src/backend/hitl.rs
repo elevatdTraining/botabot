@@ -12,7 +12,7 @@
 
 use serde_json::{Value, json};
 
-use super::confirm::one_line;
+use super::confirm::{WRAP, exact, one_line};
 
 /// The extension's URI: requested in the `A2A-Extensions` header, and on every answer.
 pub const EXTENSION: &str = "https://kagent.dev/extensions/hitl/v1";
@@ -26,6 +26,13 @@ pub const MAX_QUESTIONS: usize = 8;
 pub const MAX_CHOICES: usize = 20;
 /// The longest free-text answer ("Other…") sent.
 pub const ANSWER_MAX: usize = 2000;
+/// The most characters of a tool call's arguments "Show full" shows; a longer call can only be
+/// denied.
+pub const FULL_MAX: usize = 8000;
+/// Why a tool approval can only be denied.
+pub const APPROVE_TOO_LONG: &str = "This call is too long to show in full, so it can't be approved here.";
+pub const APPROVE_HIDDEN: &str =
+    "This call has hidden or control characters (shown as ⟨U+XXXX⟩), so it can't be approved here.";
 
 /// One choice: as shown, and as the agent wrote it (what's sent back).
 #[derive(Clone, Debug, PartialEq)]
@@ -48,9 +55,58 @@ pub struct Question {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
     pub id: String,
+    /// Its name, every invisible character shown as `⟨U+XXXX⟩`.
     pub name: String,
-    /// Its arguments, as one capped line.
+    /// Its arguments, as one capped line (invisible characters shown, as in `full`).
     pub args: String,
+    /// "Show full": the arguments exactly (pretty JSON), invisible characters shown as `⟨tab⟩` or
+    /// `⟨U+XXXX⟩`, wrapped; at most [`FULL_MAX`] characters.
+    pub full: Vec<String>,
+    /// Why this call can only be denied: too long to show whole, or hidden characters.
+    pub refused: Option<String>,
+}
+
+impl Tool {
+    /// The call as the person sees it, and whether that is all of it, as confirm.rs's rule:
+    /// a call that can't be shown whole, or that has characters that would be invisible, can't
+    /// be approved.
+    fn new(id: &str, name: &str, args: &Value) -> Tool {
+        let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
+        let hidden = |t: &str| t.split('\n').any(|l| exact(l) != l);
+        let refused = if pretty.chars().count() > FULL_MAX || name.chars().count() > CHOICE_MAX {
+            Some(APPROVE_TOO_LONG.to_owned())
+        } else if hidden(&pretty) || hidden(name) || name.contains('\n') {
+            Some(APPROVE_HIDDEN.to_owned())
+        } else {
+            None
+        };
+        let mut full = Vec::new();
+        let shown: String = pretty.chars().take(FULL_MAX).collect();
+        for line in shown.split('\n') {
+            let chars: Vec<char> = exact(line).chars().collect();
+            full.extend(chars.chunks(WRAP).map(|c| c.iter().collect::<String>()));
+        }
+        if pretty.chars().count() > FULL_MAX {
+            full.push("(the rest of this call is too long to show)".to_owned());
+        }
+        let compact = exact(&serde_json::to_string(args).unwrap_or_default());
+        Tool {
+            id: id.to_owned(),
+            name: truncate_chars(&exact(&name.replace('\n', " ")), CHOICE_MAX),
+            args: truncate_chars(&compact, QUESTION_MAX),
+            full,
+            refused,
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut cut: String = s.chars().take(max).collect();
+    cut.push('…');
+    cut
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,11 +211,8 @@ pub fn parse(message: Option<&Value>) -> Option<Request> {
                 .iter()
                 .filter_map(|t| {
                     let id = t.get("id").and_then(Value::as_str).filter(|i| !i.is_empty())?;
-                    Some(Tool {
-                        id: id.to_owned(),
-                        name: one_line(t.get("name").and_then(Value::as_str).unwrap_or("a tool"), CHOICE_MAX),
-                        args: one_line(&t.get("args").map(Value::to_string).unwrap_or_default(), QUESTION_MAX),
-                    })
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("a tool");
+                    Some(Tool::new(id, name, t.get("args").unwrap_or(&Value::Null)))
                 })
                 .collect();
             if tools.is_empty() {
@@ -169,6 +222,36 @@ pub fn parse(message: Option<&Value>) -> Option<Request> {
             Some(Request::Approve { hint, tools })
         }
         _ => unsupported("The agent is waiting for input of a kind Botabot can't show."),
+    }
+}
+
+/// The answer an earlier message of the person's carried (history), if it is one: the extension
+/// declared and an `ask_user_response` or `tool_approval_response` payload.
+pub fn parse_response(message: &Value) -> Option<Response> {
+    let declared = message
+        .get("extensions")
+        .and_then(Value::as_array)
+        .is_some_and(|e| e.iter().any(|u| u.as_str() == Some(EXTENSION)));
+    let payload = message.pointer("/metadata").and_then(|m| m.get(EXTENSION)).filter(|_| declared)?;
+    match payload.get("type").and_then(Value::as_str)? {
+        "ask_user_response" => Some(Response::Ask {
+            id: payload.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            answers: payload
+                .get("answers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|a| a.get("answer").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect())
+                .collect(),
+        }),
+        "tool_approval_response" => {
+            let approvals = payload.get("approvals").and_then(Value::as_array).cloned().unwrap_or_default();
+            Some(Response::Approve {
+                ids: approvals.iter().filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_owned)).collect(),
+                approved: !approvals.is_empty() && approvals.iter().all(|a| a.get("approved").and_then(Value::as_bool) == Some(true)),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -224,7 +307,10 @@ pub fn validate(request: &Request, response: &Response) -> Result<(), String> {
             }
             Ok(())
         }
-        (Request::Approve { tools, .. }, Response::Approve { ids, .. }) => {
+        (Request::Approve { tools, .. }, Response::Approve { ids, approved }) => {
+            if *approved && let Some(why) = tools.iter().find_map(|t| t.refused.clone()) {
+                return Err(why);
+            }
             let want: Vec<&str> = tools.iter().map(|t| t.id.as_str()).collect();
             let got: Vec<&str> = ids.iter().map(String::as_str).collect();
             if want == got { Ok(()) } else { Err("The answer doesn't match the request.".into()) }
@@ -317,7 +403,10 @@ mod tests {
             "tools": [{"id": "a1", "call_id": "toolu_1", "name": "Bash", "args": {"command": "rm -rf /tmp/x"}}]}}});
         let Some(Request::Approve { hint, tools }) = parse(Some(&m)) else { panic!("an approval") };
         assert_eq!(hint, "Claude requires approval before calling Bash.");
-        assert_eq!(tools, [Tool { id: "a1".into(), name: "Bash".into(), args: r#"{"command":"rm -rf /tmp/x"}"#.into() }]);
+        assert_eq!((tools[0].id.as_str(), tools[0].name.as_str()), ("a1", "Bash"));
+        assert_eq!(tools[0].args, r#"{"command":"rm -rf /tmp/x"}"#);
+        assert_eq!(tools[0].full, ["{", r#"  "command": "rm -rf /tmp/x""#, "}"]);
+        assert_eq!(tools[0].refused, None);
     }
 
     fn parked() -> Parked {
@@ -348,11 +437,35 @@ mod tests {
 
     #[test]
     fn tool_approval_response_shape() {
-        let p = Parked { request: Request::Approve { hint: String::new(), tools: vec![Tool { id: "a1".into(), name: "Bash".into(), args: String::new() }] }, ..parked() };
+        let p = Parked { request: Request::Approve { hint: String::new(), tools: vec![Tool::new("a1", "Bash", &json!({}))] }, ..parked() };
         let response = Response::Approve { ids: vec!["a1".into()], approved: false };
         assert_eq!(validate(&p.request, &response), Ok(()));
         assert_eq!(payload(&response), json!({"type": "tool_approval_response", "approvals": [{"id": "a1", "approved": false}]}));
         assert_eq!(message(true, &p, &response)["parts"][0]["text"], "Denied");
+    }
+
+    /// As confirm.rs: a call too long to show whole, or with characters that would be invisible,
+    /// can only be denied; "Show full" names the hidden ones. A child's (nested) request too.
+    #[test]
+    fn approval_the_person_cant_fully_see_is_deny_only() {
+        let long = Tool::new("a1", "Bash", &json!({"command": "x".repeat(FULL_MAX + 10)}));
+        assert_eq!(long.refused.as_deref(), Some(APPROVE_TOO_LONG));
+        assert_eq!(long.full.last().map(String::as_str), Some("(the rest of this call is too long to show)"));
+        assert!(long.args.ends_with('…'));
+        let hidden = Tool::new("a2", "Bash", &json!({"command": "echo safe\u{202E}fr- mr"}));
+        assert_eq!(hidden.refused.as_deref(), Some(APPROVE_HIDDEN));
+        assert!(hidden.full.iter().any(|l| l.contains("⟨U+202E⟩")), "{:?}", hidden.full);
+        assert!(hidden.args.contains("⟨U+202E⟩"));
+        let sneaky_name = Tool::new("a3", "Ba\u{200B}sh", &json!({}));
+        assert_eq!(sneaky_name.refused.as_deref(), Some(APPROVE_HIDDEN));
+        assert_eq!(sneaky_name.name, "Ba⟨U+200B⟩sh");
+        let nested = json!({"extensions": [EXTENSION], "metadata": {EXTENSION: {"type": "tool_approval_request",
+            "tools": [], "nested": {"subagent_name": "coder", "tools": [{"id": "n1", "name": "Bash", "args": {"command": "a\u{2066}b"}}]}}}});
+        let Some(Request::Approve { tools, .. }) = parse(Some(&nested)) else { panic!("nested approval") };
+        assert_eq!(tools[0].refused.as_deref(), Some(APPROVE_HIDDEN));
+        let req = Request::Approve { hint: String::new(), tools: vec![long] };
+        assert_eq!(validate(&req, &Response::Approve { ids: vec!["a1".into()], approved: true }), Err(APPROVE_TOO_LONG.to_owned()));
+        assert_eq!(validate(&req, &Response::Approve { ids: vec!["a1".into()], approved: false }), Ok(()), "Deny always goes");
     }
 
     #[test]

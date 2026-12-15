@@ -201,38 +201,39 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
                 SessionCommand::Prompt(text) => {
                     let (target, ev_tx, shared, agent_ref) = (target.clone(), ev_tx.clone(), shared.clone(), agent_ref.clone());
                     std::thread::spawn(move || {
-                        run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| prompt_message(proto, &text, shared));
+                        let _ = run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| prompt_message(proto, &text, shared));
                     });
                 }
                 SessionCommand::Answer { parked, response } => {
                     let (target, ev_tx, shared, agent_ref) = (target.clone(), ev_tx.clone(), shared.clone(), agent_ref.clone());
                     std::thread::spawn(move || {
-                        let key = parked.key();
-                        run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| {
+                        let result = run_turn(&target, &agent_ref, &shared, &ev_tx, |proto, shared| {
                             answer_message(proto, &parked, &response, shared)
                         });
-                        let state = answered_state(&shared.lock().unwrap(), &key);
-                        let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key, state });
+                        let state = after_answer(&shared, &parked, &result);
+                        let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state });
                     });
                 }
-                SessionCommand::CancelQuestion(parked) => {
+                SessionCommand::CancelQuestion { parked, dismiss } => {
                     let cancel = |t: Option<&str>| -> anyhow::Result<()> {
                         let proto = proto(&shared, &target, t)?;
                         cancel_task(&target, proto, &parked.task_id, t)
                     };
-                    match bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
-                        Ok(()) => {
-                            let mut s = shared.lock().unwrap();
-                            if s.parked.as_ref().is_none_or(|p| p.task_id == parked.task_id) {
-                                s.parked = None;
-                                s.task_id = None;
-                            }
-                            drop(s);
-                            let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state: QuestionState::Closed });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
-                        }
+                    let result = bearer(&agent_ref).and_then(|t| cancel(t.as_deref())).map_err(|e| format!("{e:#}"));
+                    if let Err(e) = &result
+                        && !task_gone(e)
+                    {
+                        let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e}")));
+                    }
+                    if let Some(state) = after_cancel(&shared, &parked, &result, dismiss) {
+                        let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state });
+                    }
+                }
+                // Signed out: the next person never answers this one's question.
+                SessionCommand::ForgetQuestions => {
+                    let mut s = shared.lock().unwrap();
+                    if s.parked.take().is_some() {
+                        s.task_id = None;
                     }
                 }
                 SessionCommand::Interrupt => {
@@ -242,21 +243,18 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
                             let proto = proto(&shared, &target, t)?;
                             cancel_task(&target, proto, &task_id, t)
                         };
-                        match bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
-                            Ok(()) => {
-                                // A parked task has no stream to say it ended: forget it here.
-                                let mut s = shared.lock().unwrap();
-                                if s.task_id.as_deref() == Some(task_id.as_str())
-                                    && let Some(parked) = s.parked.take()
-                                {
-                                    s.task_id = None;
-                                    drop(s);
-                                    let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state: QuestionState::Closed });
-                                }
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
-                            }
+                        let result = bearer(&agent_ref).and_then(|t| cancel(t.as_deref())).map_err(|e| format!("{e:#}"));
+                        if let Err(e) = &result
+                            && !task_gone(e)
+                        {
+                            let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e}")));
+                        }
+                        // A parked task has no stream to say it ended: close its card here.
+                        let parked = shared.lock().unwrap().parked.clone().filter(|p| p.task_id == task_id);
+                        if let Some(parked) = parked
+                            && let Some(state) = after_cancel(&shared, &parked, &result, false)
+                        {
+                            let _ = ev_tx.send_blocking(SessionEvent::QuestionUpdate { key: parked.key(), state });
                         }
                     }
                 }
@@ -288,14 +286,64 @@ fn answered_state(s: &Shared, key: &str) -> QuestionState {
     }
 }
 
-/// One turn: the message `build` makes, streamed to its end, then `TurnFinished`.
+/// The task an answer or a cancel was for has ended or is gone, as kagent 1.0.1 says it (live):
+/// `-32001` TASK_NOT_FOUND (no such task), `-32002` TASK_NOT_CANCELABLE, and for an answer to a
+/// finished task `-32004` "task in a terminal state". (CancelTask on a finished task isn't an
+/// error: it returns the task.) A plain `-32004` (busy, waiting for another task) is not.
+pub(crate) fn task_gone(err: &str) -> bool {
+    err.contains("-32001")
+        || err.contains("-32002")
+        || err.contains("TASK_NOT_FOUND")
+        || err.contains("TASK_NOT_CANCELABLE")
+        || err.contains("terminal state")
+}
+
+/// Forgets `parked` (and its task) if this session still follows it.
+fn forget(shared: &Mutex<Shared>, parked: &Parked) {
+    let mut s = shared.lock().unwrap();
+    if s.parked.as_ref().is_some_and(|p| p.task_id == parked.task_id) {
+        s.parked = None;
+    }
+    if s.task_id.as_deref() == Some(parked.task_id.as_str()) && s.parked.is_none() {
+        s.task_id = None;
+    }
+}
+
+/// After the turn an answer started: a task that ended or is gone closes the card and is
+/// forgotten (else the card would stay open and block every message); otherwise as
+/// [`answered_state`].
+fn after_answer(shared: &Mutex<Shared>, parked: &Parked, result: &Result<(), String>) -> QuestionState {
+    if let Err(e) = result
+        && task_gone(e)
+    {
+        forget(shared, parked);
+        return QuestionState::Closed;
+    }
+    answered_state(&shared.lock().unwrap(), &parked.key())
+}
+
+/// After a CancelTask for `parked`: cancelled, already ended or gone, or dismissed by the person
+/// (whatever kagent said) closes the card and forgets the task. Any other failure leaves both.
+fn after_cancel(shared: &Mutex<Shared>, parked: &Parked, result: &Result<(), String>, dismiss: bool) -> Option<QuestionState> {
+    let closed = match result {
+        Ok(()) => true,
+        Err(e) => dismiss || task_gone(e),
+    };
+    closed.then(|| {
+        forget(shared, parked);
+        QuestionState::Closed
+    })
+}
+
+/// One turn: the message `build` makes, streamed to its end, then `TurnFinished`. The error, if
+/// any, as shown.
 fn run_turn(
     target: &Target,
     agent_ref: &str,
     shared: &Arc<Mutex<Shared>>,
     ev_tx: &async_channel::Sender<SessionEvent>,
     build: impl FnOnce(Proto, &Mutex<Shared>) -> anyhow::Result<Value>,
-) {
+) -> Result<(), String> {
     let started = std::time::Instant::now();
     let result = bearer(agent_ref).and_then(|t| {
         let proto = proto(shared, target, t.as_deref())?;
@@ -311,6 +359,7 @@ fn run_turn(
         cost_usd: None,
         duration_ms: Some(started.elapsed().as_millis() as u64),
     });
+    result.map_err(|e| format!("{e:#}"))
 }
 
 /// `CancelTask` (`tasks/cancel` in 0.3); an A2A error in the reply is a failure.
@@ -521,7 +570,26 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
             "kagent has no turns for session {context}; it may have been deleted with its agent"
         ));
     }
-    Ok(replay_tasks(tasks))
+    let mut events = replay_tasks(tasks);
+    // A restored card must still be answerable: ask kagent for the task itself (it may have been
+    // answered or cancelled since the list was read). Unreadable: keep it (Dismiss closes it).
+    events.retain(|e| match e {
+        SessionEvent::Question(p) => task_state(&target, token.as_deref(), &p.task_id)
+            .is_none_or(|st| matches!(st.as_str(), "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED")),
+        _ => true,
+    });
+    Ok(events)
+}
+
+/// A task's state as kagent has it now (`GetTask`), or None when it can't be read.
+fn task_state(target: &Target, token: Option<&str>, task_id: &str) -> Option<String> {
+    let body = rpc("GetTask", json!({"id": task_id, "historyLength": 0}));
+    let mut resp = post(&target.endpoint(Proto::V1), &body, false, token, Proto::V1).ok()?;
+    let reply: Value = resp.body_mut().read_json().ok()?;
+    if reply.pointer("/error/code").and_then(Value::as_i64) == Some(-32001) {
+        return Some("TASK_NOT_FOUND".into());
+    }
+    reply.pointer("/result/status/state").and_then(Value::as_str).map(str::to_owned)
 }
 
 /// Turns A2A 1.0 tasks (one per turn) into session events, oldest turn first.
@@ -536,8 +604,22 @@ fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
         if let Some(at) = task.pointer("/status/timestamp").and_then(Value::as_str).and_then(parse_rfc3339) {
             out.push(SessionEvent::At(at));
         }
+        // An answered question: the agent's request, then the person's answer, both in history.
+        // Shown as an answered card (plain text), never as the person's own (markdown) message.
+        let mut asked: Option<hitl::Request> = None;
         for message in task.get("history").and_then(Value::as_array).into_iter().flatten() {
             if message.get("role").and_then(Value::as_str) != Some("ROLE_USER") {
+                if let Some(request) = hitl::parse(Some(message)) {
+                    asked = Some(request);
+                }
+                continue;
+            }
+            if let Some(response) = hitl::parse_response(message) {
+                let request = asked.take().unwrap_or_else(|| hitl::Request::Unsupported(String::new()));
+                let str_of = |k: &str| task.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+                let parked = Parked { task_id: str_of("id"), context_id: str_of("contextId"), request };
+                let answer = hitl::summary(&parked, &response);
+                out.push(SessionEvent::QuestionAnswered { parked, answer });
                 continue;
             }
             let text: Vec<&str> = message
@@ -1197,7 +1279,7 @@ mod tests {
         let prompt = "This is a test of the question tool. Call AskUserQuestion now, before anything else, with exactly one \
             single-choice question, \"Which colour should the test use?\", with the options Red, Green and Blue. After I answer, \
             reply with one short sentence naming the colour I picked.";
-        run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| prompt_message(proto, prompt, shared));
+        let _ = run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| prompt_message(proto, prompt, shared));
         let events = drain(&rx);
         let parked = events.iter().find_map(|e| if let SessionEvent::Question(p) = e { Some(p.clone()) } else { None });
         // Leaves nothing parked, then fails.
@@ -1223,7 +1305,7 @@ mod tests {
         let answers: Vec<Vec<String>> = questions.iter().map(|q| vec![q.choices.first().map_or("Green".into(), |c| c.value.clone())]).collect();
         println!("ANSWER {answers:?}");
         let response = hitl::Response::Ask { id: id.clone(), answers };
-        run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| answer_message(proto, &parked, &response, shared));
+        let _ = run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| answer_message(proto, &parked, &response, shared));
         let events = drain(&rx);
         let state = answered_state(&shared.lock().unwrap(), &parked.key());
         let text: String = events.iter().filter_map(|e| match e { SessionEvent::AssistantChunk(t) | SessionEvent::AssistantText(t) => Some(t.as_str()), _ => None }).collect();
@@ -1421,6 +1503,82 @@ mod tests {
         let mut seen = HashSet::new();
         translate(&from_v1(&json!({"task": {"id": "t1", "contextId": "c1", "status": {"state": "TASK_STATE_FAILED"}}})), &shared, &mut seen, true);
         assert_eq!(answered_state(&shared.lock().unwrap(), &key), QuestionState::Closed);
+    }
+
+    /// The errors kagent 1.0.1 gives (recorded live) for a task that ended or is gone.
+    #[test]
+    fn recognises_an_ended_or_missing_task() {
+        let missing = r#"A2A error: {"code":-32001,"message":"task not found","data":[{"reason":"TASK_NOT_FOUND"}]}"#;
+        let terminal = r#"A2A error: {"code":-32004,"message":"executor setup failed: failed to load exec ctx: task in a terminal state \"TASK_STATE_COMPLETED\": this operation is not supported"}"#;
+        let busy = r#"A2A error: {"code":-32004,"message":"native session is waiting for another task"}"#;
+        assert!(task_gone(missing) && task_gone(terminal));
+        assert!(task_gone(r#"A2A error: {"code":-32002,"message":"task cannot be canceled"}"#));
+        assert!(!task_gone(busy));
+        assert!(!task_gone("POST http://x: Connection refused"));
+    }
+
+    fn parked_shared() -> (Arc<Mutex<Shared>>, Parked) {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        run_ask_stream(&shared);
+        end_turn(&shared);
+        let parked = shared.lock().unwrap().parked.clone().unwrap();
+        (shared, parked)
+    }
+
+    /// Interrupt / CancelQuestion: cancelled or gone closes the card and forgets the task; a
+    /// failure that may be passing (unreachable) leaves both, unless the person dismissed it.
+    #[test]
+    fn cancel_outcomes() {
+        let (shared, parked) = parked_shared();
+        assert_eq!(after_cancel(&shared, &parked, &Err("POST: Connection refused".into()), false), None);
+        assert_eq!(shared.lock().unwrap().task_id.as_deref(), Some("t1"), "still parked");
+        assert_eq!(after_cancel(&shared, &parked, &Ok(()), false), Some(QuestionState::Closed));
+        let s = shared.lock().unwrap();
+        assert!(s.parked.is_none() && s.task_id.is_none());
+        drop(s);
+        let (shared, parked) = parked_shared();
+        let gone = Err(r#"A2A error: {"code":-32001,"message":"task not found"}"#.to_owned());
+        assert_eq!(after_cancel(&shared, &parked, &gone, false), Some(QuestionState::Closed));
+        assert!(shared.lock().unwrap().task_id.is_none());
+        let (shared, parked) = parked_shared();
+        assert_eq!(after_cancel(&shared, &parked, &Err("unreachable".into()), true), Some(QuestionState::Closed), "dismissed");
+        assert!(prompt_message(Proto::V1, "hi", &shared).is_ok(), "typed messages go again");
+    }
+
+    /// A restored card whose task was answered or cancelled elsewhere: the answer is refused as
+    /// ended, the card closes and the conversation is free again; a passing failure keeps it open.
+    #[test]
+    fn stale_restored_card_closes() {
+        let (shared, parked) = parked_shared();
+        let terminal = Err(r#"A2A error: {"code":-32004,"message":"task in a terminal state \"TASK_STATE_CANCELED\""}"#.to_owned());
+        assert_eq!(after_answer(&shared, &parked, &terminal), QuestionState::Closed);
+        assert!(shared.lock().unwrap().parked.is_none() && shared.lock().unwrap().task_id.is_none());
+        let (shared, parked) = parked_shared();
+        assert_eq!(after_answer(&shared, &parked, &Err("POST: timed out".into())), QuestionState::Open);
+        assert_eq!(after_answer(&shared, &parked, &Ok(())), QuestionState::Open, "still parked on it");
+    }
+
+    /// An answered question comes back from history as an answered card, never as the person's
+    /// own (markdown) message.
+    #[test]
+    fn replay_shows_an_answered_question_as_a_card() {
+        let mut task: Value = serde_json::from_str(ASK_STREAM[2]).unwrap();
+        let mut task = task["task"].take();
+        let agent_msg = task["status"]["message"].clone();
+        task["status"] = json!({"state": "TASK_STATE_COMPLETED", "timestamp": "2026-12-15T11:30:00Z"});
+        task["history"] = json!([
+            {"role": "ROLE_USER", "parts": [{"text": "ask me"}]},
+            agent_msg,
+            {"role": "ROLE_USER", "extensions": [hitl::EXTENSION], "parts": [{"text": "Which colour? **Green**"}],
+             "metadata": {hitl::EXTENSION: {"type": "ask_user_response", "id": "req-1", "answers": [{"answer": ["Green"]}]}}}
+        ]);
+        let entries = crate::history::entries_from_events(replay_tasks(vec![task]), 100);
+        use crate::session::{CardState, Entry};
+        let users: Vec<&String> = entries.iter().filter_map(|e| if let Entry::User(t) = e { Some(t) } else { None }).collect();
+        assert_eq!(users, ["ask me"]);
+        let card = entries.iter().find_map(|e| if let Entry::Question(c) = e { Some(c) } else { None }).expect("a card");
+        assert_eq!(card.state, CardState::Answered);
+        assert_eq!(card.answer.as_deref(), Some("Which colour? Green"));
     }
 
     /// After a restart, a conversation whose last turn is parked gets its card back; an earlier

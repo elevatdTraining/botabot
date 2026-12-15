@@ -186,6 +186,10 @@ struct AutoPrompt {
     swallow_finish: bool,
     /// Send again when the next turn ends.
     retry_at_turn_end: bool,
+    /// Waiting for the agent's question to be answered or closed (kagent takes nothing else).
+    held: bool,
+    /// Shown in the transcript (a held message isn't until it goes).
+    shown: bool,
 }
 
 /// How long to wait before sending an auto message again when kagent was busy with a turn this
@@ -341,13 +345,42 @@ impl Session {
 
     /// Sends Botabot's own message (shown like the person's): a refusal because a turn is still
     /// running is logged, not shown, and the message goes once more when that turn ends.
+    /// While the agent waits for the answer to its question, it's held and goes once the question
+    /// is answered or closed.
     pub fn send_auto(&mut self, text: String, cx: &mut Context<Self>) {
-        self.auto = Some(AutoPrompt { text: text.clone(), retried: false, swallow_finish: false, retry_at_turn_end: false });
-        self.send_prompt(text, cx);
+        let held = self.open_question().is_some();
+        self.auto = Some(AutoPrompt { text: text.clone(), retried: false, swallow_finish: false, retry_at_turn_end: false, held, shown: !held });
+        if held {
+            self.push(Entry::Notice(format!("Botabot will send \"{text}\" once the agent's question is answered or closed.")), cx);
+        } else {
+            self.send_prompt(text, cx);
+        }
     }
 
-    /// Sends the auto message again, without showing it a second time.
+    /// Sends a held auto message once no question waits and no turn runs.
+    fn release_auto(&mut self, cx: &mut Context<Self>) {
+        let ready = self.open_question().is_none() && self.inflight == 0;
+        let Some(auto) = self.auto.as_mut().filter(|a| a.held && ready) else { return };
+        auto.held = false;
+        if auto.shown {
+            self.resend_auto(cx);
+        } else {
+            auto.shown = true;
+            let text = auto.text.clone();
+            self.send_prompt(text, cx);
+        }
+    }
+
+    /// Sends the auto message again, without showing it a second time (held while a question
+    /// waits).
     fn resend_auto(&mut self, cx: &mut Context<Self>) {
+        if self.open_question().is_some() {
+            if let Some(auto) = self.auto.as_mut() {
+                auto.held = true;
+                auto.retry_at_turn_end = false;
+            }
+            return;
+        }
         let Some(auto) = self.auto.as_mut() else { return };
         auto.retried = true;
         auto.retry_at_turn_end = false;
@@ -369,14 +402,11 @@ impl Session {
         if !self.is_running() && self.open_question().is_some() {
             self.start(cx);
         }
-        let open = self.open_question().map(|i| match &self.transcript[i] {
-            Entry::Question(card) => card.parked.clone(),
-            _ => unreachable!(),
-        });
+        let open = self.open_question().and_then(|i| self.card(i)).map(|c| c.parked.clone());
         if let Some(tx) = &self.commands {
             // A parked question has no turn running: cancel its task.
             let command = match open {
-                Some(parked) => SessionCommand::CancelQuestion(parked),
+                Some(parked) => SessionCommand::CancelQuestion { parked, dismiss: false },
                 None => SessionCommand::Interrupt,
             };
             let _ = tx.try_send(command);
@@ -391,9 +421,23 @@ impl Session {
             .rposition(|e| matches!(e, Entry::Question(c) if matches!(c.state, CardState::Open | CardState::Sending)))
     }
 
-    /// Changes the card at `ix` (a pick, "Other…").
-    pub fn edit_card(&mut self, ix: usize, cx: &mut Context<Self>, edit: impl FnOnce(&mut QuestionCard)) {
-        if let Some(Entry::Question(card)) = self.transcript.get_mut(ix)
+    fn card(&self, ix: usize) -> Option<&QuestionCard> {
+        match self.transcript.get(ix) {
+            Some(Entry::Question(card)) => Some(card),
+            _ => None,
+        }
+    }
+
+    /// Where the card for request `key` is now (history loading moves cards, so buttons name
+    /// their card by key, not position).
+    fn card_ix(&self, key: &str) -> Option<usize> {
+        self.transcript.iter().rposition(|e| matches!(e, Entry::Question(c) if c.parked.key() == key))
+    }
+
+    /// Changes the open card for `key` (a pick, "Other…").
+    pub fn edit_card(&mut self, key: &str, cx: &mut Context<Self>, edit: impl FnOnce(&mut QuestionCard)) {
+        if let Some(ix) = self.card_ix(key)
+            && let Some(Entry::Question(card)) = self.transcript.get_mut(ix)
             && card.state == CardState::Open
         {
             edit(card);
@@ -401,9 +445,44 @@ impl Session {
         }
     }
 
-    /// Sends the answer on the card at `ix`: its picks and "Other…" texts for a question, or
+    /// Closes the card for `key` here, whatever kagent says: its task is cancelled if it can be
+    /// and forgotten either way, so a dead card never blocks the conversation.
+    pub fn dismiss_card(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.card_ix(key) else { return };
+        let Some(Entry::Question(card)) = self.transcript.get_mut(ix) else { return };
+        card.state = CardState::Closed;
+        let parked = card.parked.clone();
+        if let Some(tx) = &self.commands {
+            let _ = tx.try_send(SessionCommand::CancelQuestion { parked, dismiss: true });
+        }
+        self.status = settled(self.status, self.open_question().is_some(), self.inflight);
+        self.release_auto(cx);
+        cx.notify();
+    }
+
+    /// Signed out: every question card goes (the next person never sees or answers it), and the
+    /// session forgets the parked task.
+    pub fn forget_questions(&mut self, cx: &mut Context<Self>) {
+        let keep: Vec<bool> = self.transcript.iter().map(|e| !matches!(e, Entry::Question(_))).collect();
+        if keep.iter().all(|k| *k) {
+            return;
+        }
+        let mut k = keep.iter();
+        self.transcript.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        self.times.retain(|_| *k.next().unwrap_or(&true));
+        if let Some(tx) = &self.commands {
+            let _ = tx.try_send(SessionCommand::ForgetQuestions);
+        }
+        self.auto = None;
+        self.status = settled(self.status, false, self.inflight);
+        cx.notify();
+    }
+
+    /// Sends the answer on the card for `key`: its picks and "Other…" texts for a question, or
     /// `approve` for a tool approval. A card that can't be answered says why.
-    pub fn answer_card(&mut self, ix: usize, others: Vec<String>, approve: Option<bool>, cx: &mut Context<Self>) {
+    pub fn answer_card(&mut self, key: &str, others: Vec<String>, approve: Option<bool>, cx: &mut Context<Self>) {
+        let Some(ix) = self.card_ix(key) else { return };
         let Some(Entry::Question(card)) = self.transcript.get(ix) else { return };
         if card.state != CardState::Open {
             return;
@@ -530,6 +609,12 @@ impl Session {
                 self.unread = true;
                 cx.notify();
             }
+            SessionEvent::QuestionAnswered { parked, answer } => {
+                let mut card = QuestionCard::new(parked);
+                card.state = CardState::Answered;
+                card.answer = Some(answer);
+                self.push(Entry::Question(card), cx);
+            }
             SessionEvent::QuestionUpdate { key, state } => {
                 for e in self.transcript.iter_mut().rev() {
                     if let Entry::Question(card) = e
@@ -541,12 +626,13 @@ impl Session {
                             QuestionState::Closed => CardState::Closed,
                         };
                         if state == QuestionState::Open {
-                            card.error = Some("kagent didn't take the answer (see the error below); try again, or Interrupt.".into());
+                            card.error = Some("kagent didn't take the answer (see the error below); try again, Interrupt, or Dismiss.".into());
                         }
                         break;
                     }
                 }
-                self.status = self.settled(self.status);
+                self.status = settled(self.status, self.open_question().is_some(), self.inflight);
+                self.release_auto(cx);
                 cx.notify();
             }
             SessionEvent::Notice(text) => self.push(Entry::Notice(text), cx),
@@ -585,9 +671,9 @@ impl Session {
             }
             SessionEvent::TurnFinished { is_error, cost_usd, duration_ms } => {
                 self.inflight = self.inflight.saturating_sub(1);
-                let resend = match self.auto.as_ref().map(|a| a.retry_at_turn_end) {
-                    Some(true) => true,
-                    Some(false) if self.inflight == 0 => {
+                let resend = match self.auto.as_ref().map(|a| (a.retry_at_turn_end, a.held)) {
+                    Some((true, _)) => true,
+                    Some((false, false)) if self.inflight == 0 => {
                         self.auto = None;
                         false
                     }
@@ -599,11 +685,13 @@ impl Session {
                 }
                 self.turns += 1;
                 self.pending.clear();
-                self.status = self.settled(if is_error { Status::Error } else { Status::Idle });
+                self.status = settled(if is_error { Status::Error } else { Status::Idle }, self.open_question().is_some(), self.inflight);
                 self.push(Entry::TurnEnd { is_error, cost_usd, duration_ms }, cx);
                 if resend {
                     // The turn that refused Botabot's message is over: send it again.
                     self.resend_auto(cx);
+                } else {
+                    self.release_auto(cx);
                 }
             }
             SessionEvent::Exited(code) => {
@@ -623,17 +711,6 @@ impl Session {
         }
     }
 
-    /// A status that isn't "working": waiting for your answer while a question card is open.
-    fn settled(&self, status: Status) -> Status {
-        if self.open_question().is_some() && self.inflight == 0 {
-            Status::Asked
-        } else if status == Status::Asked {
-            if self.inflight > 0 { Status::Working } else { Status::Idle }
-        } else {
-            status
-        }
-    }
-
     fn set_resume_id(&mut self, id: String, cx: &mut Context<Self>) {
         if self.config.resume.as_deref() != Some(id.as_str()) {
             self.config.resume = Some(id);
@@ -647,6 +724,18 @@ impl Drop for Session {
         if let Some(tx) = self.commands.take() {
             let _ = tx.try_send(SessionCommand::Stop);
         }
+    }
+}
+
+/// A status after a turn or a card changed: waiting for your answer while a question card is
+/// open and nothing runs; once it isn't, "waiting for your answer" becomes working or idle.
+pub fn settled(status: Status, question_open: bool, inflight: u32) -> Status {
+    if question_open && inflight == 0 {
+        Status::Asked
+    } else if status == Status::Asked {
+        if inflight > 0 { Status::Working } else { Status::Idle }
+    } else {
+        status
     }
 }
 
@@ -784,6 +873,58 @@ mod tests {
         assert_eq!(tool_display("search_messages", &json!({})).0, "Searching your email");
         assert_eq!(tool_display("polygon_daily_bars", &json!({})).0, "Looking up market data");
         assert_eq!(tool_display("some_new_tool", &json!({})).0, "some_new_tool");
+    }
+
+    fn ask_card() -> QuestionCard {
+        let q = |text: &str, multiple| hitl::Question {
+            text: text.into(),
+            raw: text.into(),
+            choices: ["A", "B"].iter().map(|c| hitl::Choice { label: c.to_string(), value: c.to_string() }).collect(),
+            multiple,
+        };
+        QuestionCard::new(Parked {
+            task_id: "t1".into(),
+            context_id: "c1".into(),
+            request: Request::Ask { id: "r1".into(), questions: vec![q("one?", false), q("many?", true)] },
+        })
+    }
+
+    /// Single choice keeps the latest pick and "Other…" replaces it; multiple toggles; the answer
+    /// adds "Other…" text only when it's on and not blank.
+    #[test]
+    fn question_card_picks() {
+        let mut card = ask_card();
+        assert_eq!(card.state, CardState::Open);
+        card.toggle(0, "A");
+        card.toggle(0, "B");
+        assert_eq!(card.picks[0], ["B"]);
+        card.toggle_other(0);
+        assert!(card.picks[0].is_empty() && card.other[0]);
+        card.toggle(0, "A");
+        assert_eq!(card.picks[0], ["A"]);
+        assert!(!card.other[0], "a pick turns Other off on a single choice");
+        card.toggle(1, "A");
+        card.toggle(1, "B");
+        card.toggle(1, "A");
+        assert_eq!(card.picks[1], ["B"]);
+        card.toggle_other(1);
+        let r = card.response(&["ignored".into(), "  mine ".into()]).unwrap();
+        assert_eq!(r, hitl::Response::Ask { id: "r1".into(), answers: vec![vec!["A".into()], vec!["B".into(), "mine".into()]] });
+        let r = card.response(&[String::new(), "   ".into()]).unwrap();
+        assert!(matches!(r, hitl::Response::Ask { ref answers, .. } if answers[1] == ["B"]));
+        assert_eq!(card.parked.key(), "t1/r1");
+    }
+
+    /// "Waiting for your answer" while a card is open and nothing runs; working while its answer
+    /// goes; back to idle (or as the turn ended) once it's settled.
+    #[test]
+    fn settled_status() {
+        assert_eq!(settled(Status::Idle, true, 0), Status::Asked);
+        assert_eq!(settled(Status::Error, true, 0), Status::Asked);
+        assert_eq!(settled(Status::Asked, true, 1), Status::Working);
+        assert_eq!(settled(Status::Asked, false, 0), Status::Idle);
+        assert_eq!(settled(Status::Error, false, 0), Status::Error);
+        assert_eq!(settled(Status::Working, false, 1), Status::Working);
     }
 
     #[test]

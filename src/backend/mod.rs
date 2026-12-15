@@ -122,8 +122,11 @@ pub enum SessionCommand {
         parked: hitl::Parked,
         response: hitl::Response,
     },
-    /// Cancel a kagent task parked on a question (kagent only).
-    CancelQuestion(hitl::Parked),
+    /// Cancel a kagent task parked on a question (kagent only). `dismiss`: the person closed the
+    /// card, so it closes whatever kagent answers.
+    CancelQuestion { parked: hitl::Parked, dismiss: bool },
+    /// Forget any parked question without a word to kagent (signed out).
+    ForgetQuestions,
     Stop,
 }
 
@@ -173,6 +176,11 @@ pub enum SessionEvent {
     /// The agent asked the person something (or wants a tool call approved) and its task is
     /// parked until the answer: kagent's HITL extension.
     Question(hitl::Parked),
+    /// A question answered earlier (history replay): the request and what was sent.
+    QuestionAnswered {
+        parked: hitl::Parked,
+        answer: String,
+    },
     /// A parked request, by [`hitl::Parked::key`], changed state.
     QuestionUpdate {
         key: String,

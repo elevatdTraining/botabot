@@ -188,7 +188,7 @@ fn drive(mut cmd: Command, program: &str, handshake: bool) -> anyhow::Result<Ses
                     "request": {"subtype": "interrupt"},
                 }),
                 // Only kagent parks a task on a question.
-                SessionCommand::Answer { .. } | SessionCommand::CancelQuestion(_) => continue,
+                SessionCommand::Answer { .. } | SessionCommand::CancelQuestion { .. } | SessionCommand::ForgetQuestions => continue,
                 SessionCommand::Stop => {
                     // Closing stdin asks the CLI to finish; kill makes sure it does.
                     stdin.take();

@@ -235,6 +235,12 @@ fn replay(entries: &mut Vec<Entry>, ev: SessionEvent) {
         }
         SessionEvent::Notice(t) => entries.push(Entry::Notice(t)),
         SessionEvent::Question(parked) => entries.push(Entry::Question(QuestionCard::new(parked))),
+        SessionEvent::QuestionAnswered { parked, answer } => {
+            let mut card = QuestionCard::new(parked);
+            card.state = crate::session::CardState::Answered;
+            card.answer = Some(answer);
+            entries.push(Entry::Question(card));
+        }
         _ => {}
     }
 }

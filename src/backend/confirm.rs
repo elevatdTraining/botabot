@@ -49,7 +49,7 @@ pub(crate) fn is_format(c: char) -> bool {
 
 /// One line of a call, exactly, but with every character that would be invisible or look like a
 /// space shown by name: a tab as `⟨tab⟩`, control, format and non-space whitespace as `⟨U+XXXX⟩`.
-fn exact(line: &str) -> String {
+pub(crate) fn exact(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for c in line.chars() {
         if c == '\t' {

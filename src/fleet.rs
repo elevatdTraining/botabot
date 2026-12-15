@@ -463,6 +463,10 @@ impl Fleet {
         self.account = None;
         self.m365 = Default::default();
         self.clear_confirmations();
+        // The agents' questions were the signed-out person's: the next person never sees them.
+        for session in self.sessions.clone() {
+            session.update(cx, |s, cx| s.forget_questions(cx));
+        }
         cx.notify();
     }
 
@@ -1843,7 +1847,7 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry, session: &Entity<Session>, w
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
         Entry::Tool { name, summary, result, .. } => tool_card(&id, name, summary, result.as_ref(), window, cx),
-        Entry::Question(card) => question_card(&id, ix, card, session, window, cx),
+        Entry::Question(card) => question_card(card, session, window, cx),
         Entry::Notice(text) => div()
             .text_xs()
             .text_color(theme::text_faint())
@@ -1882,9 +1886,13 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry, session: &Entity<Session>, w
 
 /// The agent's question, answered here: each question with its choices as buttons (several may
 /// be picked when it allows), "Other…" for your own words, then Send. A tool approval has Approve
-/// and Deny. Everything on it comes from the agent, so it is plain text (never markdown), already
-/// one capped line each (`hitl::parse`). Once answered it shows what you sent.
-fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
+/// and Deny, with "Show full" for the exact call; one the person can't fully see (too long, or
+/// with hidden characters) can only be denied. Everything on it comes from the agent, so it is
+/// plain text (never markdown), already one capped line each (`hitl::parse`). Dismiss closes a card
+/// whatever kagent says. Buttons name their card by its request key: history loading moves cards.
+fn question_card(card: &QuestionCard, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let key = card.parked.key();
+    let id = SharedString::from(format!("q-{}-{key}", session.entity_id().as_u64()));
     let open = card.state == CardState::Open;
     let (title, color) = match card.state {
         CardState::Open => ("The agent is asking you", theme::yellow()),
@@ -1894,6 +1902,7 @@ fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &En
     };
     let mut body = div().flex().flex_col().gap_2();
     let mut others: Vec<Entity<InputState>> = Vec::new();
+    let mut refused: Option<String> = None;
     match &card.parked.request {
         Request::Ask { questions, .. } => {
             for (q, question) in questions.iter().enumerate() {
@@ -1906,17 +1915,17 @@ fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &En
                 let mut row = div().flex().flex_wrap().gap_2();
                 for (c, choice) in question.choices.iter().enumerate() {
                     let picked = picks.contains(&choice.value);
-                    let (s, value) = (session.clone(), choice.value.clone());
+                    let (s, value, k) = (session.clone(), choice.value.clone(), key.clone());
                     row = row.child(
                         chip(SharedString::from(format!("{id}-q{q}-c{c}")), choice.label.clone(), picked).when(open, |d| {
-                            d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(ix, cx, |card| card.toggle(q, &value))))
+                            d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(&k, cx, |card| card.toggle(q, &value))))
                         }),
                     );
                 }
-                let s = session.clone();
+                let (s, k) = (session.clone(), key.clone());
                 row = row.child(
                     chip(SharedString::from(format!("{id}-q{q}-other")), "Other…", other_on)
-                        .when(open, |d| d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(ix, cx, |card| card.toggle_other(q))))),
+                        .when(open, |d| d.on_click(move |_, _, cx| s.update(cx, |s, cx| s.edit_card(&k, cx, |card| card.toggle_other(q))))),
                 );
                 body = body
                     .child(
@@ -1933,9 +1942,12 @@ fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &En
             }
         }
         Request::Approve { hint, tools } => {
+            refused = tools.iter().find_map(|t| t.refused.clone());
             if !hint.is_empty() {
                 body = body.child(div().text_sm().child(hint.clone()));
             }
+            let show = window.use_keyed_state(SharedString::from(format!("{id}-full")), cx, |_, _| false);
+            let showing = *show.read(cx);
             for tool in tools {
                 body = body.child(
                     div()
@@ -1945,38 +1957,73 @@ fn question_card(id: &SharedString, ix: usize, card: &QuestionCard, session: &En
                         .child(div().font_weight(FontWeight::MEDIUM).child(tool.name.clone()))
                         .child(div().flex_1().min_w(px(0.)).font_family(theme::mono()).text_xs().text_color(theme::text_muted()).child(tool.args.clone())),
                 );
+                if showing {
+                    body = body.child(
+                        div()
+                            .font_family(theme::mono())
+                            .text_xs()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme::tool_bg())
+                            .flex()
+                            .flex_col()
+                            .children(tool.full.iter().map(|l| div().child(if l.is_empty() { " ".to_owned() } else { l.clone() }))),
+                    );
+                }
+            }
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("{id}-show")))
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(theme::accent())
+                    .child(if showing { "Hide full" } else { "Show full" })
+                    .on_click(move |_, _, cx| show.update(cx, |v, cx| {
+                        *v = !*v;
+                        cx.notify();
+                    })),
+            );
+            if let Some(why) = refused.clone().filter(|_| open) {
+                body = body.child(div().text_sm().text_color(theme::red()).child(why));
             }
         }
-        Request::Unsupported(why) => {
-            body = body.child(div().text_sm().child(format!("{why} Interrupt cancels it.")));
+        Request::Unsupported(why) if open && !why.is_empty() => {
+            body = body.child(div().text_sm().child(format!("{why} Interrupt or Dismiss closes it.")));
         }
+        Request::Unsupported(_) => {}
     }
     let answer = card.answer.clone().filter(|_| card.state != CardState::Open);
     let actions = open.then(|| {
         let mut row = div().flex().gap_2().items_center();
         match &card.parked.request {
             Request::Ask { .. } => {
-                let s = session.clone();
+                let (s, k) = (session.clone(), key.clone());
                 row = row.child(button(SharedString::from(format!("{id}-send")), "Send answer", Kind::Primary).on_click(move |_, _, cx| {
                     let texts: Vec<String> = others.iter().map(|i| i.read(cx).value().to_string()).collect();
-                    s.update(cx, |s, cx| s.answer_card(ix, texts, None, cx))
+                    s.update(cx, |s, cx| s.answer_card(&k, texts, None, cx))
                 }));
             }
             Request::Approve { .. } => {
-                let (a, d) = (session.clone(), session.clone());
-                row = row
-                    .child(button(SharedString::from(format!("{id}-approve")), "Approve", Kind::Primary).on_click(move |_, _, cx| {
-                        a.update(cx, |s, cx| s.answer_card(ix, Vec::new(), Some(true), cx))
-                    }))
-                    .child(button(SharedString::from(format!("{id}-deny")), "Deny", Kind::Danger).on_click(move |_, _, cx| {
-                        d.update(cx, |s, cx| s.answer_card(ix, Vec::new(), Some(false), cx))
+                if refused.is_none() {
+                    let (a, k) = (session.clone(), key.clone());
+                    row = row.child(button(SharedString::from(format!("{id}-approve")), "Approve", Kind::Primary).on_click(move |_, _, cx| {
+                        a.update(cx, |s, cx| s.answer_card(&k, Vec::new(), Some(true), cx))
                     }));
+                }
+                let (d, k) = (session.clone(), key.clone());
+                row = row.child(button(SharedString::from(format!("{id}-deny")), "Deny", Kind::Danger).on_click(move |_, _, cx| {
+                    d.update(cx, |s, cx| s.answer_card(&k, Vec::new(), Some(false), cx))
+                }));
             }
             Request::Unsupported(_) => {}
         }
         let s = session.clone();
+        let (d, k) = (session.clone(), key.clone());
         row.child(button(SharedString::from(format!("{id}-cancel")), "Interrupt", Kind::Ghost).on_click(move |_, _, cx| {
             s.update(cx, |s, cx| s.interrupt(cx))
+        }))
+        .child(button(SharedString::from(format!("{id}-dismiss")), "Dismiss", Kind::Ghost).on_click(move |_, _, cx| {
+            d.update(cx, |s, cx| s.dismiss_card(&k, cx))
         }))
     });
     div()
