@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # delegate-mcp, the Rust MCP server for ask_agent (agent delegation). Build context is the repo
 # root (it is a workspace member):
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.3.2 .
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.4.0 .
 # Dockerfile.dockerignore beside this file is an allowlist, so nothing else (lab/out secrets
 # included) reaches the build daemon.
 FROM rust:1.95-slim-bookworm AS build

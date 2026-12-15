@@ -65,7 +65,7 @@ attach_identity() {
 
 # Image tags lab/cluster/*.yaml expect. Built from HEAD, never the working tree, so lab/out (live
 # credentials) can't reach the VM; each Dockerfile's .dockerignore narrows the context further.
-IMAGES=${IMAGES:-"ms-broker:0.4 delegate-mcp:0.3.2 mail-mcp:0.2 git-broker:0.7"}
+IMAGES=${IMAGES:-"ms-broker:0.4 delegate-mcp:0.4.0 mail-mcp:0.2 git-broker:0.7"}
 build_images() {
   local tgz dir
   tgz=$(mktemp -t botabot-images.XXXXXX)

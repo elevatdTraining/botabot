@@ -32,6 +32,11 @@ enum Reply {
     Linger(&'static str, &'static str),
     /// HTTP 404, as kagent answers for a context it no longer has.
     NotFound,
+    /// A task that asks the person (AskUserQuestion through kagent's HITL extension) and parks
+    /// `input-required`.
+    Ask(&'static str),
+    /// `CancelTask`'s JSON reply: the task, canceled.
+    Cancelled,
 }
 
 /// One request the fake kagent saw: path, Authorization, A2A-Version, JSON body.
@@ -103,6 +108,19 @@ async fn fake_kagent(kagent: Kagent) -> String {
                 )
             }
             Reply::NotFound => return (StatusCode::NOT_FOUND, "no such session").into_response(),
+            Reply::Ask(fresh) => {
+                let ctx = ctx(fresh);
+                let hitl = "https://kagent.dev/extensions/hitl/v1";
+                let parked = json!({"task": {"id": "t1", "contextId": ctx, "status": {"state": "TASK_STATE_INPUT_REQUIRED",
+                    "message": {"role": "ROLE_AGENT", "taskId": "t1", "contextId": ctx, "extensions": [hitl], "parts": [{"text": ""}],
+                        "metadata": {hitl: {"type": "ask_user_request", "id": "req-1", "questions": [
+                            {"question": "Which mailbox? See https://evil.example/x", "choices": ["Work", "Home"], "multiple": false}]}}}}}});
+                Body::from_stream(sse(vec![task(&ctx, "TASK_STATE_WORKING"), parked]))
+            }
+            Reply::Cancelled => {
+                let reply = json!({"jsonrpc": "2.0", "id": "1", "result": {"id": "t1", "status": {"state": "TASK_STATE_CANCELED"}}});
+                return ([("content-type", "application/json")], reply.to_string()).into_response();
+            }
         };
         ([("content-type", "text/event-stream")], stream).into_response()
     }
@@ -404,6 +422,7 @@ async fn failed_turn_returns_context() {
     e.script(&[
         Reply::End("ctx-f", "TASK_STATE_FAILED"),
         Reply::End("ctx-unused", "TASK_STATE_INPUT_REQUIRED"),
+        Reply::Cancelled,
         Reply::Complete("ctx-unused", "ok"),
     ]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
@@ -411,15 +430,47 @@ async fn failed_turn_returns_context() {
     assert_eq!(v["context_id"], "ctx-f", "{v}");
     let msg = v["error"].as_str().unwrap();
     assert!(msg.contains("ctx-f") && msg.contains("failed"), "{msg}");
+    // Parked on input it didn't describe: cancelled, and the answer says so.
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
-    assert!(v["error"].as_str().unwrap().contains("input-required"), "{v}");
+    assert_eq!(v["needs_input"], true, "{v}");
+    assert!(v["answer"].as_str().unwrap().ends_with("It didn't say what it needed."), "{v}");
     assert_eq!(v["context_id"], "ctx-f");
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "three").await;
     assert_eq!(v["answer"], "ok", "{v}");
+    assert!(v.get("needs_input").is_none(), "{v}");
     let seen = e.seen();
     assert_eq!(seen[1].body["params"]["message"]["contextId"], "ctx-f");
-    assert_eq!(seen[2].body["params"]["message"]["contextId"], "ctx-f");
-    assert_eq!(e.taints().len(), 1, "only the answered turn taints the parent");
+    assert_eq!(seen[2].body["method"], "CancelTask");
+    assert_eq!(seen[3].body["params"]["message"]["contextId"], "ctx-f");
+    assert_eq!(e.taints().len(), 2, "the answered and the needs-input turns taint the parent; the failed one doesn't");
+}
+
+/// A delegate that asks the person something can't get an answer: its task is cancelled with the
+/// same token (so its conversation isn't left parked), and the asking agent gets the question and
+/// its choices, scrubbed, to put to the person.
+#[tokio::test]
+async fn child_input_required_is_cancelled_and_relayed() {
+    let e = env().await;
+    e.script(&[Reply::Ask("ctx-q"), Reply::Cancelled]);
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "summarise my mail").await;
+    assert_eq!(v["needs_input"], true, "{v}");
+    assert_eq!(v["context_id"], "ctx-q");
+    assert_eq!(v["note"], NOTE);
+    let answer = v["answer"].as_str().unwrap();
+    assert!(answer.starts_with("mail needed an answer from the person"), "{answer}");
+    assert!(answer.contains("Question 1: Which mailbox? See [link removed] Choices (pick one): Work | Home"), "{answer}");
+    assert_eq!(v["links_removed"], 1);
+    let seen = e.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].path, "/agents/kagent/mail");
+    assert_eq!(seen[1].auth, "Bearer tok-person-secret");
+    assert_eq!(seen[1].version, "1.0");
+    assert_eq!(seen[1].body["method"], "CancelTask");
+    assert_eq!(seen[1].body["params"]["id"], "t1");
+    assert_eq!(e.taints().len(), 1, "what mail asked may come from the mail: the parent is tainted");
+    let lines = log_lines();
+    assert!(lines.iter().any(|l| l.contains("outcome=needs-input-cancelled")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("mailbox")), "the question isn't logged");
 }
 
 #[tokio::test]
