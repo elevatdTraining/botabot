@@ -128,11 +128,11 @@ When it fails, the agent is told what to do: an unlinked person gets "hasn't con
 
 | Layer | What it stops | Enforced by |
 |---|---|---|
-| Consent | any token that can send, move or delete mail | Entra: the blueprint `botabot-lab-agents` is pre-authorized for delegated `Mail.Read` only, no application permissions. The old `botabot-lab-mail` app is deleted |
+| Consent | any token that can send, move or delete mail | Entra: only the `mail` and `mail-probe` agent identities hold a Graph grant, delegated `Mail.Read` (admin-consented); no application permissions. The old `botabot-lab-mail` app is deleted |
 | Delegated scope | reading anyone else's mailbox | Graph: delegated `Mail.Read` covers only the signed-in user's mailbox |
 | Tool surface | write, send, attachment or other-user calls | `mail-mcp` has no such tools and no user, mailbox or URL argument; IDs and search text are validated; it sends only Graph-audience tokens to Graph |
 | Gateway allow-list | tools the server offers but we haven't approved (`list_folders`) | `mail` gateway `mcp.authorization` |
-| Identity | an agent acting for the wrong person or as the wrong agent | the broker maps session → creator and calling agent via kagent, uses only that person's link, and exchanges as that agent's identity. Only the mail agents get mail tokens |
+| Identity | an agent acting for the wrong person or as the wrong agent | the broker maps session → creator and calling agent via kagent, uses only that person's link, and exchanges as that agent's identity. Only `kagent/mail` and `kagent/mail-probe` get mail tokens |
 | Forgery | a caller supplying its own assertion | the gateway strips `x-user-assertion` before ext_authz |
 | Network | skipping the gateway, or mail leaving the sandbox | NetworkPolicies (only the `mail` gateway reaches `mail-mcp` and broker `:8081`); egress lockdown; the `mail` agent has no other tools and no egress grants |
 | Content | prompt injection in email | bodies as capped plain text marked untrusted; the agent's prompt; nothing to send data out with |
