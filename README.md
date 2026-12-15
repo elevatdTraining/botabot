@@ -107,6 +107,24 @@ both are described in `docs/wiki/Architecture.md`.
 The icon is `assets/icon.svg`. After editing it, run `scripts/make-icons.sh` to regenerate the
 `.icns` and `.ico` files, and commit them.
 
+### Charts
+
+When an agent shows a chart (`show_chart`), the app draws it itself in the transcript:
+line, area, bar, candlestick and pie, with a y axis and tooltips. Both `assistant`
+and `coder` can show charts. The data lives in the tool call, so a chart is still there when
+you reopen the conversation. A chart the app can't draw shows "This chart couldn't be drawn",
+with a toggle that shows its values as a table.
+
+The `coder` makes charts from computed or large data. It passes them to the assistant as a
+chart reference (a conversation id and a call id, never the numbers), and the assistant shows
+the reference. The app loads a reference only from one of the conversation's own coder
+conversations, with your own sign-in, and checks the chart again; anything else shows "This
+chart couldn't be loaded". The tool and its limits are in
+[`connectors/charts/README.md`](connectors/charts/README.md).
+
+To see every chart type without a cluster, start the app with `BOTABOT_CHART_DEMO=1`. It adds
+a read-only "Chart demo" conversation with made-up data; it isn't saved.
+
 ### kagent
 
 ```sh

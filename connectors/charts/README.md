@@ -37,6 +37,38 @@ value; rmcp's own logging is held to errors, and nothing below info is ever writ
   optional string is dropped. Unknown fields are refused.
 - Anything over a cap is refused, never cut short. At most 10 errors are listed, then a count.
 
+## How charts are drawn
+
+- Line, area and bar charts space x evenly, in the order drawn: a date gap or a number gap (yield-curve
+  maturities 2, 10, 30) is not to scale. The labels are right and the tooltip shows the exact x. The
+  tool's description tells the model this.
+- In one line or area chart the series should share x values. Only the x values every series has
+  are drawn, and the subtitle says so (for example BTC trades 7 days and SPY 5, so the chart shows
+  the 5 shared days). The chart falls back to the values table only when fewer than 2 shared x
+  values remain.
+- Bar chart labels are thinned to 12, and a candlestick series with high equal to low is drawn as a line.
+
+## Chart references
+
+`show_chart` also takes `{"ref": {"conversation": "<id>", "call": "<id>"}}` instead of a chart. Each
+id is 1 to 64 characters of `A-Za-z0-9_-`; unknown fields are refused. The server checks the shape
+only, answers `shown`, and logs `show_chart ref` without the ids.
+
+The `coder` agent can call `show_chart` itself. After its turn, `delegate-mcp` reads the coder's
+stored task from kagent and adds one line per chart to its answer:
+`chart: {"conversation":"<coder conversation>","call":"<call id>"}` (at most 8; the ids come from
+kagent, never from the model; a chart counts only if its call got `shown`). The assistant shows
+each with `{"ref": ...}` and doesn't retype the numbers. The app resolves a ref only when the
+conversation is one of this conversation's own coder children, loads the call with the person's
+sign-in, and validates the chart again. Otherwise: "This chart couldn't be loaded".
+
+## Who can call it
+
+It sits behind the `tools` gateway (`lab/cluster/charts.yaml`). The route's ext_authz asks
+`ms-broker`, whose `CHARTS_FROM` (`kagent/assistant,kagent/coder`) refuses any other agent with
+403. The `charts` namespace has no egress at all, not even DNS, and only the `tools` gateway pods
+can reach it on 8080.
+
 ## Test
 
     cargo test -p chart-spec -p charts-mcp
@@ -47,4 +79,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to the files the build needs (`connectors/core`,
 `connectors/chart-spec`, `connectors/charts` and the other members' `Cargo.toml`).
 
-    docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.1.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.1.0
+    docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.2.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.2.0

@@ -39,7 +39,7 @@ flowchart TB
     subgraph AGW["agentgateway: every way out"]
       RT["kagent-runtime<br/>runtime gRPC only"]:::gw
       LLM["llm<br/>actor token required,<br/>llm-guard check, WIF token"]:::gw
-      TOOLS["tools<br/>per-tool allow-lists<br/>exa · polygon · linear<br/>holds after mail (ext_authz)"]:::gw
+      TOOLS["tools<br/>per-tool allow-lists<br/>exa · polygon · charts · linear<br/>holds after mail, charts for two agents (ext_authz)"]:::gw
       GIT["git<br/>to git-broker"]:::gw
       MAILGW["mail<br/>ext_authz, 3 tools"]:::gw
       DELGW["delegate<br/>ext_authz, ask_agent only"]:::gw
@@ -49,6 +49,7 @@ flowchart TB
       GUARD["llm-guard<br/>no server-side tools"]:::conn
       WIF["anthropic-wif<br/>token refresher"]:::conn
       POLY["polygon-mcp (Rust)"]:::conn
+      CHARTS["charts-mcp (Rust)<br/>show_chart, checks only<br/>holds nothing, no egress"]:::conn
       BROKER["git-broker (Go)<br/>person's GitHub token"]:::conn
       MSB["ms-broker + mail-mcp<br/>Agent ID exchange, taint,<br/>confirmations (Rust)"]:::conn
       DMCP["delegate-mcp (Rust)<br/>ask_agent → mail, coder"]:::conn
@@ -84,6 +85,8 @@ flowchart TB
   LLM --> ANT
   TOOLS -- 7 --> EXA
   TOOLS --> POLY --> PG
+  TOOLS -- 18 --> CHARTS
+  TOOLS -. ext_authz .-> MSB
   TOOLS --> LIN
   GIT -- 8 --> BROKER --> GH
   MAILGW --> MSB --> GRAPH
@@ -106,7 +109,7 @@ flowchart TB
 4. kagent wakes the session's sandbox under Agent Substrate: gVisor, the session's durable workspace, no network except its egress grants.
 5. Everything a sandbox sends goes through Substrate's egress, which allows only the agent's granted origins (all inside agentgateway) and adds the session's signed actor token. The sandbox only ever holds placeholders.
 6. Model calls: the `llm` gateway requires the actor token, has `llm-guard` refuse Anthropic's server-side tools, and adds a short-lived Anthropic token that `anthropic-wif` gets by workload identity federation. There is no API key anywhere.
-7. Tools: the `tools` gateway lets through only the allowed tool names for Exa, Polygon (our Rust connector, which holds the Polygon key) and Linear (the gateway holds the key).
+7. Tools: the `tools` gateway lets through only the allowed tool names for Exa, Polygon (our Rust connector, which holds the Polygon key), charts (step 18) and Linear (the gateway holds the key).
 8. Git: the `git` gateway sends clones and pushes to `git-broker`, which works out whose session it is from kagent and uses that person's own GitHub token. Pushes never touch the default branch.
 9. Linking GitHub and "Connect Microsoft 365" (once) go from the app through the `kagent` gateway to the brokers.
 10. Mail: the `mail` gateway asks `ms-broker`, which does the Entra Agent ID exchange (managed identity, then on behalf of the person) and returns a Graph token for that one agent. `mail-mcp` reads only that person's mailbox, read-only. The `mail` agent itself has only its three mail tools (`list_messages`, `get_message`, `search_messages`): it runs on the `claude-noshell` harness, whose Claude Code managed settings refuse any tool call no managed allow rule covers (the only ones are those three tools), deny every built-in tool (the shell, file reads and writes, subagents, skills, the web), load no other MCP server and run no hooks, in an image with no curl, jq or Python. `isolation.sh` checks the tools the live mail session offers the model (`mail_no_shell`).
@@ -117,8 +120,9 @@ flowchart TB
 15. Info and names: the app asks `meter` (`/usage/`, `/conversation-meta/`) and `namer` (`/namer`) through the `kagent` gateway with the person's Entra token. Both ask kagent, with that same token, whether the conversation is the person's. The gateway limits each person (by the token's `oid`): `/usage/` 120 a minute, `/namer` 10, `GET /conversation-meta/` 60, `PUT /conversation-meta/` 30 and `/link/taint/summary` 120, each with a small burst on top. While kagent is down, Info shows no usage yet: `meter` can't check ownership and answers as for an unknown conversation.
 16. Naming: after a conversation's first turns the app sends `namer` the first messages; `namer` asks Haiku for a name of at most six words on its own `llm` route (its own ServiceAccount token, model, `max_tokens` and tools fixed, llm-guard still applied) and gives the name back. It holds no API key and keeps no text. A sandbox can't use that route.
 17. Held-call counts: the Info pane asks `ms-broker` (`GET /link/taint/summary`, through the `kagent` gateway) how many calls waited for the person's Allow in a conversation and how many were allowed or denied. The broker keeps those counts per session, checks that the conversation is the caller's, and keeps them after the held calls are settled.
+18. Charts: `show_chart` on the `tools` gateway goes to `charts-mcp`, which only checks the chart against the v1 schema (at most 8 series and 2,000 points; over a cap is refused, never cut) and answers `shown` or `invalid: ...`. It holds nothing, stores nothing, logs only the chart type and point count, and its namespace has no egress, not even DNS. The route's ext_authz asks `ms-broker`, whose `CHARTS_FROM` lets only `kagent/assistant` and `kagent/coder` through. The app draws the chart from the call's arguments, which kagent keeps in the conversation's history, so a chart is still there when you reopen the conversation. The coder makes the big ones: `delegate-mcp` reads the coder's stored task and adds a `chart:` line (the coder conversation and call ids, never the data) to its answer, the assistant shows it with `{"ref": ...}`, and the app loads it only from one of this conversation's own coder children, with the person's sign-in, and validates it again. Anything else shows "This chart couldn't be loaded".
 
-**In the app:** the sidebar lists conversations (names from `namer`, or the person's own via Rename) with "+ New conversation" at the bottom; Ctrl/⌘-1 to 8 jump to the first eight and Ctrl/⌘-9 to the last. The Info pane (Ctrl/⌘-I, or the ⓘ button) shows usage, activity, held calls, accounts used and what protected the conversation.
+**In the app:** the sidebar lists conversations (names from `namer`, or the person's own via Rename) with "+ New conversation" at the bottom; Ctrl/⌘-1 to 8 jump to the first eight and Ctrl/⌘-9 to the last. The Info pane (Ctrl/⌘-I, or the ⓘ button) shows usage, activity, held calls, accounts used and what protected the conversation. Charts from `show_chart` are drawn natively in the transcript (line, area, bar, candlestick, pie); one the app can't draw shows "This chart couldn't be drawn" with its values in a table.
 
 ## Who can reach what
 
