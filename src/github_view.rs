@@ -48,6 +48,9 @@ impl Fleet {
         if kagent && turn_ended {
             self.name_after_turn(session, cx);
         }
+        if turn_ended {
+            self.info_after_turn(session, cx);
+        }
         if kagent {
             self.watch_m365(&agent, context.as_deref(), turn_ended, cx);
         }

@@ -577,6 +577,79 @@ pub fn rename_session(kagent_url: &str, token: Option<&str>, ctx: &str, name: &s
     mcp_result("rename_session", &text).map(|_| ())
 }
 
+// ---------------------------------------------------------------------------
+// Conversation usage: meter's `GET /usage/{ctx}` through the kagent gateway.
+// ---------------------------------------------------------------------------
+
+/// One model's usage, as meter's `ModelLine` (`connectors/meter/src/lib.rs`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelUsage {
+    pub model: String,
+    pub requests: u64,
+    /// Total input, cache reads and writes included.
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Estimated USD; 0 when `price_known` is false.
+    pub cost_usd: f64,
+    pub price_known: bool,
+}
+
+/// A delegated descendant conversation's usage (meter's `ChildLine`): listed only when kagent
+/// confirmed it's the asking person's.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct ChildUsage {
+    pub agent: String,
+    pub context: String,
+    pub models: Vec<ModelUsage>,
+}
+
+/// What one kagent context used, as meter's `Summary`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub models: Vec<ModelUsage>,
+    pub children: Vec<ChildUsage>,
+    /// The namer's usage for this conversation.
+    pub naming: Option<ModelUsage>,
+    pub total_cost_usd: f64,
+    pub gaps: bool,
+    pub partial: bool,
+    /// Some line has no price: the total is a lower bound.
+    pub unpriced: bool,
+    pub recorded: bool,
+}
+
+/// A kagent context id as it may go into a URL path: `[A-Za-z0-9_-]`, at most 128.
+pub fn is_context_id(ctx: &str) -> bool {
+    !ctx.is_empty() && ctx.len() <= 128 && ctx.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// meter's answer to `/usage/{ctx}`: 404 (no such conversation yet, or not yours) is None, not
+/// an error.
+pub fn parse_usage(status: u16, body: &str) -> anyhow::Result<Option<Usage>> {
+    match status {
+        404 => Ok(None),
+        200..=299 => Ok(Some(serde_json::from_str(body).context("meter's usage isn't the expected JSON")?)),
+        _ => Err(explain_status(ureq::http::StatusCode::from_u16(status).unwrap_or(ureq::http::StatusCode::BAD_GATEWAY), body)),
+    }
+}
+
+/// `GET /usage/{ctx}` from meter: what conversation `ctx` (and the delegated conversations kagent
+/// confirms are yours) used. None: meter has nothing for it (404).
+pub fn usage(kagent_url: &str, token: Option<&str>, ctx: &str) -> anyhow::Result<Option<Usage>> {
+    if !is_context_id(ctx) {
+        return Ok(None);
+    }
+    let url = format!("{}/usage/{ctx}", base_url(kagent_url));
+    let resp = with_auth(naming_agent().get(&url), token).call().with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    parse_usage(status, &resp.into_body().read_to_string().unwrap_or_default())
+}
+
 /// The session's prompts, oldest first (one per turn; replies aren't fetched).
 fn session_prompts(target: &Target, token: Option<&str>, context: &str) -> anyhow::Result<Vec<String>> {
     let body = rpc("ListTasks", json!({"contextId": context, "historyLength": 1, "includeArtifacts": false, "pageSize": 100}));

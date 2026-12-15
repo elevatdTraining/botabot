@@ -22,6 +22,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("alt-down", "Next session"),
             ("alt-up", "Previous session"),
             ("secondary-.", "Interrupt the running turn"),
+            ("secondary-i", "Show or hide the conversation's Info"),
         ],
     ),
     ("Prompt", &[("enter", "Send"), ("shift-enter", "New line")]),

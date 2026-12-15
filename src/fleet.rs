@@ -26,8 +26,10 @@ mod github_view;
 mod m365_view;
 #[path = "naming_view.rs"]
 mod naming_view;
+#[path = "info_view.rs"]
+mod info_view;
 
-actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations]);
+actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo]);
 
 /// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
 macro_rules! secondary {
@@ -45,6 +47,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new(secondary!("/"), ShowShortcuts, None),
+        KeyBinding::new(secondary!("i"), ToggleInfo, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenSettings, cx| crate::settings::open(cx));
@@ -115,6 +118,8 @@ pub struct Fleet {
     rename: Entity<InputState>,
     renaming: bool,
     naming: naming_view::Naming,
+    /// The conversation's Info pane (⌘I).
+    info: info_view::Info,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
 }
@@ -284,6 +289,7 @@ impl Fleet {
             rename,
             renaming: false,
             naming: naming_view::Naming::default(),
+            info: info_view::Info::default(),
             _subs: subs,
             _ticker: ticker,
         };
@@ -471,6 +477,7 @@ impl Fleet {
                         // A different person may have signed in: their account, not the last one's.
                         this.m365 = Default::default();
                         this.naming.reset();
+                        this.info.reset();
                         this.clear_confirmations();
                         this.refresh_m365(cx);
                         this.poll_confirmations(cx);
@@ -489,6 +496,7 @@ impl Fleet {
         self.m365 = Default::default();
         // Names on their way back were asked for by the signed-out person: dropped.
         self.naming.reset();
+        self.info.reset();
         self.clear_confirmations();
         // The agents' questions were the signed-out person's: the next person never sees them.
         for session in self.sessions.clone() {
@@ -1652,6 +1660,11 @@ impl Fleet {
                 let a = session.clone();
                 d.child(button("refresh", "Refresh", Kind::Ghost).on_click(move |_, _, cx| a.update(cx, |s, cx| s.reload_history(cx))))
             })
+            .child(
+                button("info", "ⓘ", Kind::Ghost)
+                    .when(self.info.open, |d| d.bg(theme::selected_bg()))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_info(cx))),
+            )
             .when(!read_only && !renaming, |d| {
                 d.child(
                     button("rename", "Rename", Kind::Ghost)
@@ -2291,6 +2304,7 @@ impl Render for Fleet {
             (false, false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
             _ => self.render_composer(cx).into_any_element(),
         };
+        let info = self.render_info(cx);
         div()
             .key_context("Fleet")
             .track_focus(&self.focus)
@@ -2300,6 +2314,7 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_interrupt))
             .on_action(cx.listener(Self::on_shortcuts))
             .on_action(cx.listener(Self::on_name_conversations))
+            .on_action(cx.listener(Self::on_toggle_info))
             .relative()
             .size_full()
             .flex()
@@ -2308,6 +2323,7 @@ impl Render for Fleet {
             .text_sm()
             .child(self.render_sidebar(cx))
             .child(main)
+            .children(info)
             .when(self.shortcuts_open, |d| d.child(self.render_shortcuts(cx)))
     }
 }

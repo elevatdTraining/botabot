@@ -69,13 +69,62 @@ pub struct Step {
     pub child_agent: Option<String>,
     /// The child's kagent context id, from the tool result's `context_id`.
     pub child: Option<String>,
+    /// What the step did in plain words ([`activity`]), for the conversation's Info: None when
+    /// there's no phrase for it (its title is then the tool's own name).
+    pub activity: Option<&'static str>,
+    /// The agent a delegation (`ask_agent`) went to, as `namespace/name`.
+    pub agent: Option<String>,
+    /// The connected account the step used ([`account`]).
+    pub account: Option<&'static str>,
 }
 
 /// A tool step as the transcript shows it (see [`tool_display`]).
 pub fn tool_entry(id: String, name: &str, input: &Value) -> Entry {
     let (title, summary) = tool_display(name, input);
     let child_agent = coder_handoff(name, input).then(|| "kagent/coder".to_owned());
-    Entry::Tool { id, name: title, summary, result: None, step: Step { child_agent, child: None } }
+    let activity = activity(name, input).or_else(|| legacy_coder(name, input).then_some("Writing code"));
+    let agent = (name.rsplit("__").next() == Some("ask_agent"))
+        .then(|| input.get("agent").and_then(Value::as_str).map(|a| truncate(a.trim(), 80)))
+        .flatten()
+        .filter(|a| !a.is_empty());
+    let step = Step { child_agent, child: None, activity, agent, account: account(name, input) };
+    Entry::Tool { id, name: title, summary, result: None, step }
+}
+
+/// Claude Code's in-process coder (`Agent`, `subagent_type: coder`): old histories only.
+fn legacy_coder(name: &str, input: &Value) -> bool {
+    name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder")
+}
+
+/// The connected account a tool call uses, by name: mail is Microsoft 365, the coder works in
+/// GitHub (only through the git gateway), Linear's tools are Linear. None for anything else.
+pub fn account(name: &str, input: &Value) -> Option<&'static str> {
+    const M365: &str = "Microsoft 365";
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    if tool == "ask_agent" {
+        let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
+        return match agent.rsplit('/').next().unwrap_or(agent) {
+            "mail" | "mail-probe" => Some(M365),
+            "coder" | "coder-worker" => Some("GitHub"),
+            "linear" => Some("Linear"),
+            _ => None,
+        };
+    }
+    if legacy_coder(name, input) {
+        return Some("GitHub");
+    }
+    match tool {
+        "list_messages" | "get_message" | "search_messages" => Some(M365),
+        "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" | "save_issue" | "save_comment" => {
+            Some("Linear")
+        }
+        "Bash" => {
+            let cmd = input.get("command").and_then(Value::as_str).unwrap_or_default().trim_start();
+            let git = cmd.starts_with("git ") || cmd.starts_with("gh ") || cmd.contains("github.com");
+            git.then_some("GitHub")
+        }
+        _ => None,
+    }
 }
 
 /// A coder handoff (`ask_agent` to kagent/coder).
@@ -877,7 +926,7 @@ pub fn tool_display(name: &str, input: &Value) -> (String, String) {
         let title = activity(name, input).unwrap_or("Checking with another agent");
         return (title.to_owned(), task);
     }
-    if name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder") {
+    if legacy_coder(name, input) {
         let task = input.get("description").or_else(|| input.get("prompt")).and_then(Value::as_str).unwrap_or_default();
         return ("Writing code".to_owned(), truncate(task.lines().next().unwrap_or(task), 160));
     }
@@ -997,6 +1046,26 @@ mod tests {
         let mut e = tool_entry("t".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
         settle_tool(&mut e, false, json!({"answer": "x", "context_id": "c"}).to_string());
         assert!(matches!(&e, Entry::Tool { name, step, .. } if name == "Reading your email" && step.child.is_none()));
+    }
+
+    #[test]
+    fn steps_know_their_activity_agent_and_account() {
+        let step = |name: &str, input: Value| match tool_entry("t".into(), name, &input) {
+            Entry::Tool { step, .. } => step,
+            _ => unreachable!(),
+        };
+        let mail = step("delegate__ask_agent", json!({"agent": "kagent/mail", "task": "x"}));
+        assert_eq!((mail.activity, mail.agent.as_deref(), mail.account), (Some("Reading your email"), Some("kagent/mail"), Some("Microsoft 365")));
+        let coder = step("ask_agent", json!({"agent": "kagent/coder", "task": "x"}));
+        assert_eq!((coder.activity, coder.account), (Some("Writing code"), Some("GitHub")));
+        let legacy = step("Agent", json!({"subagent_type": "coder", "description": "x"}));
+        assert_eq!((legacy.activity, legacy.agent, legacy.account), (Some("Writing code"), None, Some("GitHub")));
+        assert_eq!(step("save_issue", json!({})).account, Some("Linear"));
+        assert_eq!(step("mcp__ms__search_messages", json!({})).account, Some("Microsoft 365"));
+        assert_eq!(step("Bash", json!({"command": "git push origin main"})).account, Some("GitHub"));
+        assert_eq!(step("Bash", json!({"command": "ls"})).account, None);
+        let unknown = step("some_new_tool", json!({}));
+        assert_eq!((unknown.activity, unknown.agent, unknown.account), (None, None, None));
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod catchup;
 mod commands;
 mod fleet;
 mod history;
+mod info;
 mod naming;
 mod server;
 mod session;

@@ -308,6 +308,49 @@ pub fn pending(kagent_url: &str) -> anyhow::Result<Vec<Pending>> {
     Ok(parse_pending(&serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
+/// One conversation's calls held for the person's OK, as ms-broker's
+/// `GET /link/taint/summary` gives them. Shown as given: `held` may exceed the others' sum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct HeldCounts {
+    pub held: u64,
+    pub allowed: u64,
+    pub denied: u64,
+    pub pending: u64,
+    /// The conversation read something that taints it (mail).
+    pub tainted: bool,
+}
+
+/// The broker's answer to `/link/taint/summary`: 404 (not yours, or nothing known) is None.
+pub fn parse_held(status: u16, body: &str) -> anyhow::Result<Option<HeldCounts>> {
+    match status {
+        404 => Ok(None),
+        200..=299 => Ok(Some(serde_json::from_str(body).context("the broker's summary isn't the expected JSON")?)),
+        _ => Err(explain_status(ureq::http::StatusCode::from_u16(status).unwrap_or(ureq::http::StatusCode::BAD_GATEWAY), body)),
+    }
+}
+
+/// `GET /link/taint/summary?context={ctx}`: conversation `ctx`'s own held-call counts (a
+/// delegated child's are its own; the caller sums them).
+pub fn held_summary(kagent_url: &str, token: Option<&str>, ctx: &str) -> anyhow::Result<Option<HeldCounts>> {
+    if !super::kagent::is_context_id(ctx) {
+        return Ok(None);
+    }
+    let url = format!("{}/link/taint/summary?context={ctx}", base_url(kagent_url));
+    let resp = with_auth(info_agent().get(&url), token).call().with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    parse_held(status, &resp.into_body().read_to_string().unwrap_or_default())
+}
+
+/// The Info pane's calls are small: a stuck gateway mustn't hold its thread long.
+fn info_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
 /// Allow or deny one card: a held step, or every call of a batch. True when the assistant's
 /// request_approval call was waiting and got the answer (the broker says so for batches).
 pub fn answer(kagent_url: &str, card: &Card, allow: bool) -> anyhow::Result<bool> {
