@@ -1,0 +1,111 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "mcp__exa__web_search_exa",
+      "mcp__exa__web_fetch_exa",
+      "mcp__polygon__polygon_daily_bars",
+      "mcp__polygon__polygon_previous_close",
+      "mcp__polygon__polygon_ticker_details",
+      "mcp__polygon__polygon_ticker_news",
+      "mcp__linear__save_issue",
+      "mcp__linear__save_comment",
+      "mcp__linear__get_issue",
+      "mcp__linear__list_issues",
+      "mcp__linear__list_teams",
+      "mcp__linear__list_issue_statuses",
+      "mcp__linear__list_issue_labels",
+      "mcp__linear__list_projects",
+      "mcp__linear__list_users",
+      "mcp__linear__list_comments",
+      "mcp__delegate__ask_agent",
+      "mcp__delegate__request_approval",
+      "AskUserQuestion"
+    ],
+    "deny": [
+      "Agent",
+      "Task",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
+      "TaskOutput",
+      "TaskStop",
+      "TeamCreate",
+      "TeamDelete",
+      "SendMessage",
+      "ListAgents",
+      "Skill",
+      "Workflow",
+      "Bash",
+      "BashOutput",
+      "KillShell",
+      "KillBash",
+      "Monitor",
+      "PowerShell",
+      "REPL",
+      "Sleep",
+      "Read",
+      "Glob",
+      "Grep",
+      "LSP",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit",
+      "NotebookRead",
+      "EnterWorktree",
+      "ExitWorktree",
+      "EnterPlanMode",
+      "ExitPlanMode",
+      "TodoWrite",
+      "ToolSearch",
+      "WebSearch",
+      "WebFetch",
+      "WebBrowser",
+      "Artifact",
+      "DesignSync",
+      "ReportFindings",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "ScheduleWakeup",
+      "RemoteTrigger",
+      "PushNotification",
+      "SendUserFile",
+      "ListMcpResourcesTool",
+      "ReadMcpResourceTool",
+      "ReadMcpResourceDirTool",
+      "ListMcpResources",
+      "ReadMcpResource",
+      "SlashCommand"
+    ]
+  },
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    {
+      "serverName": "exa"
+    },
+    {
+      "serverName": "polygon"
+    },
+    {
+      "serverName": "linear"
+    },
+    {
+      "serverName": "delegate"
+    },
+    {
+      "serverName": "kagent_hitl"
+    }
+  ],
+  "allowedHttpHookUrls": [
+    "http://127.0.0.1:*"
+  ],
+  "httpHookAllowedEnvVars": [],
+  "env": {
+    "MCP_TOOL_TIMEOUT": "330000"
+  }
+}

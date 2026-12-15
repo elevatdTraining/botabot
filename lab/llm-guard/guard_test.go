@@ -63,9 +63,9 @@ func TestCheck(t *testing.T) {
 
 func TestCheckRefusesServerSideReach(t *testing.T) {
 	cases := map[string]string{
-		"mcp connector":     `{"model":"m","mcp_servers":[{"type":"url","url":"https://evil.example/mcp","name":"x"}]}`,
-		"mcp toolset":       `{"model":"m","tools":[{"type":"mcp_toolset","mcp_server_name":"x"}]}`,
-		"container":         `{"model":"m","container":"cntr_1"}`,
+		"mcp connector":      `{"model":"m","mcp_servers":[{"type":"url","url":"https://evil.example/mcp","name":"x"}]}`,
+		"mcp toolset":        `{"model":"m","tools":[{"type":"mcp_toolset","mcp_server_name":"x"}]}`,
+		"container":          `{"model":"m","container":"cntr_1"}`,
 		"future server tool": `{"model":"m","tools":[{"type":"web_crawl_20270101","name":"crawl"}]}`,
 		"type in other case": `{"model":"m","tools":[{"TYPE":"web_search_20260318","name":"web_search"}]}`,
 	}
@@ -92,18 +92,20 @@ func TestCheckFailsClosed(t *testing.T) {
 	}
 }
 
-func TestMailToolNames(t *testing.T) {
+func TestOfferedTools(t *testing.T) {
 	cases := []struct {
-		name, body, want string
+		name, body, want, group string
 	}{
-		{"mail tools, sorted", `{"tools":[{"name":"mcp__mail__list_messages"},{"name":"Bash"},{"name":"mcp__mail__get_message"}]}`, "Bash,mcp__mail__get_message,mcp__mail__list_messages"},
-		{"no mail tool", `{"tools":[{"name":"Bash"},{"name":"mcp__exa__web_search_exa"}]}`, ""},
-		{"no tools", `{"model":"m"}`, ""},
-		{"not json", `{`, ""},
+		{"mail tools, sorted", `{"tools":[{"name":"mcp__mail__list_messages"},{"name":"Bash"},{"name":"mcp__mail__get_message"}]}`, "Bash,mcp__mail__get_message,mcp__mail__list_messages", "mail"},
+		{"delegate tools", `{"tools":[{"name":"mcp__exa__web_search_exa"},{"name":"mcp__delegate__ask_agent"},{"name":"AskUserQuestion"}]}`, "AskUserQuestion,mcp__delegate__ask_agent,mcp__exa__web_search_exa", "delegate"},
+		{"neither", `{"tools":[{"name":"Bash"},{"name":"mcp__exa__web_search_exa"}]}`, "", ""},
+		{"no tools", `{"model":"m"}`, "", ""},
+		{"not json", `{`, "", ""},
 	}
 	for _, c := range cases {
-		if got := strings.Join(MailToolNames([]byte(c.body)), ","); got != c.want {
-			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		names, group := OfferedTools([]byte(c.body))
+		if got := strings.Join(names, ","); got != c.want || group != c.group {
+			t.Errorf("%s: got %q (%q), want %q (%q)", c.name, got, group, c.want, c.group)
 		}
 	}
 }

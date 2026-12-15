@@ -97,28 +97,38 @@ func Check(path, contentEncoding string, body []byte) (int, string) {
 	return 200, ""
 }
 
-// MailToolNames returns every tool name a request offers the model, sorted, when it offers one of
-// the mail tools (mcp__mail__…); otherwise nil. Only the mail agents (kagent/mail, kagent/mail-probe)
-// have those, so the log line it feeds shows exactly which tools a live mail session exposed
-// (lab/isolation.sh, mail_no_shell). Names only: never a description, schema or message.
-func MailToolNames(body []byte) []string {
+// OfferedToolGroups names the agents whose offered tool lists are logged, by a tool-name prefix
+// only they have: the mail tools (kagent/mail, kagent/mail-probe) and the delegate tools
+// (kagent/assistant, kagent/probe, kagent/delegate-probe). lab/isolation.sh reads the lines
+// (mail_no_shell, assistant_no_shell) to see exactly which tools a live session exposed.
+var OfferedToolGroups = []struct{ Group, Prefix string }{
+	{"mail", "mcp__mail__"},
+	{"delegate", "mcp__delegate__"},
+}
+
+// OfferedTools returns every tool name a request offers the model, sorted, and the first group
+// in OfferedToolGroups one of them belongs to; nil and "" when none does. Names only: never a
+// description, schema or message.
+func OfferedTools(body []byte) ([]string, string) {
 	var req struct {
 		Tools []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
 	}
 	if json.Unmarshal(body, &req) != nil {
-		return nil
+		return nil, ""
 	}
 	names := make([]string, 0, len(req.Tools))
-	mail := false
 	for _, t := range req.Tools {
 		names = append(names, t.Name)
-		mail = mail || strings.HasPrefix(t.Name, "mcp__mail__")
 	}
-	if !mail {
-		return nil
+	for _, g := range OfferedToolGroups {
+		for _, n := range names {
+			if strings.HasPrefix(n, g.Prefix) {
+				sort.Strings(names)
+				return names, g.Group
+			}
+		}
 	}
-	sort.Strings(names)
-	return names
+	return nil, ""
 }

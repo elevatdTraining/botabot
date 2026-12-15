@@ -29,8 +29,8 @@ func handler() http.Handler {
 		}
 		if status == http.StatusOK {
 			if r.URL.Path == "/v1/messages" {
-				if names := MailToolNames(body); names != nil {
-					slog.Info("mail tools offered", "tools", strings.Join(names, ","), "client", r.Header.Get("X-Forwarded-For"))
+				if names, group := OfferedTools(body); names != nil {
+					slog.Info(group+" tools offered", "tools", strings.Join(names, ","), "client", r.Header.Get("X-Forwarded-For"))
 				}
 			}
 			w.WriteHeader(http.StatusOK)

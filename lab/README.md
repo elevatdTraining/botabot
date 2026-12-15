@@ -30,7 +30,7 @@ Botabot ──(Entra sign-in)──► botabot-lab:8083 ── kagent gateway (t
 | `lab/cluster/` | Everything applied on top, with its own README (read it in order) |
 | `lab/isolation.sh` | The isolation proof, run inside a live sandbox, including delegation and confirmations (`MAIL_REQUIRE_LINK=1` once connected). See `docs/wiki/Isolation.md`. |
 | `lab/tailscale-operator.sh` | The Tailscale Kubernetes operator |
-| `lab/harness/`, `lab/harness-noshell/`, `lab/llm-guard/`, `lab/git-broker/` | Images the cluster builds: the locked Claude Code runtime, the same with no built-in tools, so no shell or file access (for `mail`), the model-request guard, the git broker |
+| `lab/harness/`, `lab/harness-noshell/`, `lab/harness-assistant/`, `lab/llm-guard/`, `lab/git-broker/` | Images the cluster builds: the locked Claude Code runtime, the same with no built-in tools, so no shell or file access (for `mail`), the same allowing the assistant's MCP tools and AskUserQuestion (for `assistant`), the model-request guard, the git broker |
 | `connectors/polygon/` | The Polygon MCP server (Rust) |
 | `connectors/ms-broker/`, `connectors/mail/`, `connectors/delegate/` | The Microsoft 365 broker (Agent ID exchange, link, taint, confirmations), the mail connector, and `delegate-mcp` (`ask_agent`) (Rust) |
 | `infra/tailnet/` | Tailnet policy, tags, OAuth clients and Services (OpenTofu) |

@@ -1,6 +1,6 @@
 # Architecture
 
-**As of 2026-12-14.** The whole system, from the Botabot app on your Mac to the agents' sandboxes, the gateways they must go through, the connectors behind those gateways, and the outside services. A PDF of this page is in `docs/wiki/Architecture.pdf`. Dashed boxes are designed but not built yet (nothing is dashed now).
+**As of 2026-12-15.** The whole system, from the Botabot app on your Mac to the agents' sandboxes, the gateways they must go through, the connectors behind those gateways, and the outside services. A PDF of this page as of 2026-12-14 (before the assistant lost its shell) is in `docs/wiki/Architecture.pdf`. Dashed boxes are designed but not built yet (nothing is dashed now).
 
 ```mermaid
 flowchart TB
@@ -27,8 +27,8 @@ flowchart TB
     subgraph KAGENT["kagent + Agent Substrate"]
       CTL["kagent controller<br/>agents, sessions,<br/>schedules, A2A"]:::ctl
       subgraph SBX["gVisor sandboxes, one per session<br/>no internet, no credentials; arrows 4 and 5 apply to each"]
-        ASSIST["assistant<br/>+ coder-worker subagent"]:::sbx
-        CODER["coder"]:::sbx
+        ASSIST["assistant<br/>no shell: MCP tools +<br/>AskUserQuestion"]:::sbx
+        CODER["coder<br/>shell, workspace"]:::sbx
         K8S["k8s-helper"]:::sbx
         PROBE["probe<br/>(isolation proof)"]:::sbx
         MAILAG["mail agent<br/>mail tools only"]:::sbx
@@ -51,7 +51,7 @@ flowchart TB
       POLY["polygon-mcp (Rust)"]:::conn
       BROKER["git-broker (Go)<br/>person's GitHub token"]:::conn
       MSB["ms-broker + mail-mcp<br/>Agent ID exchange, taint,<br/>confirmations (Rust)"]:::conn
-      DMCP["delegate-mcp (Rust)<br/>ask_agent"]:::conn
+      DMCP["delegate-mcp (Rust)<br/>ask_agent → mail, coder"]:::conn
     end
   end
 
@@ -76,6 +76,7 @@ flowchart TB
   EGRESS --> GIT
   EGRESS --> MAILGW
   EGRESS --> DELGW --> DMCP
+  DMCP -- 11 --> KGW
   LLM -- 6 --> GUARD
   WIF -. token .-> LLM
   LLM --> ANT
@@ -99,9 +100,9 @@ flowchart TB
 8. Git: the `git` gateway sends clones and pushes to `git-broker`, which works out whose session it is from kagent and uses that person's own GitHub token. Pushes never touch the default branch.
 9. Linking GitHub and "Connect Microsoft 365" (once) go from the app through the `kagent` gateway to the brokers.
 10. Mail: the `mail` gateway asks `ms-broker`, which does the Entra Agent ID exchange (managed identity, then on behalf of the person) and returns a Graph token for that one agent. `mail-mcp` reads only that person's mailbox, read-only. The `mail` agent itself has only its three mail tools (`list_messages`, `get_message`, `search_messages`): it runs on the `claude-noshell` harness, whose Claude Code managed settings refuse any tool call no managed allow rule covers (the only ones are those three tools), deny every built-in tool (the shell, file reads and writes, subagents, skills, the web), load no other MCP server and run no hooks, in an image with no curl, jq or Python. `isolation.sh` checks the tools the live mail session offers the model (`mail_no_shell`).
-11. Delegation: the assistant (or `probe`) calls `ask_agent` on the `delegate` gateway; the broker allows only those two callers; `delegate-mcp` asks `kagent/mail` through the `kagent` gateway as the same person, caps and strips links from the answer, and taints the conversation.
+11. Delegation: the assistant has no shell. It runs on the `claude-assistant` harness (Claude Code managed settings: only its MCP tools, Exa, Polygon, Linear and delegate, plus `AskUserQuestion` are allowed; every other built-in tool is denied and never offered; HTTP hooks only to loopback, which is kagent's own hook for parking a question), so code, scripts, queries, data files, analysis and git go to `kagent/coder`, the only agent with a shell besides the isolation probes. The assistant (or `probe`) calls `ask_agent` on the `delegate` gateway; the broker allows only those two callers, and the targets are `kagent/mail` and `kagent/coder` (a delegate can't delegate further). `delegate-mcp` asks the target through the `kagent` gateway as the same person, with the caller's Agent ID token. Mail's answers are cut to 6000 characters with links removed, and taint the conversation. The coder's answers get 12000 characters with links kept while the conversation hasn't seen mail; once it has, the strict rules apply and the coder's own conversation is tainted too, so what it does outbound needs the person's Allow. `delegate-mcp` keeps one child conversation per (caller, conversation, target), in ConfigMaps in its namespace (ids only), so the coder's workspace carries across asks and restarts. The app shows the step as "Writing code" and links "Open the coder's work" (the child conversation, read-only).
 12. Confirmations (D1): in a conversation tainted by mail, `web_search_exa`, `web_fetch_exa`, Linear's `save_issue` and `save_comment`, and git pushes and pull requests (body included) pass only with the person's Allow in the app, for exactly the call they were shown. A call with hidden characters, or too long to show whole, can only be denied; a request body the broker can't read whole (empty, or cut at the gateway's 1 MiB) is refused. Only the person's own sign-in (the Botabot app, or Azure CLI for the lab scripts) can Allow: an agent's token for the same person can't. The `tools` ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up.
-13. Asking first (D2): the assistant calls `request_approval` on the `delegate` gateway with every outbound call it plans; the app shows them as one card, and Allow approves exactly those calls, once each. The tool call waits up to 120 s for the answer (the assistant's MCP client allows a tool call 330 s, set in the `claude-locked` harness).
+13. Asking first (D2): the assistant calls `request_approval` on the `delegate` gateway with every outbound call it plans; the app shows them as one card, and Allow approves exactly those calls, once each. The tool call waits up to 120 s for the answer (the assistant's MCP client allows a tool call 330 s, set in the `claude-assistant` harness).
 
 ## Who can reach what
 

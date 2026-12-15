@@ -25,7 +25,8 @@ spec:
     # Claude Code appends /v1/messages itself.
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
 ---
-# The coder's instructions, shared by both templates below so they can't drift apart.
+# The coder's instructions. The assistant (no shell) hands it code, scripts, queries, data and git
+# through ask_agent (delegate.yaml); people can also talk to it directly (Claude Code mode).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -48,6 +49,10 @@ data:
     the get_/list_ reads) when you have them. Everything you create is recorded as the person you're
     helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
+    Often the assistant asks you on the person's behalf (the task arrives as a message): do the
+    work, then answer with a short report it can pass on: what you did, what you ran and what
+    happened, and where the results are (paths under /data/workspace, branch or pull request
+    links). Your workspace stays for the assistant's next ask in the same conversation.
 
     GitHub: you work as the person you're helping, never as yourself. You reach GitHub only
     through the git gateway, which allows the elevatdTraining and BubbleTimeCapsule
@@ -71,7 +76,9 @@ data:
     If git or the gateway says GitHub isn't linked, stop and tell the person: Botabot will ask
     them to link GitHub, and they'll ask you to try again. Never look for another way in.
 ---
-# The standalone coding agent (Claude Code mode): the person works with it directly.
+# The coding agent: the assistant's delegate for code and data work (one conversation per
+# assistant conversation, so its workspace carries across asks), and in Claude Code mode the
+# person works with it directly.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
@@ -106,19 +113,6 @@ spec:
           kind: RemoteMCPServer
           name: linear
         tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
----
-# The same coder as the assistant's subagent (assistant.yaml). kagent's Claude runtime doesn't let
-# a subagent have MCP tools of its own yet, so this one has none; the assistant searches for it.
-apiVersion: api.kagent.dev/v1alpha3
-kind: AgentTemplate
-metadata:
-  name: coder-worker
-  namespace: kagent
-spec:
-  description: Writes, runs and fixes code; the assistant's subagent.
-  modelConfig:
-    name: claude-coder
-  systemPromptFrom: {name: coder-prompt, key: prompt.md}
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

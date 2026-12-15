@@ -1,0 +1,29 @@
+# The everyday assistant's Claude Code harness: kagent's own Claude runtime, nothing added, plus
+# managed settings (lab/harness-assistant/) that leave it no shell and no other built-in tool:
+# only its MCP tools (Exa, Polygon, Linear, delegate) and AskUserQuestion are allowed, every other
+# call is refused without asking (dontAsk, bypass off), every built-in tool is denied by name and so
+# never offered to the model, only its MCP servers load, HTTP hooks may only reach loopback (kagent's
+# own, which park AskUserQuestion for the app's question card), and an MCP tool call may run 330 s.
+# Code, scripts, queries, data and git go to kagent/coder through ask_agent (delegate.yaml).
+#
+# Used by `assistant` (assistant.yaml). The isolation proof's assistant_no_shell check reads this
+# image's managed settings, the tools a live assistant session offered the model, and the image
+# atelet ran for it (lab/isolation.sh). Same Substrate placement and snapshots as `claude-default`.
+#
+# Image: built on the VM and pushed to the lab registry on the kind network (see claude-noshell.yaml):
+#   docker build -t localhost:5001/botabot/claude-assistant:0.2 lab/harness-assistant
+#   docker push localhost:5001/botabot/claude-assistant:0.2   # prints the digest to use below
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: claude-assistant
+  namespace: kagent
+spec:
+  claude: {}
+  workload:
+    image: 172.18.0.250:5000/botabot/claude-assistant@sha256:94aeea5e9ea77d65f9acc544649393d8592c5405d15919aca497e7689c8826e7
+  substrate:
+    snapshotPolicy:
+      location: s3://ate-snapshots/kagent/
+    workerPoolRef:
+      name: kagent-default
