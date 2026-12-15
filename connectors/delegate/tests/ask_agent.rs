@@ -120,10 +120,13 @@ struct Broker {
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     status: StatusCode,
     approvals: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
+    /// A scripted `{"hang": true}` reply never answers; this counts the ones dropped (the
+    /// client closed the request).
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn fake_broker(status: StatusCode) -> (String, Broker) {
-    let broker = Broker { seen: Arc::default(), status, approvals: Arc::default() };
+    let broker = Broker { seen: Arc::default(), status, approvals: Arc::default(), dropped: Arc::default() };
     async fn taint(State(b): State<Broker>, req: Request) -> Response {
         let path = req.uri().path().to_string();
         let full = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
@@ -132,6 +135,16 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
         if path.starts_with("/approval") {
             b.seen.lock().unwrap().push((full, body));
             let (status, reply) = b.approvals.lock().unwrap().pop_front().expect("a scripted approval reply");
+            if reply == json!({"hang": true}) {
+                struct OnDrop(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for OnDrop {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = OnDrop(b.dropped.clone());
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             return (status, axum::Json(reply)).into_response();
         }
         b.seen.lock().unwrap().push((path, body));
@@ -609,4 +622,37 @@ async fn request_approval_waits_for_the_answer() {
         "{lines:?}"
     );
     assert!(!lines.iter().any(|l| l.contains("vendor pricing")), "arguments reached the log");
+}
+
+#[tokio::test]
+async fn request_approval_stops_waiting_when_the_client_cancels() {
+    let e = env().await;
+    e.approvals(&[(StatusCode::OK, json!({"id": "b9"})), (StatusCode::OK, json!({"hang": true}))]);
+    let sid = session(&e.url, ASSISTANT).await;
+    let body = json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"request_approval","arguments":{"calls":planned(),"reason":"r"}}});
+    let call = {
+        let (url, sid) = (e.url.clone(), sid.clone());
+        tokio::spawn(async move { mcp(&url, Some(&sid), ASSISTANT, &body.to_string()).await })
+    };
+    // Wait for the long-poll to start, then cancel the request as an MCP client does on timeout.
+    for _ in 0..100 {
+        if e.taints().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(e.taints().len(), 2, "the long-poll never started");
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":41,"reason":"timeout"}});
+    mcp(&e.url, Some(&sid), ASSISTANT, &cancel.to_string()).await;
+    let mut dropped = 0;
+    for _ in 0..100 {
+        dropped = e.broker.dropped.load(std::sync::atomic::Ordering::SeqCst);
+        if dropped == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(dropped, 1, "the broker's long-poll was not dropped");
+    call.abort();
 }

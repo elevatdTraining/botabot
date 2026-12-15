@@ -9,6 +9,7 @@ use connector_core::mcp::text_result;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Extensions, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::json;
 
@@ -49,9 +50,23 @@ impl DelegateServer {
     #[tool(
         description = "Ask the person, up front, to allow the outbound calls you plan (web_search_exa, web_fetch_exa, save_issue, save_comment) in a conversation that has read their mail. List every call you plan, each with the exact arguments you will send, and a short reason. Waits up to two minutes for their answer. status allowed: make exactly those calls with exactly those arguments, once each. denied: don't make them. waiting: they haven't answered; don't make them, tell them you're waiting for their answer in Botabot. not_needed: no approval needed here; go ahead."
     )]
-    async fn request_approval(&self, Parameters(a): Parameters<ApprovalArgs>, ext: Extensions) -> CallToolResult {
+    async fn request_approval(
+        &self,
+        Parameters(a): Parameters<ApprovalArgs>,
+        ext: Extensions,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let caller = caller_from_headers(ext.get::<http::request::Parts>().map(|p| &p.headers));
-        text_result(&self.delegate.request_approval(caller, a).await)
+        // If the client gives up (notifications/cancelled, or its stream closes), stop waiting:
+        // dropping the broker's long-poll tells the broker nobody is waiting any more, so the
+        // person's answer is followed by the app's message instead.
+        tokio::select! {
+            v = self.delegate.request_approval(caller, a) => text_result(&v),
+            () = ctx.ct.cancelled() => {
+                log::info!("audit request_approval outcome=client-gone");
+                text_result(&serde_json::json!({"error": "cancelled"}))
+            }
+        }
     }
 }
 
