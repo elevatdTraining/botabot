@@ -105,6 +105,10 @@ pub struct SessionConfig {
     /// conversation of its own (and every session saved before conversations existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Shown, never driven: another agent's conversation opened from a step's link (the coder's
+    /// work for the assistant). Its transcript is loaded; nothing is sent to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Commands from the UI to a running session.

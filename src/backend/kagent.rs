@@ -1221,11 +1221,58 @@ mod tests {
                 }
             }
         }
+        // Every step, as kagent recorded it (not as the model retells it), one line each, for
+        // scripts (lab/isolation.sh): TOOLCALL <name> <args JSON>, TOOLRESULT <name> <text>.
+        for part in task_steps(&task) {
+            println!("{part}");
+        }
         // The whole reply in one piece, for scripts (lab/isolation.sh).
         println!("REPLY-BEGIN\n{all}\nREPLY-END");
     }
 
-    /// The assistant hands a coding task to its coder subagent and reports the result.
+    /// A finished task's tool steps from its history and artifacts, one line each.
+    fn task_steps(task: &Value) -> Vec<String> {
+        let mut parts: Vec<&Value> = Vec::new();
+        for m in task.get("history").and_then(Value::as_array).into_iter().flatten() {
+            parts.extend(m.get("parts").and_then(Value::as_array).into_iter().flatten());
+        }
+        for a in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
+            parts.extend(a.get("parts").and_then(Value::as_array).into_iter().flatten());
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in parts {
+            let Some(name) = p.pointer("/data/name").and_then(Value::as_str) else { continue };
+            let line = match p.pointer("/data/response") {
+                Some(r) => {
+                    let text = match (r.get("result"), r.get("content")) {
+                        (Some(Value::String(t)), _) => t.clone(),
+                        (Some(c @ Value::Array(_)), _) | (_, Some(c @ Value::Array(_))) => super::super::stream_json::content_text(c),
+                        _ => r.to_string(),
+                    };
+                    format!("TOOLRESULT {name} {}", text.replace(['\n', '\r'], " "))
+                }
+                None => format!("TOOLCALL {name} {}", p.pointer("/data/args").cloned().unwrap_or(Value::Null)),
+            };
+            if seen.insert(line.clone()) {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn task_steps_lists_calls_and_results() {
+        let task = json!({"history": [{"parts": [{"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/coder"}}}]}],
+            "artifacts": [{"parts": [{"text": "hi"}, {"data": {"id": "1", "name": "delegate__ask_agent", "response": {"content": [{"type": "text", "text": "{\"a\":1}\nx"}]}}},
+                {"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/coder"}}}]}]});
+        assert_eq!(task_steps(&task), vec![
+            r#"TOOLCALL delegate__ask_agent {"agent":"kagent/coder"}"#.to_owned(),
+            r#"TOOLRESULT delegate__ask_agent {"a":1} x"#.to_owned(),
+        ]);
+    }
+
+    /// The assistant hands a coding task to the coder agent (ask_agent) and reports the result.
     /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=kagent/assistant cargo test -- --ignored live_assistant_hands_off --nocapture`
     #[test]
     #[ignore]
@@ -1246,8 +1293,8 @@ mod tests {
         let mut text = String::new();
         for a in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
             for p in a.get("parts").and_then(Value::as_array).into_iter().flatten() {
-                if p.pointer("/data/name").and_then(Value::as_str) == Some("Agent")
-                    && p.pointer("/data/args/subagent_type").and_then(Value::as_str) == Some("coder")
+                if p.pointer("/data/name").and_then(Value::as_str).is_some_and(|n| n.ends_with("ask_agent"))
+                    && p.pointer("/data/args/agent").and_then(Value::as_str) == Some("kagent/coder")
                 {
                     handed_off = true;
                 }
@@ -1257,7 +1304,7 @@ mod tests {
             }
         }
         println!("REPLY {text}");
-        assert!(handed_off, "the assistant didn't hand the task to the coder");
+        assert!(handed_off, "the assistant didn't ask kagent/coder");
         assert!(text.contains("42"), "reply without the answer: {text}");
     }
 

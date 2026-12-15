@@ -44,9 +44,11 @@ pub enum Entry {
     Assistant(String),
     Tool {
         id: String,
+        /// The step's title: what it's doing while it runs, what it did once settled.
         name: String,
         summary: String,
         result: Option<(bool, String)>,
+        step: Step,
     },
     /// The agent's question (or a tool call it wants approved), answered right here.
     Question(QuestionCard),
@@ -57,6 +59,58 @@ pub enum Entry {
         cost_usd: Option<f64>,
         duration_ms: Option<u64>,
     },
+}
+
+/// What a delegation step knows beyond its title: the agent it handed work to whose conversation
+/// the person can open, and that conversation's id once the answer names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// `kagent/coder` for a handoff to the coder.
+    pub child_agent: Option<String>,
+    /// The child's kagent context id, from the tool result's `context_id`.
+    pub child: Option<String>,
+}
+
+/// A tool step as the transcript shows it (see [`tool_display`]).
+pub fn tool_entry(id: String, name: &str, input: &Value) -> Entry {
+    let (title, summary) = tool_display(name, input);
+    let child_agent = coder_handoff(name, input).then(|| "kagent/coder".to_owned());
+    Entry::Tool { id, name: title, summary, result: None, step: Step { child_agent, child: None } }
+}
+
+/// A coder handoff (`ask_agent` to kagent/coder).
+fn coder_handoff(name: &str, input: &Value) -> bool {
+    name.rsplit("__").next() == Some("ask_agent") && input.get("agent").and_then(Value::as_str) == Some("kagent/coder")
+}
+
+/// Settles a tool step with its result. A coder handoff's title says what really happened (the
+/// app sees nothing of the coder's own progress mid-call, so "Writing code" is all it claims while
+/// it runs), and the result's `context_id` (delegate-mcp's JSON, never prose) links the coder's
+/// conversation.
+pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
+    let Entry::Tool { name, result, step, .. } = entry else { return };
+    if step.child_agent.is_some() {
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let err = v.get("error").and_then(Value::as_str);
+        *name = if is_error || v.is_null() {
+            "Couldn't finish the code"
+        } else if err.is_some_and(|e| e.contains("still working")) {
+            "The coder is still working"
+        } else if err.is_some() {
+            "Couldn't finish the code"
+        } else if v.get("needs_input").and_then(Value::as_bool) == Some(true) {
+            "The coder has a question"
+        } else {
+            "Wrote code"
+        }
+        .to_owned();
+        step.child = v
+            .get("context_id")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty() && c.len() <= 128 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+            .map(str::to_owned);
+    }
+    *result = Some((is_error, text));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +279,14 @@ impl Session {
         }
     }
 
+    /// Loads the transcript afresh (a read-only conversation's Refresh).
+    pub fn reload_history(&mut self, cx: &mut Context<Self>) {
+        self.transcript.clear();
+        self.times.clear();
+        self.load_history(cx);
+        cx.notify();
+    }
+
     /// Replay a resumable session's earlier transcript: Claude Code's from its session file on
     /// disk, kagent's from the controller (which keeps every session's turns).
     pub fn load_history(&mut self, cx: &mut Context<Self>) {
@@ -278,8 +340,9 @@ impl Session {
         self.commands.is_some()
     }
 
+    /// Connects the backend. Never for a read-only conversation: nothing is ever sent to it.
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.config.read_only {
             return;
         }
         match backend::spawn(&self.config) {
@@ -573,17 +636,11 @@ impl Session {
                 }
                 _ => self.push(Entry::Assistant(text), cx),
             },
-            SessionEvent::ToolUse { id, name, input } => {
-                let (name, summary) = tool_display(&name, &input);
-                self.push(Entry::Tool { id, name, summary, result: None }, cx);
-            }
+            SessionEvent::ToolUse { id, name, input } => self.push(tool_entry(id, &name, &input), cx),
             SessionEvent::ToolResult { id, is_error, text } => {
-                let slot = self.transcript.iter_mut().rev().find_map(|e| match e {
-                    Entry::Tool { id: tid, result, .. } if *tid == id => Some(result),
-                    _ => None,
-                });
+                let slot = self.transcript.iter_mut().rev().find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id));
                 match slot {
-                    Some(result) => *result = Some((is_error, text)),
+                    Some(entry) => settle_tool(entry, is_error, text),
                     None if is_error => {
                         self.transcript.push(Entry::Error(text));
                         self.times.push(SystemTime::now());
@@ -764,7 +821,7 @@ pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
         let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
         return Some(match agent.rsplit('/').next().unwrap_or(agent) {
             "mail" | "mail-probe" => "Reading your email",
-            "coder" | "coder-worker" => "Working on code",
+            "coder" | "coder-worker" => "Writing code",
             "linear" => "Checking Linear",
             _ => "Checking with another agent",
         });
@@ -867,6 +924,47 @@ mod tests {
         let other = json!({"agent": "kagent/k8s", "task": "list pods"});
         assert_eq!(tool_display("ask_agent", &other).0, "Checking with another agent");
         assert_eq!(tool_label("Bash", &json!({"command": "ls"})), None);
+    }
+
+    /// A handoff to the coder reads "Writing code" while it runs and settles on what really
+    /// happened; its answer's context id becomes the link to the coder's own conversation.
+    #[test]
+    fn coder_step_settles_with_a_link() {
+        let input = json!({"agent": "kagent/coder", "task": "Write hello.sh\nand run it"});
+        let mut e = tool_entry("t1".into(), "delegate__ask_agent", &input);
+        let Entry::Tool { name, summary, step, .. } = &e else { panic!() };
+        assert_eq!((name.as_str(), summary.as_str()), ("Writing code", "Write hello.sh"));
+        assert_eq!(step.child_agent.as_deref(), Some("kagent/coder"));
+        let answer = json!({"agent": "kagent/coder", "answer": "done", "context_id": "01a2-ctx", "note": "x"}).to_string();
+        settle_tool(&mut e, false, answer.clone());
+        let Entry::Tool { name, result, step, .. } = &e else { panic!() };
+        assert_eq!(name, "Wrote code");
+        assert_eq!(result.as_ref().map(|r| r.1.as_str()), Some(answer.as_str()));
+        assert_eq!(step.child.as_deref(), Some("01a2-ctx"));
+
+        // Still running at the timeout: the link still opens its conversation.
+        let mut e = tool_entry("t2".into(), "ask_agent", &input);
+        settle_tool(&mut e, false, json!({"error": "coder is still working; open its conversation (c-9)", "agent": "kagent/coder", "context_id": "c-9"}).to_string());
+        let Entry::Tool { name, step, .. } = &e else { panic!() };
+        assert_eq!((name.as_str(), step.child.as_deref()), ("The coder is still working", Some("c-9")));
+        // Refused or failed: never "Wrote code"; a question for the person says so.
+        for (text, is_error, want) in [
+            (json!({"error": "I can't ask kagent/coder"}).to_string(), false, "Couldn't finish the code"),
+            ("boom".to_owned(), true, "Couldn't finish the code"),
+            (json!({"answer": "coder needed an answer", "needs_input": true, "context_id": "c"}).to_string(), false, "The coder has a question"),
+        ] {
+            let mut e = tool_entry("t".into(), "ask_agent", &input);
+            settle_tool(&mut e, is_error, text);
+            let Entry::Tool { name, .. } = &e else { panic!() };
+            assert_eq!(name, want);
+        }
+        // A context id that isn't plainly an id isn't linked; mail's steps have no link.
+        let mut e = tool_entry("t".into(), "ask_agent", &input);
+        settle_tool(&mut e, false, json!({"answer": "x", "context_id": "../evil"}).to_string());
+        assert!(matches!(&e, Entry::Tool { step, .. } if step.child.is_none()));
+        let mut e = tool_entry("t".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
+        settle_tool(&mut e, false, json!({"answer": "x", "context_id": "c"}).to_string());
+        assert!(matches!(&e, Entry::Tool { name, step, .. } if name == "Reading your email" && step.child.is_none()));
     }
 
     #[test]

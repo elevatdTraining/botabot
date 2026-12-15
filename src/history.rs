@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::backend::SessionEvent;
 use crate::backend::stream_json::{expand_home, translate};
-use crate::session::{Entry, QuestionCard, tool_display};
+use crate::session::{Entry, QuestionCard, settle_tool, tool_entry};
 
 #[derive(Clone, Debug)]
 pub struct PastSession {
@@ -220,17 +220,10 @@ fn replay(entries: &mut Vec<Entry>, ev: SessionEvent) {
             Some(Entry::Assistant(reply)) => reply.push_str(&t),
             _ => entries.push(Entry::Assistant(t)),
         },
-        SessionEvent::ToolUse { id, name, input } => {
-            let (name, summary) = tool_display(&name, &input);
-            entries.push(Entry::Tool { id, name, summary, result: None })
-        }
+        SessionEvent::ToolUse { id, name, input } => entries.push(tool_entry(id, &name, &input)),
         SessionEvent::ToolResult { id, is_error, text } => {
-            if let Some(Entry::Tool { result, .. }) = entries
-                .iter_mut()
-                .rev()
-                .find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id))
-            {
-                *result = Some((is_error, text));
+            if let Some(entry) = entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id)) {
+                settle_tool(entry, is_error, text);
             }
         }
         SessionEvent::Notice(t) => entries.push(Entry::Notice(t)),

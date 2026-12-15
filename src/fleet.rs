@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight,
-    KeyBinding, PathPromptOptions, Rgba, SharedString, Stateful, Subscription, Task, Window,
+    Animation, AnimationExt, KeyBinding, PathPromptOptions, Rgba, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
     actions, div, prelude::*, px,
 };
 
@@ -416,6 +416,7 @@ impl Fleet {
             kagent_url: text(&f.kagent_url, cx),
             kagent_agent: agent,
             conversation: None,
+            read_only: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -621,6 +622,7 @@ impl Fleet {
             kagent_url: String::new(),
             kagent_agent: String::new(),
             conversation: None,
+            read_only: false,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -741,7 +743,7 @@ impl Fleet {
                 s.config.name = name;
             });
         }
-        let config = SessionConfig { name, kagent_agent: agent, resume: None, conversation: Some(conversation), ..base };
+        let config = SessionConfig { name, kagent_agent: agent, resume: None, conversation: Some(conversation), read_only: false, ..base };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
         self.adding = false;
@@ -798,6 +800,7 @@ impl Fleet {
             kagent_url: text(&f.kagent_url, cx),
             kagent_agent: String::new(),
             conversation: None,
+            read_only: false,
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -865,6 +868,9 @@ impl Fleet {
             return;
         }
         let Some(sel) = self.selected else { return };
+        if self.sessions[sel].read(cx).config.read_only {
+            return;
+        }
         let group = self.members(sel, cx);
         let names = self.member_names(&group, cx);
         let current = group.iter().position(|&i| i == sel).unwrap_or(0);
@@ -1492,6 +1498,28 @@ impl Fleet {
         col.child(header(format!("Your earlier sessions ({})", list.len()))).children(rows)
     }
 
+    /// Opens another agent's conversation read-only (a step's "Open the coder's work"): its
+    /// transcript, loaded with the person's own sign-in, so kagent shows it only if it's theirs.
+    /// Jumps to it if it's already open.
+    pub(crate) fn open_child(&mut self, agent: String, context: String, kagent_url: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing) = self.sessions.iter().position(|s| s.read(cx).config.resume.as_deref() == Some(context.as_str())) {
+            self.select(existing, window, cx);
+            return;
+        }
+        let config = SessionConfig {
+            name: truncate(title, 40),
+            backend: BackendKind::Kagent,
+            resume: Some(context),
+            kagent_url,
+            kagent_agent: agent,
+            read_only: true,
+            ..Default::default()
+        };
+        self.add_session(config, cx);
+        self.save(cx);
+        self.select(self.sessions.len() - 1, window, cx);
+    }
+
     fn render_session(&self, session: &Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The conversation's agents, each its own session; one transcript, merged by time.
         let group: Vec<usize> = self.selected.map(|sel| self.members(sel, cx)).unwrap_or_default();
@@ -1500,6 +1528,7 @@ impl Fleet {
         let several = group.len() > 1;
 
         // Entries first: rendering them needs `cx`, which the reads below then borrow.
+        let fleet = cx.entity().downgrade();
         let mut timed: Vec<(SystemTime, usize, usize, bool, AnyElement)> = Vec::new();
         for (m, &i) in group.iter().enumerate() {
             let member = self.sessions[i].clone();
@@ -1508,7 +1537,7 @@ impl Fleet {
                 let me = cx.entity();
                 for (ix, e) in s.transcript.iter().enumerate() {
                     let at = s.times.get(ix).copied().unwrap_or(SystemTime::UNIX_EPOCH);
-                    timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, &me, window, cx)));
+                    timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, &me, &fleet, window, cx)));
                 }
             });
         }
@@ -1542,6 +1571,7 @@ impl Fleet {
         let s = session.read(cx);
         let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
+        let read_only = s.config.read_only;
         let meta = [
             Some(s.config.backend.label().to_owned()),
             s.model.clone().or_else(|| (!s.config.model.is_empty()).then(|| s.config.model.clone())),
@@ -1591,10 +1621,14 @@ impl Fleet {
                 }))
                 .child(button("stop", "Stop", Kind::Ghost).on_click(move |_, _, cx| b.update(cx, |s, cx| s.stop(cx))))
             })
-            .when(!running, |d| {
+            .when(!running && !read_only, |d| {
                 let a = session.clone();
                 let label = if s.config.resume.is_some() { "Resume" } else { "Start" };
                 d.child(button("start", label, Kind::Primary).on_click(move |_, _, cx| a.update(cx, |s, cx| s.start(cx))))
+            })
+            .when(read_only, |d| {
+                let a = session.clone();
+                d.child(button("refresh", "Refresh", Kind::Ghost).on_click(move |_, _, cx| a.update(cx, |s, cx| s.reload_history(cx))))
             })
             .child(
                 button("remove", "Remove", Kind::Danger)
@@ -1776,15 +1810,25 @@ impl Fleet {
         let confirmations = self.render_confirmations(&contexts, cx);
         let github = self.render_github_prompt(resume, agent, cx);
 
-        let composer = div()
-            .px_5()
-            .pb_4()
-            .pt_2()
-            .flex()
-            .gap_2()
-            .items_center()
-            .child(div().flex_1().child(Textarea::new(&self.prompt)))
-            .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_prompt(window, cx))));
+        let composer = if read_only {
+            div()
+                .px_5()
+                .pb_4()
+                .pt_2()
+                .text_sm()
+                .text_color(theme::text_muted())
+                .child("Read-only: this is the work another agent did for your assistant. To change anything, ask your assistant.")
+        } else {
+            div()
+                .px_5()
+                .pb_4()
+                .pt_2()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().child(Textarea::new(&self.prompt)))
+                .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_prompt(window, cx))))
+        };
 
         div()
             .flex_1()
@@ -1810,7 +1854,15 @@ const TOOL_RESULT_LIMIT: usize = 8_000;
 
 /// `sid` and `ix` key each entry's element state (an open tool card stays open) per session.
 /// Messages are selectable text views: one selection can run across the whole transcript.
-fn render_entry(sid: u64, ix: usize, entry: &Entry, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_entry(
+    sid: u64,
+    ix: usize,
+    entry: &Entry,
+    session: &Entity<Session>,
+    fleet: &WeakEntity<Fleet>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let id = SharedString::from(format!("entry-{sid}-{ix}"));
     let text_view = |key: &str, text: &str| {
         TextView::markdown(SharedString::from(format!("{id}-{key}")), text.to_owned()).selectable(true)
@@ -1846,7 +1898,17 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry, session: &Entity<Session>, w
             .child(text_view("text", text))
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
-        Entry::Tool { name, summary, result, .. } => tool_card(&id, name, summary, result.as_ref(), window, cx),
+        Entry::Tool { name, summary, result, step, .. } => {
+            let live = session.read(cx).status == Status::Working;
+            // The link to the coder's own conversation, opened read-only with this session's kagent.
+            let open = step.child.clone().zip(step.child_agent.clone()).map(|(context, agent)| {
+                let (fleet, url, title) = (fleet.clone(), session.read(cx).config.kagent_url.clone(), format!("Coder · {summary}"));
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = fleet.update(cx, |f, cx| f.open_child(agent.clone(), context.clone(), url.clone(), &title, window, cx));
+                }
+            });
+            tool_card(&id, name, summary, result.as_ref(), live, open, window, cx)
+        }
         Entry::Question(card) => question_card(card, session, window, cx),
         Entry::Notice(text) => div()
             .text_xs()
@@ -2052,20 +2114,46 @@ fn hover_copy(id: &SharedString, text: SharedString) -> impl IntoElement {
 }
 
 /// A tool call: status, name and summary on one line; click to show its result.
+/// Three small dots in the green accent that rise and fall like an equalizer, each on its own
+/// phase (a sine, 120° apart, one cycle a second), before a running step's title. Animated only
+/// while the session is working (`live`); otherwise, and under reduced motion (GPUI's
+/// `with_animation` then draws the first frame only), they stand still.
+fn equalizer(id: &SharedString, live: bool) -> AnyElement {
+    let dot = |k: usize| {
+        let base = div().w(px(3.)).rounded_full().bg(theme::green());
+        if !live {
+            return base.h(px(4. + 2. * k as f32)).opacity(0.5).into_any_element();
+        }
+        base.with_animation(
+            SharedString::from(format!("{id}-eq-{k}")),
+            Animation::new(Duration::from_millis(1000)).repeat_synced().with_max_fps(30.),
+            move |d, t| {
+                let v = ((t + k as f32 / 3.) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                d.h(px(3. + 8. * v)).opacity(0.45 + 0.55 * v)
+            },
+        )
+        .into_any_element()
+    };
+    div().w(px(14.)).h(px(12.)).flex().items_center().gap(px(2.)).children((0..3).map(dot)).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tool_card(
     id: &SharedString,
     name: &str,
     summary: &str,
     result: Option<&(bool, String)>,
+    live: bool,
+    open_child: Option<impl Fn(&mut Window, &mut App) + 'static>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let open = window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, |_, _| false);
     let is_open = *open.read(cx);
-    let (mark, color) = match result {
-        None => ("…", theme::text_muted()),
-        Some((false, _)) => ("✓", theme::green()),
-        Some((true, _)) => ("✕", theme::red()),
+    let mark = match result {
+        None => equalizer(id, live),
+        Some((false, _)) => div().w(px(14.)).text_color(theme::green()).child("✓").into_any_element(),
+        Some((true, _)) => div().w(px(14.)).text_color(theme::red()).child("✕").into_any_element(),
     };
     let body = result.map(|(_, t)| t.trim()).filter(|t| !t.is_empty()).map(|t| truncate(t, TOOL_RESULT_LIMIT));
     let has_body = body.is_some();
@@ -2091,9 +2179,25 @@ fn tool_card(
                         })
                     })
                 })
-                .child(div().w(px(14.)).text_color(color).child(mark))
+                .child(mark)
                 .child(div().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
                 .child(div().flex_1().min_w(px(0.)).truncate().text_color(theme::text_muted()).child(summary.to_owned()))
+                .when_some(open_child, |d, open_child| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("{id}-child")))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::accent())
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .child("Open the coder's work")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                open_child(window, cx)
+                            }),
+                    )
+                })
                 .when(has_body, |d| d.child(div().text_xs().text_color(theme::text_faint()).child(if is_open { "▾" } else { "▸" }))),
         )
         .when_some(body.filter(|_| is_open), |d, body| {
