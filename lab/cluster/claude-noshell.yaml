@@ -19,8 +19,8 @@
 # (`kind-registry`, a registry:2 container at the fixed address 172.18.0.250; see
 # lab/cluster/README.md). A private-range address makes atelet pull over plain HTTP; a name like
 # kind-registry:5000 makes it try HTTPS and fail:
-#   docker build -t localhost:5001/botabot/claude-noshell:0.2 lab/harness-noshell
-#   docker push localhost:5001/botabot/claude-noshell:0.2   # prints the digest to use below
+#   docker build -t localhost:5001/botabot/claude-noshell:0.3 lab/harness-noshell
+#   docker push localhost:5001/botabot/claude-noshell:0.3   # prints the digest to use below
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -29,7 +29,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-noshell@sha256:23eeea9a2ff73c5f95300c0d5c138a2c08f070fd94b76b8ae2e424056a7c8e3d
+    image: 172.18.0.250:5000/botabot/claude-noshell@sha256:2a2b9d9fd103fa962c7a510d7cc6e31aef7425835a770124c1ba260466b0c152
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

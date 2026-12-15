@@ -270,8 +270,8 @@ docker run -d --restart=always --name kind-registry --network kind --ip 172.18.0
   -v kind-registry:/var/lib/registry -p 127.0.0.1:5001:5000 registry:2
 docker build -t localhost:5001/botabot/claude-locked:0.1 lab/harness
 docker push localhost:5001/botabot/claude-locked:0.1
-docker build -t localhost:5001/botabot/claude-noshell:0.2 lab/harness-noshell
-docker push localhost:5001/botabot/claude-noshell:0.2
+docker build -t localhost:5001/botabot/claude-noshell:0.3 lab/harness-noshell
+docker push localhost:5001/botabot/claude-noshell:0.3
 docker build -t localhost:5001/botabot/claude-assistant:0.2 lab/harness-assistant
 docker push localhost:5001/botabot/claude-assistant:0.2
 ```

@@ -13,7 +13,8 @@
 #   env var or feature, is denied by name, which also takes it out of the list the model sees:
 #   shells (Bash, BashOutput, KillShell, KillBash, Monitor, PowerShell, REPL), file tools (Read,
 #   Glob, Grep, LSP, Write, Edit, MultiEdit, NotebookEdit), subagents, teams, tasks and skills,
-#   worktrees, the web, schedules and notifications. Checked by lab/isolation.sh (mail_no_shell):
+#   worktrees, the web, schedules and notifications (0.3 adds ReadMcpResourceDirTool, which the
+#   assistant's harness found offered). Checked by lab/isolation.sh (mail_no_shell):
 #   the tools a live mail session offers the model must be its mail tools and nothing else.
 #   (A wildcard deny can't be used: "*" also removes MCP tools, and deny wins over allow.)
 # - MCP servers: only `mail` and kagent's own `kagent_hitl` (allowManagedMcpServersOnly,

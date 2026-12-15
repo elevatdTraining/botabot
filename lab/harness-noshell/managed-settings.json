@@ -12,7 +12,7 @@
       "WebSearch", "WebFetch", "WebBrowser", "Artifact", "DesignSync", "ReportFindings",
       "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger", "PushNotification",
       "SendUserFile", "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool",
-      "ListMcpResources", "ReadMcpResource", "SlashCommand"
+      "ListMcpResources", "ReadMcpResource", "ReadMcpResourceDirTool", "SlashCommand"
     ]
   },
   "allowManagedPermissionRulesOnly": true,
