@@ -24,6 +24,8 @@ time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-util = "0.7"
 log = "0.4"
+# Titles: strip by Unicode general category (Cf, Cc, Zl, Zp; combining marks). No dependencies.
+unicode-general-category = "1.1"
 
 [dev-dependencies]
 tempfile = "3"

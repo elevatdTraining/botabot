@@ -46,6 +46,8 @@ struct Seen {
 
 #[derive(Clone)]
 struct MockModel {
+    /// Hold every reply this long.
+    delay: Arc<Mutex<Duration>>,
     status: Arc<Mutex<u16>>,
     reply: Arc<Mutex<Value>>,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -60,6 +62,8 @@ fn reply_with(text: &str) -> Value {
 async fn mock_messages(State(m): State<MockModel>, headers: HeaderMap, Json(body): Json<Value>) -> impl IntoResponse {
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     m.seen.lock().unwrap().push(Seen { auth: h("authorization"), version: h("anthropic-version"), body });
+    let delay = *m.delay.lock().unwrap();
+    tokio::time::sleep(delay).await;
     let status = StatusCode::from_u16(*m.status.lock().unwrap()).unwrap();
     (status, Json(m.reply.lock().unwrap().clone()))
 }
@@ -101,6 +105,7 @@ async fn rig_with(opts: Opts) -> Rig {
     std::fs::write(&token_file, format!("{SA_TOKEN}\n")).unwrap();
     let kagent = spawn(axum::Router::new().route("/mcp", post(mock_mcp))).await;
     let model = MockModel {
+        delay: Arc::default(),
         status: Arc::new(Mutex::new(200)),
         reply: Arc::new(Mutex::new(reply_with("Lisbon offsite venues"))),
         seen: Arc::default(),
@@ -356,4 +361,30 @@ async fn long_conversations_are_capped() {
     let seen = r.model.seen.lock().unwrap().clone();
     let content = seen[0].body["messages"][0]["content"].as_str().unwrap().to_string();
     assert_eq!(content.chars().filter(|c| *c == '§').count(), meter::title::MAX_INPUT_CHARS);
+}
+
+#[tokio::test]
+async fn namings_over_the_in_flight_cap_are_busy() {
+    let r = Arc::new(rig().await);
+    *r.model.delay.lock().unwrap() = Duration::from_millis(1500);
+    let mut held = Vec::new();
+    for _ in 0..meter::namer::IN_FLIGHT {
+        let r = r.clone();
+        held.push(tokio::spawn(async move { name(&r, Some(OWNER), ask(CTX, &["hi"])).await }));
+    }
+    for _ in 0..200 {
+        if r.model.seen.lock().unwrap().len() >= meter::namer::IN_FLIGHT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.model.seen.lock().unwrap().len(), meter::namer::IN_FLIGHT);
+    assert_eq!(name(&r, Some(OWNER), ask(CTX, &["one more"])).await, (429, json!({"error": "busy"})));
+    assert_eq!(r.model.seen.lock().unwrap().len(), meter::namer::IN_FLIGHT, "the busy one made no call");
+    for h in held {
+        assert_eq!(h.await.unwrap(), (200, json!({"name": "Lisbon offsite venues"})));
+    }
+    // Slots are released.
+    *r.model.delay.lock().unwrap() = Duration::ZERO;
+    assert_eq!(name(&r, Some(OWNER), ask(CTX, &["again"])).await.0, 200);
 }

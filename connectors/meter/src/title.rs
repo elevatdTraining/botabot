@@ -8,6 +8,8 @@
 //! characters, with no control, bidi, zero-width or other invisible characters and no surrounding
 //! quotes or trailing punctuation.
 
+use unicode_general_category::{GeneralCategory, get_general_category};
+
 /// The system prompt: fixed, never built from request data.
 pub const SYSTEM_PROMPT: &str = "Name this conversation in 3 to 6 plain words. Reply with the name only.";
 
@@ -26,35 +28,60 @@ pub const MAX_WORDS: usize = 6;
 /// The most characters a title keeps.
 pub const MAX_CHARS: usize = 60;
 
-/// Characters that are invisible or reorder text: bidi controls and isolates, zero-width and
-/// joiner characters, soft hyphen, variation selectors, fillers, Unicode tag characters (which
-/// can smuggle hidden text), interlinear annotation, and the musical-symbol formatters.
+/// The most combining marks kept in a row (after one base character): enough for real accents,
+/// not for a "Zalgo" flood that draws over neighbouring text.
+pub const MAX_MARKS: usize = 2;
+
+/// A combining mark (Mn, Me).
+fn is_mark(c: char) -> bool {
+    matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark)
+}
+
+/// Characters that are invisible, reorder text or break lines: the whole Format (Cf) category
+/// (bidi controls and isolates, zero-width characters, soft hyphen, Unicode tag characters,
+/// Arabic number signs, …), Control (Cc), line and paragraph separators (Zl, Zp), plus the
+/// invisible ones in other categories: the combining grapheme joiner, Mongolian and other
+/// variation selectors, Khmer inherent vowels and the Hangul fillers.
 fn is_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
-        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
-        | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0000}'..='\u{E0FFF}')
+    matches!(
+        get_general_category(c),
+        GeneralCategory::Format
+            | GeneralCategory::Control
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    ) || matches!(c,
+        '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Removed wherever they are: double quotes of every kind and backticks.
+/// Removed wherever they are: double quotes of every kind.
 fn is_double_quote(c: char) -> bool {
-    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{00AB}' | '\u{00BB}' | '`')
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{00AB}' | '\u{00BB}')
 }
 
-/// Trimmed from both ends: single quotes and markdown decoration.
+/// Removed wherever they are: markdown, link and HTML syntax. Titles are plain text.
+fn is_markup(c: char) -> bool {
+    matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '`' | '*' | '_' | '#' | '|')
+}
+
+/// A word that is (or holds) a link: dropped from titles.
+fn is_link(word: &str) -> bool {
+    let w = word.trim_start_matches(|c| is_markup(c) || is_edge_decoration(c)).to_lowercase();
+    w.contains("://") || w.starts_with("www.")
+}
+
+/// Trimmed from both ends: single quotes and strikethrough.
 fn is_edge_decoration(c: char) -> bool {
-    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2039}' | '\u{203A}' | '*' | '_' | '~')
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2039}' | '\u{203A}' | '~')
 }
 
-/// Trimmed from the start: list and heading markers.
+/// Trimmed from the start: list markers.
 fn is_leading_marker(c: char) -> bool {
-    matches!(c, '#' | '-' | '>' | '\u{2022}')
+    matches!(c, '-' | '\u{2022}')
 }
 
 /// Trimmed from the end.
@@ -77,24 +104,42 @@ fn trim_edges(s: &str) -> &str {
     }
 }
 
+/// One line of a reply as plain words: invisible characters, double quotes and markup removed,
+/// link words dropped, combining marks limited to [`MAX_MARKS`] in a row.
+fn plain_words(line: &str) -> String {
+    let visible: String = line
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !is_invisible(*c) && !is_double_quote(*c))
+        .collect();
+    // `[text](url)`: the url becomes its own word, so it is dropped and the text kept.
+    let visible = visible.replace("](", "] (");
+    let mut words = Vec::new();
+    for word in visible.split_whitespace().filter(|w| !is_link(w)) {
+        let mut kept = String::new();
+        let mut marks = 0;
+        for c in word.chars().filter(|c| !is_markup(*c)) {
+            marks = if is_mark(c) { marks + 1 } else { 0 };
+            if marks <= MAX_MARKS {
+                kept.push(c);
+            }
+        }
+        if !kept.is_empty() {
+            words.push(kept);
+        }
+    }
+    words.join(" ")
+}
+
 /// The model's reply as a conversation title, or `None` when nothing usable is left (the caller
-/// then keeps the old name). Keeps the first non-blank line; removes control, bidi, zero-width
-/// and other invisible characters, double quotes and backticks; trims surrounding single quotes,
-/// markdown decoration, a `Title:` or `Name:` label and trailing punctuation; then cuts at a word
+/// then keeps the old name). Plain text: keeps the first non-blank line; removes control, format
+/// (bidi, zero-width, tags, …) and other invisible characters, double quotes, markdown/HTML/link
+/// syntax and link words, and combining marks past [`MAX_MARKS`] in a row; trims surrounding
+/// single quotes, a `Title:` or `Name:` label and trailing punctuation; then cuts at a word
 /// boundary to at most [`MAX_WORDS`] words and [`MAX_CHARS`] characters. A first word longer than
 /// [`MAX_CHARS`] means no title.
 pub fn sanitize_title(raw: &str) -> Option<String> {
-    let visible = |line: &str| -> String {
-        line.chars()
-            .filter(|c| !is_invisible(*c) && !is_double_quote(*c))
-            .filter_map(|c| match c {
-                '\t' => Some(' '),
-                c if c.is_control() => None,
-                c => Some(c),
-            })
-            .collect()
-    };
-    let line = raw.split(is_line_break).map(visible).find(|l| !trim_edges(l).is_empty())?;
+    let line = raw.split(is_line_break).map(plain_words).find(|l| !trim_edges(l).is_empty())?;
     let mut words: Vec<&str> = trim_edges(&line).split_whitespace().collect();
     if words.first().is_some_and(|w| w.eq_ignore_ascii_case("title:") || w.eq_ignore_ascii_case("name:")) {
         words.remove(0);
@@ -118,11 +163,7 @@ pub fn sanitize_title(raw: &str) -> Option<String> {
 /// The conversation text with invisible characters and controls (other than newline and tab)
 /// removed, trimmed.
 fn clean_input(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_invisible(*c) && (!c.is_control() || matches!(c, '\n' | '\t')))
-        .collect::<String>()
-        .trim()
-        .to_string()
+    text.chars().filter(|c| matches!(c, '\n' | '\t') || !is_invisible(*c)).collect::<String>().trim().to_string()
 }
 
 /// The user turn for the model: the first [`MAX_MESSAGES`] non-blank messages, cleaned of
@@ -189,7 +230,7 @@ mod tests {
             ("# Heading title", Some("Heading title")),
             ("Title: Lisbon offsite", Some("Lisbon offsite")),
             ("Tabs\tand   spaces", Some("Tabs and spaces")),
-            ("\u{0007}Bell\u{001B}[31m red", Some("Bell[31m red")),
+            ("\u{0007}Bell\u{001B}[31m red", Some("Bell31m red")),
             ("Tag\u{E0041}\u{E0042} smuggle", Some("Tag smuggle")),
             ("Zero\u{2060}\u{FEFF}\u{200D}width", Some("Zerowidth")),
             ("Isolates \u{2066}x\u{2069} \u{200F}rtl", Some("Isolates x rtl")),
@@ -199,6 +240,20 @@ mod tests {
             ("One", Some("One")),
             ("one two three four five six seven eight", Some("one two three four five six")),
             ("A list, of, things, here, and, more, words", Some("A list, of, things, here, and")),
+            // Combining-mark floods keep at most 2 marks per base; normal accents stay.
+            (&format!("a{}", "\u{0301}".repeat(59)), Some("a\u{0301}\u{0301}")),
+            ("Cafe\u{0301} re\u{0301}sume\u{0301} plan", Some("Cafe\u{0301} re\u{0301}sume\u{0301} plan")),
+            ("Café résumé naïve plan", Some("Café résumé naïve plan")),
+            // Every format character (Cf), not only the named ones.
+            ("Arabic\u{0600}\u{06DD} number\u{110BD} sign", Some("Arabic number sign")),
+            ("Para\u{2029}graph", Some("Para")),
+            // Plain text: no links, no markup.
+            ("[Click](https://evil.example)", Some("Click")),
+            ("See https://evil.example/x now", Some("See now")),
+            ("Visit www.Evil.example today", Some("Visit today")),
+            ("<https://evil.example>", None),
+            ("Table | pipes (and) [brackets]", Some("Table pipes and brackets")),
+            ("snake_case *bold* #tag", Some("snakecase bold tag")),
         ];
         for (raw, want) in cases {
             assert_eq!(sanitize_title(raw).as_deref(), *want, "input {raw:?}");
@@ -207,12 +262,24 @@ mod tests {
 
     #[test]
     fn titles_are_bounded() {
-        for raw in ["word ".repeat(500), "ü".repeat(500), "ab ".repeat(100) + "\u{202E}", "日本語 ".repeat(40)] {
+        for raw in [
+            "word ".repeat(500),
+            "ü".repeat(500),
+            "ab ".repeat(100) + "\u{202E}",
+            "日本語 ".repeat(40),
+            "z\u{0336}".repeat(100),
+            "x\u{20DD}\u{20DD}\u{20DD}\u{20DD} ".repeat(10),
+        ] {
             if let Some(t) = sanitize_title(&raw) {
                 assert!(t.chars().count() <= MAX_CHARS, "{t:?}");
                 assert!(t.split(' ').count() <= MAX_WORDS, "{t:?}");
                 assert!(!t.chars().any(char::is_control));
                 assert_eq!(t, t.trim());
+                let mut run = 0;
+                for c in t.chars() {
+                    run = if is_mark(c) { run + 1 } else { 0 };
+                    assert!(run <= MAX_MARKS, "{t:?}");
+                }
             }
         }
     }

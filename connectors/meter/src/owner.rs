@@ -40,10 +40,12 @@ pub struct Kagent {
 
 impl Kagent {
     /// `base` is the `kagent` gateway (e.g. `http://kagent.agentgateway-system:8083`), without
-    /// `/mcp`. The client follows no redirects (the person's token must not go elsewhere).
+    /// `/mcp`. The client follows no redirects and uses no proxy from the environment (the
+    /// person's token must not go elsewhere).
     pub fn new(base: &str) -> Result<Kagent> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(CALL_TIMEOUT)
             .build()?;
