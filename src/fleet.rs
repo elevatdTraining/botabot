@@ -227,6 +227,14 @@ impl Fleet {
             }
         }));
 
+        // Losing the window (⌘-Tab) swallows the key release: drop the number hints.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.modifier_since.is_some() {
+                this.clear_modifier();
+                cx.notify();
+            }
+        }));
+
         let board = schedules_view::Board::new(window, cx);
 
         // Renaming a conversation: Enter keeps the name; leaving the field (or Escape) doesn't.
@@ -1042,23 +1050,38 @@ impl Fleet {
     }
 
     fn on_modifiers(&mut self, e: &gpui::ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let held = if cfg!(target_os = "macos") { e.modifiers.platform } else { e.modifiers.control };
+        self.track_modifier(&e.modifiers, cx);
+    }
+
+    fn on_key_down_hints(&mut self, e: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A key event whose modifiers say it isn't held means the release was missed.
+        if self.modifier_since.is_some() {
+            self.track_modifier(&e.keystroke.modifiers, cx);
+        }
+    }
+
+    fn track_modifier(&mut self, m: &gpui::Modifiers, cx: &mut Context<Self>) {
+        let held = modifier_held(m.platform, m.control, m.alt, cfg!(target_os = "macos"));
         match (held, self.modifier_since) {
             (true, None) => {
                 self.modifier_since = Some(std::time::Instant::now());
                 // Ctrl is only a hint after a pause; come back to draw them then.
-                self._hint_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(HINT_DELAY_MS as u64)).await;
-                    this.update(cx, |_, cx| cx.notify()).ok();
-                }));
+                if !cfg!(target_os = "macos") {
+                    self._hint_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(HINT_DELAY_MS as u64)).await;
+                        this.update(cx, |_, cx| cx.notify()).ok();
+                    }));
+                }
             }
-            (false, Some(_)) => {
-                self.modifier_since = None;
-                self._hint_task = None;
-            }
+            (false, Some(_)) => self.clear_modifier(),
             _ => return,
         }
         cx.notify();
+    }
+
+    fn clear_modifier(&mut self) {
+        self.modifier_since = None;
+        self._hint_task = None;
     }
 
     fn on_prev(&mut self, _: &PrevSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -2405,6 +2428,7 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_go_8))
             .on_action(cx.listener(Self::on_go_last))
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
+            .on_key_down(cx.listener(Self::on_key_down_hints))
             .relative()
             .size_full()
             .flex()
@@ -2491,6 +2515,12 @@ fn row_hint(pos: usize, count: usize) -> Option<u8> {
     (pos < 8).then(|| pos as u8 + 1)
 }
 
+/// Whether the primary modifier counts as held. Off macOS, Ctrl+Alt is AltGr (typing @ and the
+/// like on some layouts), not a shortcut.
+fn modifier_held(platform: bool, control: bool, alt: bool, macos: bool) -> bool {
+    if macos { platform } else { control && !alt }
+}
+
 /// Whether the hints show: on macOS as soon as ⌘ is down; elsewhere once Ctrl has been held 300 ms.
 fn hints_visible(held_ms: Option<u128>, macos: bool) -> bool {
     held_ms.is_some_and(|ms| macos || ms >= HINT_DELAY_MS)
@@ -2541,6 +2571,21 @@ mod tests {
         assert_eq!(&rows[8..11], &[None, None, None]);
         assert_eq!(rows[11], Some(9));
         assert_eq!(row_hint(8, 9), Some(9));
+    }
+
+    #[test]
+    fn altgr_is_not_the_primary_modifier() {
+        assert!(modifier_held(false, true, false, false));
+        assert!(!modifier_held(false, true, true, false));
+        assert!(modifier_held(true, false, true, true));
+        assert!(!modifier_held(false, true, false, true));
+    }
+
+    #[test]
+    fn hints_hide_when_the_modifier_state_is_cleared() {
+        // Deactivation / a key event without the modifier both end up as "not held": no hints.
+        assert!(hints_visible(Some(500), false));
+        assert!(!hints_visible(None, false) && !hints_visible(None, true));
     }
 
     #[test]
