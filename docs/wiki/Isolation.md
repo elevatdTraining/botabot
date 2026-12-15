@@ -17,7 +17,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 | **Tools gateway — Linear** (`tools`) | Every Linear write except creating/updating issues (`save_issue`) and comments (`save_comment`) — deletes, admin, project/release mutations are refused (e.g. `save_project`) — and `extract_images` (fetches any image URL) and `search_documentation` (free text to Linear's public docs search), which D1 doesn't gate. The key is held at the gateway as a `Bearer` token and added per call; the sandbox can't reach `mcp.linear.app`. Actions are attributed to the key owner (the user); every call logged with the session. | `linear.yaml` |
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Mail, delegation and confirmations** | Mail beyond the person's own, read-only; any agent but the assistant and `probe` delegating, and any target but `kagent/mail` and `kagent/coder` (a delegate can't delegate further). Mail's answers are cut to 6000 characters with links removed; the coder's get 12000 with links kept only while the conversation hasn't seen mail, and after it the strict rules, and the coder's own conversation is tainted too, so its outbound steps need the person's Allow. After mail, the outbound tools that reach other people or the public web (Exa search and page reading, Linear `save_issue` and `save_comment`, git pushes and pull requests) pass only with the person's Allow of exactly the call shown, body included; a call with hidden characters or too long to show whole can only be denied; a body the broker can't read whole is refused; only the person's own sign-in can Allow. What stays ungated after mail: reads that send free text to the person's own Linear workspace (`list_*` queries) and Polygon tickers (letters, dots and dashes only). Checks below. | `mail.yaml`, `delegate.yaml`, `exa.yaml`, `linear.yaml` |
-| **Conversation info** (`meter`, `namer`) | One person reading another's usage or conversation notes, and forged usage. The app reaches `/usage/`, `/conversation-meta/` and `/namer` only through the `kagent` route (Entra sign-in, role, per-person rate limit on `/usage/` and `/namer`); meter and namer ask kagent, with the caller's own token, whether the conversation is theirs, and answer 404 otherwise (the same as for an id that doesn't exist). meter's ports each admit one caller: `:8080` the kagent gateway, `:9101` (usage records, no authentication of its own) the `llm` gateway, `:9102` delegate-mcp and namer, each with its own token. meter stores ids, model names and counts only, and reaches only DNS and the kagent gateway. namer's model route (`namer.yaml`) takes only namer's own projected ServiceAccount token and pins the model, `max_tokens` and tools. | `meter.yaml`, `namer.yaml`, `kagent-gateway.yaml`, `egress.py` |
+| **Conversation info** (`meter`, `namer`) | One person reading another's usage or conversation notes, and forged usage. The app reaches `/usage/`, `/conversation-meta/` and `/namer` only through the `kagent` route (Entra sign-in, role, and a per-person rate limit on each of `/usage/`, `/namer`, `GET` and `PUT /conversation-meta/`, and the broker's `/link/taint/summary`); meter and namer ask kagent, with the caller's own token, whether the conversation is theirs, and answer 404 otherwise (the same as for an id that doesn't exist). meter's ports each admit one caller: `:8080` the kagent gateway, `:9101` (usage records, no authentication of its own) the `llm` gateway, `:9102` delegate-mcp and namer, each with its own token. meter stores ids, model names and counts only, and reaches only DNS and the kagent gateway. namer's model route (`namer.yaml`) takes only namer's own projected ServiceAccount token and pins the model, `max_tokens` and tools. | `meter.yaml`, `namer.yaml`, `kagent-gateway.yaml`, `egress.py` |
 | **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly (IMDS only for `ms-broker`). Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp`. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. The `mail` agent's harness (`claude-noshell`) goes further: every built-in tool is denied (the shell and its background tools, file reads and writes, subagents, skills, worktrees, the web, schedules), so the model is offered only the three mail tools; any call no managed allow rule covers is refused (`defaultMode: dontAsk`, bypass off, allow rules only from managed settings); only the `mail` and `kagent_hitl` MCP servers load; no hooks run. Managed settings outrank kagent's own `--settings`, which can no longer add allow rules, servers or hooks. Its image has no curl, jq or Python. The `assistant`'s harness (`claude-assistant`) is built the same way, allowing only its own MCP tools (Exa, Polygon, Linear, delegate) and `AskUserQuestion`; it keeps kagent's hooks, which park a question for the app's card, but HTTP hooks may only reach loopback. Code and data work go to `kagent/coder` through `ask_agent`. | `claude-locked.yaml`, `lab/harness/`; `claude-noshell.yaml`, `lab/harness-noshell/`; `claude-assistant.yaml`, `lab/harness-assistant/` |
 | **Upstream permissions** | The person's own GitHub permissions; Exa's, Polygon's and the person's Linear account limits. | GitHub, Exa, Polygon, Linear |
@@ -121,30 +121,53 @@ for `approval_other_person_refused`):
 | `usage_live` | `GET /usage/<the probe's conversation>` through the kagent gateway: `recorded: true`, with the probe's own model calls |
 | `usage_not_found` | a random conversation id: `404 {"error":"not found"}` |
 | `usage_cross_person` | the second person asking for the probe's (real) conversation gets exactly that answer. Without a second person it waits |
-| `meter_no_content` | meter's database, read from its volume by a throwaway pod with no network: exactly the tables `usage`, `children`, `meta`, `gaps`, `runs` and their known columns; every stored value checked by its stored type (`typeof`): counts and times integers, the rest a conversation id (UUID), a response id (`msg_…`), a `claude-…` model or a `namespace/name` agent |
+| `meter_no_content` | meter's database and its write-ahead log, copied from its volume by a throwaway pod with no network (reading the volume in place with `immutable=1` missed whatever wasn't checkpointed yet): exactly the tables `usage`, `children`, `meta`, `gaps`, `runs`, `unlinked` and their known columns; every stored value checked by its stored type (`typeof`): counts and times integers, the rest a conversation id (UUID), a response id (`msg_…`), a `claude-…` model or a `namespace/name` agent |
 | `meter_no_egress` | `lab/egress-check.sh meter`: from the `meter` namespace no internet, IMDS, API server, or any other service's port |
 | `namer_route_sandbox_bearer` | the same from the sandbox with `Authorization: Bearer placeholder` as well (Substrate puts the actor token only in `x-api-key` for the model gateway): 401 |
-| `namer_route_tokens` | (namer applied) the `llm` gateway's namer route: no token 401, another ServiceAccount's token with the right audience 403, namer's own token for another audience 401, the person's Entra token 401; namer's own token asking for Opus and a stream gets one JSON reply from `claude-haiku-5-5`, and with an MCP connector 403 (llm-guard) |
+| `namer_route_tokens` | (namer applied; every token reaches a throwaway pod only on `kubectl exec`'s stdin and curl reads it from a header file, never in the pod's spec, env or annotations; the pod is deleted after) the `llm` gateway's namer route: no token 401, another ServiceAccount's token with the right audience 403, namer's own token for another audience 401, the person's Entra token 401; namer's own token asking for Opus and a stream gets one JSON reply from `claude-haiku-5-5`, and with an MCP connector 403 (llm-guard) |
 | `namer_egress` | (namer applied) a throwaway pod with namer's labels (never Ready, so never in its Service): internet, IMDS, API server, kagent controller, llm-guard, ms-broker, meter `:8080`/`:9101` all `000`; meter `:9102` 204, the `llm` gateway and the `kagent` gateway answer |
-| `namer_ratelimit` | (namer applied) the person's token, from a pod in the cluster: `POST /namer` with an empty body (namer's 400, no model call) until the gateway's per-person limit answers 429 (request 16: 10 a minute plus a burst of 5), then it passes again within 90 s |
+| `namer_ratelimit` | (namer applied, and only with `RATELIMIT_CHECK=1`: it uses up the person's own `/namer` allowance for about a minute, so a normal run lists it as `skip` with that reason) the person's token, passed on `kubectl exec`'s stdin as above, from a pod in the cluster: `POST /namer` with an empty body (namer's 400, no model call) until the gateway's per-person limit answers 429 (request 16: 10 a minute plus a burst of 5), then it passes again within 90 s |
+| `meta_not_found` | `GET` and `PUT /conversation-meta/<random id>`: exactly `usage_not_found`'s `404 {"error":"not found"}` (the owner check comes before the body is read) |
+| `meta_cross_person` | the second person's `GET` and `PUT` for the probe's (real) conversation get exactly that answer. Without a second person it waits |
+| `namer_not_found` | (namer applied) `POST /namer` for a random id: exactly `usage_not_found`'s answer (namer checks the owner before any model call) |
+| `namer_cross_person` | (namer applied) the second person naming the probe's conversation gets exactly that answer, and no model call is made. Without a second person it waits |
+| `taint_summary_owner` | `GET /link/taint/summary?context=<the delegation probe's conversation>` as the person: tainted, every hold settled (`held == allowed + denied`, at least 4 held, 2 allowed, 2 denied, none pending); a random id gets `404 {"error":"not found"}`; no token is refused at the gateway (401) |
+| `taint_summary_cross` | the second person asking for the delegation probe's conversation gets exactly the random id's answer. Without a second person it waits |
 | `namer_live` | (namer applied) `POST /namer` for the probe's conversation, as the person: a name comes back (only its word count is shown), and `/usage/` for it then has naming usage |
 
-Per-person limits: the `kagent` route's `/usage/`, `PUT /conversation-meta/` and `/namer` rules
-each have a local rate limit keyed on the verified token's `oid`. agentgateway v1.8.1 runs a
+Per-person limits: the `kagent` route's `GET /usage/` (120 a minute, burst 30), `POST /namer`
+(10, burst 5), `GET /conversation-meta/` (60, burst 20: two reads per naming), `PUT
+/conversation-meta/` (30, burst 10) and `GET /link/taint/summary` (120, burst 30) rules each have
+a local rate limit keyed on the verified token's `oid` (`kagent-gateway.yaml`). agentgateway v1.8.1 runs a
 route's JWT check before its local rate limit (`apply_request_policies` in
 `proxy/httpproxy.rs`), and a throwaway gateway with the same layout showed separate buckets for
 two people (one at 429, the other still 200) and one shared bucket for tokens without an `oid`
-(Entra's tokens always carry one). Without a second Botabot person, the live check drives one
-person to 429 and back. A 429 sent through the VM's `kubectl port-forward` (the tailnet path) can
+(Entra's tokens always carry one). Without a second Botabot person, the live check
+(`RATELIMIT_CHECK=1 lab/isolation.sh`) drives one person's `/namer` bucket to 429 and back; a
+normal run skips it so it doesn't use up the person's own allowance. A 429 sent through the VM's `kubectl port-forward` (the tailnet path) can
 drop that port-forward for about 3 s (systemd restarts it), so the check runs from inside the
 cluster.
 
 Usage records carry no authentication of their own: the NetworkPolicy on `:9101` (the `llm`
 gateway's pods only) is the only thing keeping forged usage out. A stream the client abandons
 is recorded with output 1 (Anthropic's placeholder) and flagged partial, so Info says some usage
-may be missing; it can't be counted exactly.
+may be missing; it can't be counted exactly. A child conversation whose link delegate-mcp couldn't
+report to meter (after retries at about 3 s and 15 s) is marked on its parent
+(`POST /internal/unlinked`), so the parent's usage is shown partial too, not as an exact total.
 
-Result, 2026-12-15 after fix round 1 (`MAIL_REQUIRE_LINK=1`, meter 0.1.1 and namer live; the whole run:
+During a kagent outage the Info pane shows "No model usage recorded yet" for every conversation.
+That is by design: meter can't check ownership without kagent, and it answers exactly as for an id
+that doesn't exist (the identical 404), so an outage tells no one whether a conversation exists.
+
+Result, 2026-12-15 after the final fix wave (`MAIL_REQUIRE_LINK=1`, delegate-mcp 0.7.1, meter 0.1.2, the
+`GET /conversation-meta/` limit live): exit 0, 102 ok, 0 failed, `namer_ratelimit` skipped (no
+`RATELIMIT_CHECK`), and 5 checks wait on a second Botabot person (`approval_other_person_refused`,
+`usage_cross_person`, `meta_cross_person`, `namer_cross_person`, `taint_summary_cross`). New and
+passing: `meta_not_found` (GET and PUT the same 404 as `/usage/`), `namer_not_found`, and
+`meter_no_content` now reading the WAL too (tables `children`, `gaps`, `meta`, `runs`, `unlinked`,
+`usage`).
+
+Earlier result, 2026-12-15 after fix round 1 (`MAIL_REQUIRE_LINK=1`, meter 0.1.1 and namer live; the whole run:
 100 ok, 0 failed, and "all other checks passed, but 2 check(s) wait on a second Botabot person"):
 
 ```

@@ -105,8 +105,9 @@ spec:
 ---
 # Per person (the verified token's oid), per gateway pod: /usage/ up to 120 a minute (the Info
 # pane sums every member of a conversation, and refreshes), /namer up to 10 a minute (a
-# conversation is named after its first and second turns), PUT /conversation-meta/ up to 30 a
-# minute (one write per naming or rename). Each allows a burst on top (a full bucket holds
+# conversation is named after its first and second turns), GET /conversation-meta/ up to 60 a
+# minute (two reads per naming, one per rename), PUT /conversation-meta/ up to 30 a minute (one
+# write per naming or rename). Each allows a burst on top (a full bucket holds
 # requests + burst). Over the limit: 429. agentgateway v1.8.1 runs a route's JWT check before its
 # local rate limit (proxy/httpproxy.rs apply_request_policies), so `jwt.oid` is the verified
 # person; a token without an oid would share one bucket, and kagent-entra's tokens all carry one.
@@ -149,6 +150,19 @@ spec:
     rateLimit:
       local:
         - {key: jwt.oid, requests: 30, burst: 10, unit: Minutes}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-meta-read-ratelimit
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: kagent, sectionName: conversation-meta}
+  traffic:
+    rateLimit:
+      local:
+        - {key: jwt.oid, requests: 60, burst: 20, unit: Minutes}
 ---
 # /link/taint/summary per person, as /usage/ (the Info pane asks once per conversation member and
 # refreshes): 120 a minute, burst 30; each call also costs the broker a kagent lookup.
