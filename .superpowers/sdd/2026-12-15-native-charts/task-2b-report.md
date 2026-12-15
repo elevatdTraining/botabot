@@ -97,3 +97,15 @@ Commits: `839b891` (delegate-mcp, ms-broker source), `6f9f05d` (app, lab, isolat
 - **Deploy**: delegate-mcp:0.8.1 built on the VM from `git archive HEAD`. `kubectl diff` showed only the image change; applied and rolled out.
 - **Tests**: app 163 pass; delegate-mcp 11 + 46 pass; ms-broker 106 pass. Clippy is clean for the touched files and crates.
 - **Isolation**: `MAIL_REQUIRE_LINK=1 lab/isolation.sh` exits 0. Final line: "all other checks passed, but 6 check(s) wait on a second Botabot person". It includes `chart_ref_forged ok` and `coder_chart_ref ok` (6 series, 52 rows).
+
+## Final fix wave
+
+- **Isolation.md**: the "Charts result … after Task 2b" block is now filled in. Last time it came out empty because ANSI colour codes broke my grep. It now holds the charts rows from a fresh live run against delegate-mcp 0.8.1, including `chart_ref_forged`. That run: `MAIL_REQUIRE_LINK=1 lab/isolation.sh` exit 0, final line "all other checks passed, but 6 check(s) wait on a second Botabot person", no FAIL.
+- **charts.yaml**: the comment on the charts-agents policy now says CHARTS_FROM is `kagent/assistant,kagent/coder`, and that the probe's token gets the 403. `kubectl diff` was empty, so nothing was applied.
+- **App** (`src/session.rs`):
+  - A failed child load is retried once after 3 s (`chart_load_retry`, tested). If it fails a second time, the refs show "couldn't be loaded".
+  - Refresh (`reload_history`) clears the failure counts and starts afresh. Reopening a conversation is a new session, so it starts afresh too.
+  - A load now resolves only the calls it was started for. A ref that names a child whose load is already in flight waits for it, then gets a load of its own if that load didn't cover it. It is never resolved against a list read before it arrived.
+  - App tests: 164 pass. Clippy is clean for the touched files.
+- **ms-broker**: Cargo version 0.4.5; the test is renamed to `charts_from_defaults_to_the_assistant_and_coder`. 106 tests pass. Not rebuilt or deployed: the lab still runs the 0.4.4 image with CHARTS_FROM set by env.
+- **Parked as asked**: the 400-entry window and the needs_input case.
