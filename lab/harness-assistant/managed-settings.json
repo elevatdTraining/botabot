@@ -9,6 +9,7 @@
       "mcp__polygon__polygon_previous_close",
       "mcp__polygon__polygon_ticker_details",
       "mcp__polygon__polygon_ticker_news",
+      "mcp__charts__show_chart",
       "mcp__linear__save_issue",
       "mcp__linear__save_comment",
       "mcp__linear__get_issue",
@@ -90,6 +91,9 @@
     },
     {
       "serverName": "polygon"
+    },
+    {
+      "serverName": "charts"
     },
     {
       "serverName": "linear"

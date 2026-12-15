@@ -6,6 +6,7 @@
 #     kagent gateway (:8083), ms-broker's taint API (:8083) and the Kubernetes API (its own ConfigMaps). Who may talk to whom inside the cluster is the job of
 #     the ingress policies (kagent-auth.yaml, git-broker.yaml, mail.yaml, Substrate's own) and
 #     of Substrate's egress for sandboxes; this file does not loosen or replace them.
+#   - nothing at all, not even DNS, for `charts`: charts-mcp only answers the tools gateway.
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:
 #       agentgateway-system: the gateways and the WIF refresher (Anthropic, Exa, Linear,
 #                            Entra's signing keys). Which sites each reaches is the gateway's
@@ -45,6 +46,8 @@
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+---
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "charts", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "default", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---

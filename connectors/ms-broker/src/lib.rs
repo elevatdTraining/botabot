@@ -39,7 +39,7 @@ pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
 pub use link::link_router;
 pub use store::{Counts, KubeStore, Link, LinkStore, MemoryStore};
-pub use taint::{taint_router, tools_authz_router};
+pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
 
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
@@ -102,6 +102,8 @@ pub struct Config {
     pub mail_agents: Vec<String>,
     /// The agents whose sessions may delegate (`DELEGATE_FROM`).
     pub delegate_from: Vec<String>,
+    /// The agents whose sessions may call a tool on the charts route (`CHARTS_FROM`).
+    pub charts_from: Vec<String>,
     /// The Botabot server API's scope, `api://<server>/access_as_user` (`SERVER_SCOPE`).
     pub server_scope: String,
     /// The blueprint and each agent's identity (`BLUEPRINT_APP_ID`, `AGENT_IDS`).
@@ -145,6 +147,13 @@ pub fn delegate_from(setting: Option<&str>) -> Vec<String> {
     agent_list(setting, &["kagent/assistant", "kagent/probe"])
 }
 
+/// The agents that may call `show_chart` (any tool on the charts route, [`CHARTS_PATH`]):
+/// `CHARTS_FROM`, default `kagent/assistant,kagent/probe` (the probe has exactly the assistant's
+/// reach, for the isolation proof).
+pub fn charts_from(setting: Option<&str>) -> Vec<String> {
+    agent_list(setting, &["kagent/assistant", "kagent/probe"])
+}
+
 /// An id that goes into a URL: letters, digits, `-` and `.` only.
 fn plain_id(v: &str) -> bool {
     v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
@@ -171,7 +180,7 @@ impl Config {
     /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
     /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
-    /// `DELEGATE_FROM` ([`delegate_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]),
+    /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]),
     /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
@@ -220,6 +229,7 @@ impl Config {
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
             delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
+            charts_from: charts_from(get("CHARTS_FROM").as_deref()),
             server_scope: {
                 let scope = var("SERVER_SCOPE")?;
                 if !api_scope(&scope) {

@@ -15,6 +15,11 @@
 //!   so is an empty POST body (the gateway may have dropped one too big to forward). A call whose
 //!   arguments carry hidden characters ([`is_hidden`]) or that is too long to show whole
 //!   ([`FULL_CHARS`]) is held for the person to see, escaped, and can only be denied.
+//! - **The charts route** (`:8084`, path [`CHARTS_PATH`], which the charts route's ext_authz
+//!   sends whatever the request's path): a `tools/call` there passes only from a session of an
+//!   agent on `CHARTS_FROM` (the assistant and its probe), and is never held: `show_chart` sends
+//!   nothing out. Housekeeping (initialize, tools/list, GET, DELETE) passes without an identity;
+//!   a body that can't be read with certainty is refused.
 //! - **The person** (`:8080`, routes in [`crate::link`]): lists their held calls and allows or
 //!   denies each. An approval is for that exact call (session, tool, arguments) and is spent by
 //!   the first request that uses it.
@@ -51,7 +56,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -66,6 +71,9 @@ use crate::{Broker, bearer, error_json};
 
 /// The tools whose arguments leave the person's control (MCP tool names, exact).
 pub const GATED_TOOLS: [&str; 4] = ["web_fetch_exa", "web_search_exa", "save_issue", "save_comment"];
+/// The path the charts route's ext_authz asks on (charts.yaml): every request there is checked
+/// against `CHARTS_FROM`.
+pub const CHARTS_PATH: &str = "/charts";
 /// git-broker ops that are gated (prefixes of `op`).
 pub const GATED_OPS: [&str; 2] = ["git push ", "pull request "];
 /// The start of every refusal for want of a confirmation.
@@ -783,6 +791,12 @@ impl<'de> Visitor<'de> for StrictVisitor {
 /// stream) or a DELETE (closing the MCP session); on a POST it's unreadable: the gateway may have
 /// dropped a body too big to forward, so it fails closed.
 fn gated_calls(method: &Method, body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
+    tool_calls(method, body, |name| GATED_TOOLS.contains(&name))
+}
+
+/// The `tools/call`s in a JSON-RPC body whose tool name `pick` chooses, as (tool, arguments);
+/// `Err` when the body can't be read with certainty (see [`gated_calls`]).
+fn tool_calls(method: &Method, body: &[u8], pick: impl Fn(&str) -> bool) -> Result<Vec<(String, Value)>, ()> {
     if body.len() >= FORWARDED_MAX {
         // The gateway cuts a longer body to this size (seen with mocks): never read a prefix.
         return Err(());
@@ -804,7 +818,7 @@ fn gated_calls(method: &Method, body: &[u8]) -> Result<Vec<(String, Value)>, ()>
         }
         let Some(Value::Object(mut params)) = m.remove("params") else { return Err(()) };
         let Some(Value::String(name)) = params.remove("name") else { return Err(()) };
-        if GATED_TOOLS.contains(&name.as_str()) {
+        if pick(&name) {
             out.push((name, params.remove("arguments").unwrap_or(Value::Null)));
         }
     }
@@ -1244,9 +1258,13 @@ pub fn tools_authz_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
 async fn tools_check<S: LinkStore>(
     State(b): State<Arc<Broker<S>>>,
     method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if uri.path() == CHARTS_PATH {
+        return charts_check(&b, &method, &headers, &body).await;
+    }
     let calls = gated_calls(&method, &body);
     if matches!(calls, Ok(ref c) if c.is_empty()) {
         // Housekeeping and ungated tools: nothing to decide.
@@ -1305,6 +1323,41 @@ async fn tools_check<S: LinkStore>(
     }
     count(&b, session, held(new));
     error_json(StatusCode::FORBIDDEN, &first.message())
+}
+
+/// The charts route: any `tools/call` needs a session of an agent on `CHARTS_FROM`; nothing is
+/// held (the tool sends nothing out, so taint doesn't matter). Audit lines name the session,
+/// person, agent and decision, never the chart.
+async fn charts_check<S: LinkStore>(b: &Broker<S>, method: &Method, headers: &HeaderMap, body: &[u8]) -> Response {
+    let calls = match tool_calls(method, body, |_| true) {
+        Ok(c) if c.is_empty() => return StatusCode::OK.into_response(),
+        Ok(c) => c,
+        Err(()) => {
+            log::info!("audit route=charts decision=deny-unreadable");
+            return error_json(StatusCode::FORBIDDEN, "unreadable request");
+        }
+    };
+    let owner = match owner(b, bearer(headers).unwrap_or("")).await {
+        Ok(o) => o,
+        Err(OwnerError::Refused(status, m)) => return error_json(status, &m),
+        Err(OwnerError::Down(m)) => return error_json(StatusCode::BAD_GATEWAY, &m),
+    };
+    let tools: String = calls.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(",").chars().take(100).collect();
+    let allowed = b.config().charts_from.contains(&owner.agent);
+    let decision = if allowed { "allow-agent" } else { "deny-agent" };
+    // Tool names are free text from the caller: capped and escaped.
+    log::info!(
+        "audit session={} person={} agent={} tool={} decision={decision}",
+        owner.session,
+        owner.creator,
+        owner.agent,
+        tools.escape_default()
+    );
+    if allowed {
+        StatusCode::OK.into_response()
+    } else {
+        error_json(StatusCode::FORBIDDEN, &format!("{} may not use show_chart", owner.agent))
+    }
 }
 
 #[cfg(test)]

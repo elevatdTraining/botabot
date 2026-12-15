@@ -2,7 +2,7 @@
 """Writes lab/cluster/egress.yaml: no internet from the cluster except named pods."""
 import json, pathlib
 
-NAMESPACES = ["agentgateway-system", "ate-system", "default", "delegate", "git-broker", "kagent",
+NAMESPACES = ["agentgateway-system", "ate-system", "charts", "default", "delegate", "git-broker", "kagent",
               "kube-node-lease", "kube-public", "kube-system", "llm-guard", "local-path-storage", "mail", "meter",
               "podcertificate-controller-system", "polygon", "tailscale"]
 # kube-system: only CoreDNS is a pod-network pod there (etcd, the API server, controller manager,
@@ -41,6 +41,9 @@ NARROW = {
               {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
                "ports": [{"protocol": "TCP", "port": 8083}]}],
 }
+# Namespaces with no egress at all, not even DNS: only the default deny. charts-mcp (charts.yaml)
+# only answers the tools gateway; it never dials anything.
+NO_EGRESS = {"charts"}
 # (namespace, pod selector, ports, extra egress rules)
 INTERNET = [
     ("agentgateway-system", {}, HTTPS, []),
@@ -75,6 +78,8 @@ def np(name, ns, selector, egress=None):
 docs = []
 for ns in NAMESPACES:
     docs.append(np("egress-default-deny", ns, {}))
+    if ns in NO_EGRESS:
+        continue
     if ns in NARROW:
         docs.append(np("egress-in-cluster", ns, {}, NARROW[ns]))
     else:

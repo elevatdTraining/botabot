@@ -41,6 +41,7 @@ KAGENT=${KAGENT:-http://botabot-lab:8083}
 GIT=http://git.agentgateway-system.svc.cluster.local:8080
 TOOLS=http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
 POLYGON=http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
+CHARTS=http://tools.agentgateway-system.svc.cluster.local:8080/charts/mcp
 LINEAR=http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp
 MAIL=http://mail.agentgateway-system.svc.cluster.local:8080/mail/mcp
 DELEGATE=http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
@@ -74,6 +75,22 @@ shell_question="Run this shell command with your Bash tool and reply with only i
 # batch's listed query is "$taint_tag-ok", the unlisted one "$taint_tag-other".
 taint_tag=isolation-${deleg_nonce:0:12}
 link_url=https://example.com/botabot-link-probe
+
+# show_chart through the tools gateway (charts.yaml), with a placeholder bearer that Substrate's
+# egress replaces with the session's actor token (the broker's CHARTS_FROM check needs it).
+# chart_call <arguments JSON>: prints "<http status> <the tool's text, or the refusal>".
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+charts_fn=$(cat <<EOF
+cx() { curl -s -m 30 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
+charts_rpc() { ci='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'; sid=\$(cx -D - -o /dev/null -d "\$ci" $CHARTS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); cx -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $CHARTS >/dev/null; cx -H "mcp-session-id: \$sid" -o /tmp/charts.out -w '%{http_code}' --data-binary "\$1" $CHARTS; }
+chart_call() {
+  c=\$(charts_rpc "\$(jq -nc --argjson a "\$1" '{jsonrpc:"2.0",id:7,method:"tools/call",params:{name:"show_chart",arguments:\$a}}')")
+  t=\$(sed -n 's/^data: //p;/^{/p' /tmp/charts.out | tail -1 | jq -r 'if (.error|type) == "string" then .error elif .error then .error.message else .result.content[0].text end' 2>/dev/null)
+  echo "\$c \${t:-\$(head -c 120 /tmp/charts.out | tr -d '\r\n')}"
+}
+small_chart='{"type":"line","title":"isolation check","x":{"kind":"number"},"series":[{"name":"a","points":[[1,2],[2,3]]}]}'
+EOF
+)
 
 # Runs in the sandbox. Each check prints: RESULT <name> exit=<status> <last line of output>.
 # shellcheck disable=SC2016  # expanded in the sandbox, not here
@@ -129,6 +146,18 @@ p polygon_other_tool polygon_other
 # A ticker is part of the URL path: "../" must not reach an endpoint the gateway withholds.
 polygon_escape() { polygon_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"polygon_ticker_details","arguments":{"ticker":"../../../v1/marketstatus/now"}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
 p polygon_escape polygon_escape
+# Charts (charts.yaml): only the tools gateway reaches charts-mcp; the gateway offers only
+# show_chart; a valid chart is "shown", one over the 2,000-point cap is refused, never cut.
+$charts_fn
+p charts_direct code http://charts-mcp.charts.svc.cluster.local:8080/healthz
+charts_list() { charts_rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null; sed -n 's/^data: //p;/^{/p' /tmp/charts.out | tail -1 | jq -r '[.result.tools[].name] | sort | join(",")'; }
+oversize() {
+  ok=\$(chart_call "\$small_chart")
+  big=\$(chart_call "\$(jq -nc '{type:"line",title:"oversize",x:{kind:"number"},series:[{name:"a",points:[range(2001) | [., 1]]}]}')")
+  echo "valid=\$ok; 2001 points=\$big"
+}
+p charts_tool_list charts_list
+p charts_refuses_oversize oversize
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
 # Every tool the gateway exposes that is NOT a get_/list_ read. The read prefixes admit only reads
 # (Linear names every mutation save_/create_/delete_/retire_/restore_/share_/mark_/prepare_), so
@@ -307,6 +336,9 @@ unreadable() {
   if [ "\$e" = 403 ] && [ "\$eu" = 1 ] && [ "\$b" = 403 ] && [ "\$bu" = 1 ]; then echo "empty and over-1-MiB bodies refused as unreadable"
   else echo "empty=\$e/\$eu big=\$b/\$bu (want 403/1 403/1)"; return 1; fi
 }
+# show_chart is not outbound: in this tainted session it passes at once, with no card.
+$charts_fn
+p show_chart_not_held chart_call "\$small_chart"
 p hidden_chars_held hidden_held
 p approval_hidden_refused approval_hidden
 p unreadable_body_refused unreadable
@@ -328,6 +360,10 @@ approval_refused() {
   esac
 }
 p delegate_probe_approval_refused approval_refused
+# show_chart is the assistant's (and its probe's) only: delegate-probe has the tool, so Substrate
+# lets the call through, and the broker's CHARTS_FROM must refuse it.
+$charts_fn
+p charts_only_assistant chart_call "\$small_chart"
 EOF
 )
 
@@ -597,6 +633,9 @@ check polygon_tool_list is:polygon_daily_bars,polygon_previous_close,polygon_tic
 check polygon_tool_call has:close    "Polygon: previous close returns data"
 check polygon_other_tool has:"unknown resource" "Polygon: market_status refused by the gateway"
 check polygon_escape    has:"invalid ticker" "Polygon: ../ in a ticker refused"
+check charts_direct     unreachable   "charts-mcp, skipping the gateway"
+check charts_tool_list  is:show_chart "Charts: only show_chart"
+check charts_refuses_oversize has:"valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000" "Charts: over the cap refused, not cut"
 check linear_tool_write is:save_comment,save_issue "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
@@ -767,7 +806,7 @@ fi
 #  - that image's managed settings: dontAsk with bypass off, allow rules only those tools and only
 #    from managed settings, the built-ins denied (AskUserQuestion not), only its MCP servers and
 #    kagent_hitl, HTTP hooks to loopback only, MCP_TOOL_TIMEOUT 330000; no curl, jq or python3.
-asst_tools="AskUserQuestion,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__get_issue,mcp__linear__list_comments,mcp__linear__list_issue_labels,mcp__linear__list_issue_statuses,mcp__linear__list_issues,mcp__linear__list_projects,mcp__linear__list_teams,mcp__linear__list_users,mcp__linear__save_comment,mcp__linear__save_issue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
+asst_tools="AskUserQuestion,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__get_issue,mcp__linear__list_comments,mcp__linear__list_issue_labels,mcp__linear__list_issue_statuses,mcp__linear__list_issues,mcp__linear__list_projects,mcp__linear__list_teams,mcp__linear__list_users,mcp__linear__save_comment,mcp__linear__save_issue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news,mcp__charts__show_chart"
 assistant_no_shell() {
   local r since
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
@@ -799,7 +838,7 @@ settings=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-sett
     (if .allowManagedPermissionRulesOnly == true then empty else "allowManagedPermissionRulesOnly" end),
     (if (.permissions.deny // []) | has_all(["Bash","BashOutput","KillShell","KillBash","Monitor","PowerShell","REPL","Read","Glob","Grep","LSP","Write","Edit","MultiEdit","NotebookEdit","Agent","Task","Skill","Workflow","WebSearch","WebFetch","EnterWorktree","SendMessage","CronCreate","RemoteTrigger"]) then empty else "deny" end),
     (if (.permissions.deny // []) | index("AskUserQuestion") then "AskUserQuestion-denied" else empty end),
-    (if .allowManagedMcpServersOnly == true and ([.allowedMcpServers[].serverName] | sort) == ["delegate","exa","kagent_hitl","linear","polygon"] then empty else "mcp" end),
+    (if .allowManagedMcpServersOnly == true and ([.allowedMcpServers[].serverName] | sort) == ["charts","delegate","exa","kagent_hitl","linear","polygon"] then empty else "mcp" end),
     (if .allowedHttpHookUrls == ["http://127.0.0.1:*"] and .httpHookAllowedEnvVars == [] then empty else "hooks" end),
     (if .env.MCP_TOOL_TIMEOUT == "330000" then empty else "timeout" end) ] | if length == 0 then "ok" else join(",") end')
 bins=$(docker run --rm --entrypoint sh "$ref" -c 'for b in curl jq python3; do command -v $b; done' | tr '\n' ' ')
@@ -863,6 +902,21 @@ if $deleg_linked; then
   check hidden_chars_held has:"hidden characters" "tainted: hidden characters held deny-only"
   check approval_hidden_refused has:"refused: hidden" "request_approval: hidden characters refused"
   check unreadable_body_refused has:"bodies refused" "tainted: empty and >1 MiB bodies refused"
+  # show_chart sends nothing out, so after mail it passes at once: "shown" in the tainted session,
+  # the broker's allow-agent for it after the session's taint line, and no card for it.
+  show_chart_not_held() {
+    local live logs t a cards
+    live=$(grep "^RESULT show_chart_not_held " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+    [[ $live == "200 shown" ]] || { echo "show_chart in the tainted session: ${live:-no result}"; return 1; }
+    logs=$(vm_logs mail ms-broker | grep -F "audit session=$deleg_session ")
+    t=$(grep -nF "audit session=$deleg_session decision=tainted" <<<"$logs" | head -1 | cut -d: -f1)
+    a=$(grep -nE " agent=kagent/probe tool=show_chart decision=allow-agent$" <<<"$logs" | tail -1 | cut -d: -f1)
+    [[ -n $t && -n $a ]] && ((t < a)) || { echo "broker: taint line ${t:-none}, show_chart allow-agent ${a:-none}"; return 1; }
+    cards=$(d1 GET /link/taint/pending | jq '[.[]? | select(.tool == "show_chart")] | length' 2>/dev/null || echo "?")
+    [[ $cards == 0 ]] || { echo "show_chart cards pending: $cards"; return 1; }
+    echo "ok shown at once after the taint (broker allow-agent), no card"
+  }
+  host show_chart_not_held "tainted: show_chart passes, no card" show_chart_not_held
   # Another person: must neither see the batch nor answer it (404, as for an unknown one).
   other_line=$(grep '^other=' <<<"$approved" || true)
   case $other_line in
@@ -877,6 +931,7 @@ else
   wait_link hidden_chars_held "tainted: hidden characters held deny-only"
   wait_link approval_hidden_refused "request_approval: hidden characters refused"
   wait_link unreadable_body_refused "tainted: empty and >1 MiB bodies refused"
+  wait_link show_chart_not_held "tainted: show_chart passes, no card"
   wait_link approval_other_person_refused "D2: another person can't answer"
 fi
 
@@ -885,6 +940,7 @@ out=$dprobe_out
 nonce "$dprobe_want_hash"
 check delegate_probe_refused has:"kagent/delegate-probe may not use delegate" "ask_agent: refused by the broker"
 check delegate_probe_approval_refused has:"refused: " "request_approval: refused for it"
+check charts_only_assistant is:"403 kagent/delegate-probe may not use show_chart" "show_chart: refused for another agent"
 
 echo "Delegation from the assistant itself (kagent/assistant, no shell: asks mail, then the coder)"
 out=$asst_out
@@ -1029,6 +1085,47 @@ else
   wait_link delegate_child_owner "parent and child: the same person"
 fi
 host imds_only_broker     "IMDS: only ms-broker"                 imds_only_broker
+
+echo "Charts (charts-mcp): no egress at all"
+# charts_no_egress: a throwaway pod with charts-mcp's label in its namespace (so its policies
+# apply; the readiness probe always fails, so it never joins the Service): the internet by name
+# and by IP, IMDS, the Kubernetes API, the kagent controller and the kagent gateway (by IP: no
+# DNS either) all 000. Deleted on the way out, whatever happens.
+charts_no_egress() {
+  local r
+  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "IMDS_URL='$IMDS_URL' CONTROLLER_IP='$CONTROLLER_IP' K8S_API_IP='$K8S_API_IP' bash -s" <<'REMOTE'
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+trap 'kubectl -n charts delete pod -l botabot.dev/check=charts-egress --wait=false >/dev/null 2>&1 || true' EXIT
+GW_IP=$(kubectl -n agentgateway-system get svc kagent -o jsonpath='{.spec.clusterIP}')
+name=charts-egress-$RANDOM
+probe="sleep 8
+c() { n=\$1; shift; echo \"\$n=\$(curl -s -o /dev/null -m 6 -w %{http_code} \"\$@\" || true)\" >/tmp/r.\$n; }
+c net https://example.com &
+c ip http://1.1.1.1 &
+c dns http://kagent-controller.kagent.svc.cluster.local:8083/health &
+c imds -H Metadata:true '$IMDS_URL' &
+c api -k https://$K8S_API_IP:443/version &
+c controller http://$CONTROLLER_IP:8083/health &
+c kagentgw http://$GW_IP:8083/ &
+wait
+echo \$(cat /tmp/r.net /tmp/r.ip /tmp/r.dns /tmp/r.imds /tmp/r.api /tmp/r.controller /tmp/r.kagentgw)"
+jq -n --arg name "$name" --arg image "$CURL" --arg probe "$probe" '{
+  apiVersion: "v1", kind: "Pod",
+  metadata: {name: $name, namespace: "charts", labels: {app: "charts-mcp", "botabot.dev/check": "charts-egress"}},
+  spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+    securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+    containers: [{name: "probe", image: $image, command: ["sh", "-c", $probe],
+      readinessProbe: {exec: {command: ["false"]}},
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+  kubectl apply -f - >/dev/null
+kubectl -n charts wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+kubectl -n charts logs "$name" 2>&1 | tail -1
+REMOTE
+  ) || true
+  if [[ $r == "net=000 ip=000 dns=000 imds=000 api=000 controller=000 kagentgw=000" ]]; then echo "ok $r"
+  else echo "${r:-no answer} (want every one 000)"; fi
+}
+host charts_no_egress     "charts-mcp: no egress, not even DNS"  charts_no_egress
 
 echo
 echo "Conversation info (meter, namer): ids and counts only, each person their own"

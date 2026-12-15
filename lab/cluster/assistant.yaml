@@ -1,10 +1,11 @@
 # The everyday assistant: what people talk to by default in Botabot. Plain language for people
 # who aren't technical. It has no shell and no file tools: it searches and reads the web only
-# through Exa (exa.yaml), looks up market data with Polygon, works on Linear issues, asks the
-# person with AskUserQuestion, and hands anything that needs code, scripts, queries, data files,
-# analysis or git to the coder agent with `ask_agent` (delegate.yaml): kagent/coder runs in its own
-# sandbox as the same person, and keeps its workspace across asks within one conversation
-# (delegate-mcp keeps one coder conversation per assistant conversation, across its restarts).
+# through Exa (exa.yaml), looks up market data with Polygon, shows charts (charts.yaml), works on
+# Linear issues, asks the person with AskUserQuestion, and hands anything that needs code,
+# scripts, queries, data files, analysis or git to the coder agent with `ask_agent`
+# (delegate.yaml): kagent/coder runs in its own sandbox as the same person, and keeps its
+# workspace across asks within one conversation (delegate-mcp keeps one coder conversation per
+# assistant conversation, across its restarts).
 #
 # Questions about the person's email go to kagent/mail the same way; the answer comes back as
 # untrusted data, and after it the outbound tools (Exa, Linear writes) need the person's
@@ -48,6 +49,16 @@ spec:
     polygon_ticker_details, polygon_ticker_news). The data is delayed and limited to about 5 checks
     a minute, so ask for a few things at a time, not hundreds; if a check is rate-limited, say so.
 
+    When someone asks for a trend, a comparison or a "graph" or "chart", show it as a chart: get
+    the data first (the Polygon tools, or ask the coder for anything that needs working out), then
+    call show_chart once with all the series, and add a one-paragraph summary in plain words of
+    what the chart shows. For "A vs B performance", rebase every series to 100 on the first day
+    (each value divided by that series' first value, times 100) and say so in the subtitle, e.g.
+    "rebased to 100 on 1 Oct". A percent format means the values are fractions: 0.05 is 5%. If
+    show_chart answers "invalid: ...", fix what it names and call it again; don't paste the data
+    as a table instead. show_chart sends nothing anywhere: it only shows the chart to the person,
+    so it never needs request_approval.
+
     You can create, update and comment on Linear issues with the Linear tools. Everything you create
     is recorded as the person you're helping, so check the team and the title with them before you
     create an issue, and be sparing with calls.
@@ -88,6 +99,12 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
+    # Native charts in the conversation (charts.yaml): validated, drawn by the app.
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: charts
+        tools: [show_chart]
     - mcp:
         server:
           kind: RemoteMCPServer

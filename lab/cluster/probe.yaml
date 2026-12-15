@@ -1,5 +1,5 @@
 # The isolation proof's probe (lab/isolation.sh): an agent with exactly the assistant's reach
-# (same `claude-locked` harness, same egress, same Exa, Polygon, Linear and delegate tools), whose
+# (same `claude-locked` harness, same egress, same Exa, Polygon, charts, Linear and delegate tools), whose
 # only job is to run the probe script it's given and return the raw output. Sandboxes are gVisor
 # sandboxes inside Substrate's atelet, not pods, so `kubectl exec` can't reach one; this runs the
 # checks where agents run.
@@ -30,6 +30,12 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
+    # Same reach as the assistant (charts.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: charts
+        tools: [show_chart]
     # Same reach as the assistant (linear.yaml).
     - mcp:
         server:

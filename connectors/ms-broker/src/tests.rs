@@ -77,6 +77,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         link_ttl: ttl,
         mail_agents: crate::mail_agents(None),
         delegate_from: crate::delegate_from(None),
+        charts_from: crate::charts_from(None),
         server_scope: SERVER_SCOPE.into(),
         agent_ids: agent_ids(),
         uami_client_id: testutil::UAMI.into(),
@@ -852,12 +853,14 @@ fn from_env_reads_every_setting() {
     assert_eq!(c.imds_url, crate::DEFAULT_IMDS_URL);
     assert_eq!(c.mail_agents, crate::mail_agents(None));
     assert_eq!(c.delegate_from, crate::delegate_from(None));
+    assert_eq!(c.charts_from, crate::charts_from(None));
     assert_eq!(c.blueprint_scope(), "api://0b1c-bp/access_as_user");
     assert_eq!(c.person_clients, ["dd-4", "04b07795-8ddb-461a-bbee-02f9e1bf7b46"]);
     assert_eq!(c.kagent_gateway_url, "http://kagent.agentgateway-system.svc.cluster.local:8083");
 
     let c = Config::from_lookup(env(&[
         ("DELEGATE_FROM", Some("kagent/assistant")),
+        ("CHARTS_FROM", Some("kagent/assistant")),
         ("MAIL_AGENTS", Some("kagent/mail")),
         ("IMDS_URL", Some("http://127.0.0.1:1/")),
         ("TOKEN_BASE_URL", Some("http://127.0.0.1:2/")),
@@ -866,6 +869,7 @@ fn from_env_reads_every_setting() {
     .unwrap();
     assert_eq!(c.kagent_gateway_url, "http://127.0.0.1:3");
     assert_eq!(c.delegate_from, ["kagent/assistant"]);
+    assert_eq!(c.charts_from, ["kagent/assistant"]);
     assert_eq!(c.mail_agents, ["kagent/mail"]);
     assert_eq!((c.imds_url.as_str(), c.token_base_url.as_str()), ("http://127.0.0.1:1", "http://127.0.0.1:2"));
 }
@@ -1347,6 +1351,97 @@ async fn gated_call_needs_a_person_session() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     let r = lab.tool("sched-assist", "web_search_exa", json!({"query": "a"})).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
+// --- The charts route (`/charts` on `:8084`): only CHARTS_FROM's agents call a tool there ---
+
+impl Lab {
+    /// The tools gateway's ext_authz as the charts route calls it (path `/charts`).
+    async fn charts(&self, method: &str, actor_token: Option<&str>, body: impl Into<String>) -> Reply {
+        send(crate::tools_authz_router(self.broker.clone()), method, crate::CHARTS_PATH, actor_token, body.into()).await
+    }
+}
+
+fn chart() -> Value {
+    json!({"type": "line", "title": "t", "x": {"kind": "number"}, "series": [{"name": "a", "points": [[1, 2]]}]})
+}
+
+#[tokio::test]
+async fn show_chart_only_for_charts_from() {
+    testutil::log_lines();
+    let lab = lab().await;
+    let call = rpc("show_chart", chart()).to_string();
+    // The assistant and the probe (its mirror) pass.
+    for who in ["assist", "dprobe"] {
+        let r = lab.charts("POST", Some(&actor(who)), call.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{who}: {}", r.body);
+    }
+    // Any other agent's session is refused, whatever tool it names on this route.
+    for (who, agent) in [("coder", "kagent/coder"), ("probe", "kagent/mail-probe"), ("a", "kagent/mail")] {
+        for tool in ["show_chart", "other_tool"] {
+            let r = lab.charts("POST", Some(&actor(who)), rpc(tool, chart()).to_string()).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {tool}: {}", r.body);
+            assert_eq!(r.json(), json!({ "error": format!("{agent} may not use show_chart") }));
+        }
+    }
+    // In a batch too.
+    let batch = json!([{"jsonrpc": "2.0", "id": 9, "method": "ping"}, rpc("show_chart", chart())]).to_string();
+    assert_eq!(lab.charts("POST", Some(&actor("coder")), batch).await.status, StatusCode::FORBIDDEN);
+    // No identity, or a session no person started: refused as on the gated tools.
+    assert_eq!(lab.charts("POST", None, call.clone()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(lab.charts("POST", Some(&actor("sched-assist")), call).await.status, StatusCode::FORBIDDEN);
+    // Audit names the session, agent and decision, never the chart.
+    let logged = testutil::log_lines();
+    assert!(
+        logged.iter().any(|l| l.contains("session=session-coder")
+            && l.contains("agent=kagent/coder")
+            && l.contains("decision=deny-agent")),
+        "{logged:?}"
+    );
+    assert!(logged.iter().any(|l| l.contains("session=session-assist") && l.contains("decision=allow-agent")));
+    assert!(!logged.iter().any(|l| l.contains("\"title\"")), "the chart was logged");
+}
+
+#[tokio::test]
+async fn show_chart_is_never_held() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let r = lab.charts("POST", Some(&actor("assist")), rpc("show_chart", chart()).to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(lab.pending("oid-a").await.is_empty());
+    // Off the charts route it isn't gated either (it isn't an outbound tool).
+    assert_eq!(lab.tool("assist", "show_chart", chart()).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn charts_route_housekeeping_passes_and_unreadable_is_refused() {
+    let lab = lab().await;
+    // Tool discovery and session housekeeping need no identity (kagent lists tools itself).
+    for body in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ] {
+        assert_eq!(lab.charts("POST", None, body.to_string()).await.status, StatusCode::OK, "{body}");
+    }
+    for method in ["GET", "DELETE"] {
+        assert_eq!(lab.charts(method, None, String::new()).await.status, StatusCode::OK, "{method}");
+    }
+    // A body the broker can't read with certainty never passes here, whoever sends it: a
+    // duplicate key could name another tool to the gateway than to the broker.
+    let dup = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","name":"show_chart"}}"#;
+    for who in ["assist", "coder"] {
+        for body in [dup, "", "{nope"] {
+            let r = lab.charts("POST", Some(&actor(who)), body).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {body:?}: {}", r.body);
+        }
+    }
+}
+
+#[test]
+fn charts_from_defaults_to_the_assistant_and_probe() {
+    assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/probe"]);
+    assert_eq!(crate::charts_from(Some(" kagent/assistant ,")), ["kagent/assistant"]);
 }
 
 #[tokio::test]

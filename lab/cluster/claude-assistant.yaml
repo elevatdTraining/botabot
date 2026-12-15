@@ -1,6 +1,6 @@
 # The everyday assistant's Claude Code harness: kagent's own Claude runtime, nothing added, plus
 # managed settings (lab/harness-assistant/) that leave it no shell and no other built-in tool:
-# only its MCP tools (Exa, Polygon, Linear, delegate) and AskUserQuestion are allowed, every other
+# only its MCP tools (Exa, Polygon, charts, Linear, delegate) and AskUserQuestion are allowed, every other
 # call is refused without asking (dontAsk, bypass off), every built-in tool is denied by name and so
 # never offered to the model, only its MCP servers load, HTTP hooks may only reach loopback (kagent's
 # own, which park AskUserQuestion for the app's question card), and an MCP tool call may run 330 s.
@@ -11,8 +11,8 @@
 # atelet ran for it (lab/isolation.sh). Same Substrate placement and snapshots as `claude-default`.
 #
 # Image: built on the VM and pushed to the lab registry on the kind network (see claude-noshell.yaml):
-#   docker build -t localhost:5001/botabot/claude-assistant:0.2 lab/harness-assistant
-#   docker push localhost:5001/botabot/claude-assistant:0.2   # prints the digest to use below
+#   docker build -t localhost:5001/botabot/claude-assistant:0.3 lab/harness-assistant
+#   docker push localhost:5001/botabot/claude-assistant:0.3   # prints the digest to use below
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:

@@ -1,0 +1,180 @@
+# Native charts: the assistant's `show_chart` tool, and nothing else. Our own tiny MCP server
+# (connectors/charts/, Rust) checks a chart against the v1 schema (connectors/chart-spec/) and
+# answers "shown" or "invalid: ..."; the desktop app draws the call's arguments from the
+# conversation's history. The server holds nothing and calls nothing: no key, no upstream, no
+# storage, and no egress at all (egress.py: default deny and no allow rule, not even DNS).
+#
+#   assistant sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──▶ charts-mcp
+#                             (+ actor token)        ext_authz → ms-broker :8084 path /charts
+#                                                    (only CHARTS_FROM's agents), then
+#                                                    Authorization removed
+#
+# Only the assistant (and kagent/probe, its mirror for the isolation proof) may call it: the
+# actor token's session is resolved by the broker, whose CHARTS_FROM lists those two. show_chart
+# sends nothing outside the cluster, so it is not an outbound tool: after mail it is never held
+# for the person's confirmation (it is not in the broker's GATED_TOOLS).
+#
+# Image built on the VM from `git archive HEAD` and loaded into kind (an ordinary pod):
+#   docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.1.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.1.0
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: charts
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: charts-mcp
+  namespace: charts
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: charts-mcp}
+  template:
+    metadata:
+      labels: {app: charts-mcp}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: charts-mcp
+          image: botabot/charts-mcp:0.1.0
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: charts-mcp
+  namespace: charts
+spec:
+  selector: {app: charts-mcp}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Only the tools gateway reaches the server, so its routes and checks are the only way in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: charts-mcp-tools-gateway-only
+  namespace: charts
+spec:
+  podSelector: {matchLabels: {app: charts-mcp}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: tools}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+# --- Through the tools gateway ---
+# The backend dials the Service's DNS name, like polygon.yaml, so no ReferenceGrant is needed.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: charts
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # the tool keeps its name, show_chart
+    failureMode: FailClosed
+    targets:
+      - name: charts
+        static:
+          host: charts-mcp.charts.svc.cluster.local
+          port: 8080
+          path: /mcp
+          protocol: StreamableHTTP
+---
+# The one tool.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: charts-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: charts}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "show_chart"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: charts
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /charts/mcp}
+      # After ext_authz: the actor token never reaches charts-mcp.
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [authorization]
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: charts}
+---
+# Who may call it: the broker (ext_authz on :8084, the D1 listener) asked on the fixed path
+# /charts, whatever the request's own path, reads the JSON-RPC body (forwardBody) and passes a
+# tools/call only from a session of an agent on its CHARTS_FROM (kagent/assistant,
+# kagent/probe); any other agent's actor token gets 403 "<agent> may not use show_chart". It never
+# holds a call: show_chart isn't outbound. Housekeeping (initialize, tools/list) passes, and a body
+# the broker can't read is refused. Fail-closed: charts depend on broker uptime, as Exa does.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: charts-agents
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: charts}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: ms-broker, namespace: mail, port: 8084}
+      failureMode: FailClosed
+      forwardBody:
+        maxSize: 1048576   # 1 MiB; a chart at the caps is far smaller, larger is refused
+      http:
+        path: '"/charts"'
+        allowedRequestHeaders: [authorization]
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: charts
+  namespace: kagent
+spec:
+  description: Show a chart in the conversation (show_chart), through agentgateway. Sends nothing out.
+  protocol: STREAMABLE_HTTP
+  url: http://tools.agentgateway-system.svc.cluster.local:8080/charts/mcp
+  # The session's signed token, for the broker's CHARTS_FROM check (removed before charts-mcp).
+  actorJwt:
+    audiences: [kagent-agent-info]
+    expirationSeconds: 900

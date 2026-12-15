@@ -120,6 +120,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `PERSON_CLIENTS` | the appIds a person's own sign-in comes from, comma-separated: the Botabot desktop app (`botabot_client_id` in `lab/out/lab.json`) and Azure CLI (`04b07795-8ddb-461a-bbee-02f9e1bf7b46`, for `lab/isolation.sh` and `lab/mail-link.sh`). The person-only routes refuse any other token's `azp`/`appid`; it may never name an agent identity or the blueprint (required) |
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
+| `CHARTS_FROM` | the agents that may call a tool on the tools gateway's charts route (ext_authz asked on `/charts`, `lab/cluster/charts.yaml`): `show_chart`; default `kagent/assistant,kagent/probe`. Never held after mail (not outbound) |
 | `IMDS_URL` | default `http://169.254.169.254` (only `ms-broker`'s egress may reach it) |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
@@ -145,4 +146,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.3 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.3
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.4
