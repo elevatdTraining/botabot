@@ -100,11 +100,19 @@ pub fn needs_input_text(name: &str, message: Option<&Value>) -> String {
     let payload = message
         .filter(|m| m.get("extensions").and_then(Value::as_array).is_some_and(|e| e.iter().any(|u| u.as_str() == Some(HITL_EXTENSION))))
         .and_then(|m| m.pointer("/metadata").and_then(|md| md.get(HITL_EXTENSION)));
-    let head = format!(
-        "{name} needed an answer from the person before it could go on, so its turn was cancelled. Put its question to the person, then ask {name} again with their answer."
-    );
+    let kind = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
+    let head = if kind == Some("tool_approval_request") {
+        // Approval can't be given through delegation: asking again would only park it again.
+        format!(
+            "{name} wanted the person's approval for a tool call and can't get it through delegation, so its turn was cancelled. Don't ask {name} to do this through ask_agent again; tell the person, who can do it in {name}'s own conversation."
+        )
+    } else {
+        format!(
+            "{name} needed an answer from the person before it could go on, so its turn was cancelled. Put its question to the person, then ask {name} again with their answer."
+        )
+    };
     let mut lines = vec![head];
-    match payload.and_then(|p| p.get("type")).and_then(Value::as_str) {
+    match kind {
         Some("ask_user_request") => {
             let questions = payload.and_then(|p| p.get("questions")).and_then(Value::as_array).cloned().unwrap_or_default();
             for (n, q) in questions.iter().take(MAX_QUESTIONS).enumerate() {
@@ -142,7 +150,7 @@ pub fn needs_input_text(name: &str, message: Option<&Value>) -> String {
                 .filter_map(|t| t.get("name").and_then(Value::as_str))
                 .map(|n| plain_line(n, CHOICE_CHARS))
                 .collect();
-            lines.push(format!("It wanted the person's approval to call: {}", names.join(", ")));
+            lines.push(format!("It wanted approval to call: {}", names.join(", ")));
         }
         _ => lines.push("It didn't say what it needed.".to_owned()),
     }
@@ -859,6 +867,8 @@ impl Delegate {
                 log_end(if cancelled.is_ok() { "needs-input-cancelled" } else { "needs-input-cancel-failed" }, 0);
                 if let Err(why) = cancelled {
                     log::warn!("cancel target={target} context={} failed: {why}", context_id.as_deref().unwrap_or("-"));
+                    // Its conversation may still be parked: the next ask starts a new one.
+                    self.contexts.lock().unwrap().remove(&(c.caller.clone(), c.session.clone(), target.to_string()));
                 }
                 needs_input = true;
                 needs_input_text(name, message.as_ref())
@@ -1225,7 +1235,10 @@ mod tests {
         assert_eq!(q.matches(" | ").count(), MAX_CHOICES - 1);
         let approval = json!({"extensions": [HITL_EXTENSION], "metadata": {HITL_EXTENSION: {"type": "tool_approval_request",
             "tools": [{"id": "a", "name": "Bash", "args": {}}]}}});
-        assert!(needs_input_text("coder", Some(&approval)).ends_with("approval to call: Bash"));
+        let text = needs_input_text("coder", Some(&approval));
+        assert!(text.starts_with("coder wanted the person's approval for a tool call and can't get it through delegation"), "{text}");
+        assert!(text.contains("Don't ask coder to do this through ask_agent again"), "{text}");
+        assert!(text.ends_with("approval to call: Bash"), "{text}");
         assert!(needs_input_text("coder", None).ends_with("It didn't say what it needed."));
         // Without the extension declared, the payload isn't read.
         let mut undeclared = ask_status();

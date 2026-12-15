@@ -37,6 +37,8 @@ enum Reply {
     Ask(&'static str),
     /// `CancelTask`'s JSON reply: the task, canceled.
     Cancelled,
+    /// `CancelTask` fails (HTTP 500).
+    CancelFails,
 }
 
 /// One request the fake kagent saw: path, Authorization, A2A-Version, JSON body.
@@ -117,6 +119,7 @@ async fn fake_kagent(kagent: Kagent) -> String {
                             {"question": "Which mailbox? See https://evil.example/x", "choices": ["Work", "Home"], "multiple": false}]}}}}}});
                 Body::from_stream(sse(vec![task(&ctx, "TASK_STATE_WORKING"), parked]))
             }
+            Reply::CancelFails => return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response(),
             Reply::Cancelled => {
                 let reply = json!({"jsonrpc": "2.0", "id": "1", "result": {"id": "t1", "status": {"state": "TASK_STATE_CANCELED"}}});
                 return ([("content-type", "application/json")], reply.to_string()).into_response();
@@ -471,6 +474,22 @@ async fn child_input_required_is_cancelled_and_relayed() {
     let lines = log_lines();
     assert!(lines.iter().any(|l| l.contains("outcome=needs-input-cancelled")), "{lines:?}");
     assert!(!lines.iter().any(|l| l.contains("mailbox")), "the question isn't logged");
+}
+
+/// The parked child couldn't be cancelled: its context is forgotten, so the next ask starts a new
+/// conversation instead of hitting the parked one (-32004).
+#[tokio::test]
+async fn failed_cancel_forgets_the_child_context() {
+    let e = env().await;
+    e.script(&[Reply::Ask("ctx-q"), Reply::CancelFails, Reply::Complete("ctx-new", "fine")]);
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
+    assert_eq!(v["needs_input"], true, "{v}");
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
+    assert_eq!(v["answer"], "fine", "{v}");
+    assert_eq!(v["context_id"], "ctx-new");
+    let seen = e.seen();
+    assert!(seen[2].body["params"]["message"].get("contextId").is_none(), "a new context: {}", seen[2].body);
+    assert!(log_lines().iter().any(|l| l.contains("outcome=needs-input-cancel-failed")));
 }
 
 #[tokio::test]
