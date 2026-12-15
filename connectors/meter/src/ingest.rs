@@ -14,10 +14,11 @@
 //!   `.cache_creation.input_tokens`; a record with neither input nor output is skipped.
 //! - model: `gen_ai.response.model`, else `gen_ai.request.model`.
 //! - `gen_ai.response.id` when it is a valid id, else stored without one.
-//! - partial: an `error` attribute (the spike's cut stream). The spike's upstream `event: error`
-//!   and client-abort records showed no attribute proven to mark them (a missing
-//!   `gen_ai.response.finish_reasons` is unconfirmed on normal streams), so they aren't flagged:
-//!   their output is undercounted (1) without notice until a real record shows a signal.
+//! - partial: an `error` attribute (the spike's cut stream), or a stream (it has
+//!   `agw.ai.time_to_first_token`) whose record has no `gen_ai.response.finish_reasons`. In the
+//!   lab every complete real stream carried finish_reasons (284 of 284 over 96 h, 2026-12-15),
+//!   and a real client abort mid-stream had none, no `error`, and output 1 (message_start's
+//!   placeholder): its output is undercounted, so the conversation says some usage may be missing.
 //!
 //! The record body (`"POST /v1/messages 200"`) is never decoded. Logs carry counts only.
 
@@ -153,7 +154,7 @@ pub fn parse_record(r: &otlp::LogRecord, received_at: i64) -> Parsed {
     let nanos = if r.time_unix_nano > 0 { r.time_unix_nano } else { r.observed_time_unix_nano };
     let at = if nanos > 0 { (nanos / 1_000_000_000) as i64 } else { received_at };
     let response_id = string("gen_ai.response.id").filter(|id| is_response_id(id)).map(str::to_string);
-    let partial = has("error");
+    let partial = has("error") || (has("agw.ai.time_to_first_token") && !has("gen_ai.response.finish_reasons"));
     Parsed::Usage(UsageRecord {
         session,
         model,
@@ -336,15 +337,24 @@ mod tests {
     }
 
     #[test]
-    fn only_an_error_marks_a_stream_partial() {
+    fn an_error_or_an_unfinished_stream_is_partial() {
+        // A complete stream: finish_reasons present.
         let mut a = base();
-        a.push(kv("agw.ai.time_to_first_token", Av::IntValue(5)));
-        // A normal stream with no finish_reasons attribute: not partial (unproven signal).
-        let Parsed::Usage(r) = parse(a.clone()) else { panic!() };
+        a.push(kv("agw.ai.time_to_first_token", Av::DoubleValue(0.7)));
+        let mut done = a.clone();
+        done.push(kv("gen_ai.response.finish_reasons", Av::StringValue("[\"end_turn\"]".into())));
+        let Parsed::Usage(r) = parse(done.clone()) else { panic!() };
         assert!(!r.partial);
-        a.push(kv("error", Av::StringValue("response body failed".into())));
+        // A stream the client aborted (lab, 2026-12-15): no finish_reasons, no error.
         let Parsed::Usage(r) = parse(a) else { panic!() };
         assert!(r.partial);
+        // A cut stream: an error attribute, whatever else it has.
+        done.push(kv("error", Av::StringValue("response body failed".into())));
+        let Parsed::Usage(r) = parse(done) else { panic!() };
+        assert!(r.partial);
+        // Not a stream (no time to first token): finish_reasons isn't needed.
+        let Parsed::Usage(r) = parse(base()) else { panic!() };
+        assert!(!r.partial);
     }
 
     #[test]
