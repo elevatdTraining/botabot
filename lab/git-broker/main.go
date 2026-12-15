@@ -78,7 +78,7 @@ func main() {
 		os.Exit(1)
 	}
 	b.store = store
-	b.entra, err = NewEntraVerifier(context.Background(), os.Getenv("ENTRA_ISSUER"), os.Getenv("ENTRA_JWKS_URI"), os.Getenv("ENTRA_AUDIENCE"))
+	b.entra, err = NewEntraVerifier(context.Background(), os.Getenv("ENTRA_ISSUER"), os.Getenv("ENTRA_JWKS_URI"), os.Getenv("ENTRA_AUDIENCE"), os.Getenv("PERSON_CLIENTS"))
 	if err != nil {
 		log.Error("entra verifier", "error", err)
 		os.Exit(1)

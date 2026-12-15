@@ -6,6 +6,10 @@
 #   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
 #   AUDIENCE  the Botabot server API's client ID
 #   CALLBACK_URL  https://<vm>.<tailnet>.ts.net/github/callback, the App's registered callback URL
+#   PERSON_CLIENTS  the apps a person's own sign-in comes from: the Botabot desktop app
+#             (botabot_client_id in lab/out/lab.json) and Azure CLI (04b07795-8ddb-461a-bbee-02f9e1bf7b46),
+#             comma-separated. An agent identity's on-behalf-of token names the person too; its
+#             azp is the agent's, so the link routes refuse it.
 #
 # Each organization's GitHub App gives the broker its client ID and a client secret (made by the
 # App's owner, loaded from their own machine; see lab/cluster/README.md):
@@ -65,7 +69,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/git-broker:0.6
+          image: botabot/git-broker:0.7
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -75,6 +79,7 @@ spec:
             - {name: ENTRA_JWKS_URI, value: "${JWKS_URI}"}
             - {name: ENTRA_AUDIENCE, value: "${AUDIENCE}"}
             - {name: CALLBACK_URL, value: "${CALLBACK_URL}"}
+            - {name: PERSON_CLIENTS, value: "${PERSON_CLIENTS}"}
             # D1: before a push or a pull request, ask ms-broker whether the session is tainted by
             # mail and, if so, whether the person confirmed this exact one (mail.yaml, :8083).
             - {name: TAINT_CHECK_URL, value: "http://ms-broker.mail.svc.cluster.local:8083"}

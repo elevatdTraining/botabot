@@ -265,7 +265,7 @@ func TestPullRequestAsksTaintCheck(t *testing.T) {
 	if w.Code != 403 || !strings.Contains(w.Body.String(), "Hold on.") {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
 	}
-	if len(*asked) != 1 || (*asked)[0]["op"] != "pull request o/r" || (*asked)[0]["summary"] != "Add groups second line (feature/x -> main)" {
+	if len(*asked) != 1 || (*asked)[0]["op"] != "pull request o/r" || !strings.HasPrefix((*asked)[0]["summary"], "Add groups second line (feature/x -> main) body sha256:") {
 		t.Fatalf("asked %v", *asked)
 	}
 	if len(*upstream) != 0 {
@@ -347,7 +347,39 @@ func TestPushSummaryCapped(t *testing.T) {
 	if len(s) > 200 || !strings.Contains(s, "more (") || s == pushSummary(other) {
 		t.Fatalf("summary %d %q", len(s), s)
 	}
-	if long := prSummary(strings.Repeat("x", 500), "f", "main"); len(long) > 200 || !strings.HasSuffix(long, "(f -> main)") {
+	if long := prSummary(strings.Repeat("x", 500), "f", "main", []byte("{}")); len(long) > 200 || !strings.Contains(long, "(f -> main) body sha256:") {
 		t.Fatalf("pr summary %q", long)
+	}
+}
+
+// The person's approval of a pull request covers its body too: two requests that differ only in
+// the body are two approvals, the digest in the summary is of exactly what GitHub gets, and the
+// body is there to read ("full").
+func TestPullRequestApprovalCoversTheBody(t *testing.T) {
+	b, _, asked := taintBroker(t, reply(false, "Hold on."))
+	for _, body := range []string{"Fixes the groups page.", "Fixes the groups page.\n\nsecret mail contents"} {
+		pr, _ := json.Marshal(map[string]string{"title": "Add groups", "head": "feature/x", "base": "main", "body": body})
+		serve(b, "POST", "/api/repos/o/r/pulls", string(pr))
+	}
+	if len(*asked) != 2 || (*asked)[0]["summary"] == (*asked)[1]["summary"] {
+		t.Fatalf("one approval would cover both bodies: %v", *asked)
+	}
+	full := (*asked)[1]["full"]
+	for _, want := range []string{"Add groups", "feature/x -> main", "secret mail contents", "Agent-Session: s1"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("full %q lacks %q", full, want)
+		}
+	}
+	// The digest is of the request GitHub gets.
+	var sent []byte
+	b, _, asked = taintBroker(t, reply(true, ""))
+	b.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		sent, _ = io.ReadAll(r.Body)
+		return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
+	})}
+	serve(b, "POST", "/api/repos/o/r/pulls", `{"title":"t","head":"f","base":"main","body":"x"}`)
+	sum := sha256.Sum256(sent)
+	if len(*asked) != 1 || !strings.HasSuffix((*asked)[0]["summary"], "body sha256:"+hex.EncodeToString(sum[:])[:16]) {
+		t.Fatalf("summary %v, sent %q", *asked, sent)
 	}
 }

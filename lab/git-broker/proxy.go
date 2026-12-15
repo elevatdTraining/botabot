@@ -96,7 +96,7 @@ func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if op == "push" {
-		if !b.confirmed(w, r, o, "git push "+org.Name+"/"+repo, pushSummary(pushed)) {
+		if !b.confirmed(w, r, o, "git push "+org.Name+"/"+repo, pushSummary(pushed), strings.Join(pushed, "\n")) {
 			return
 		}
 	}
@@ -202,7 +202,11 @@ func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Re
 // confirmed asks ms-broker whether this session may do op now, or must first get the person's
 // confirmation (the conversation has taken in mail content). When it may not, or the check can't
 // be made, it answers the sandbox itself and returns false. With no TAINT_CHECK_URL the check is off.
-func (b *Broker) confirmed(w http.ResponseWriter, r *http.Request, o *Owner, op, summary string) bool {
+//
+// summary is the one line the person sees (and part of what the approval is for); full is the whole
+// step to read before allowing (pushed refs, a pull request's body), which ms-broker shows whole or
+// marks as too long to allow, and includes in the approval too.
+func (b *Broker) confirmed(w http.ResponseWriter, r *http.Request, o *Owner, op, summary, full string) bool {
 	if b.taintURL == "" {
 		return true
 	}
@@ -212,7 +216,10 @@ func (b *Broker) confirmed(w http.ResponseWriter, r *http.Request, o *Owner, op,
 		deny(w, http.StatusServiceUnavailable, "couldn't check whether this needs your confirmation")
 		return false
 	}
-	body, _ := json.Marshal(map[string]string{"actor_token": b.actorToken(r), "op": op, "summary": summary})
+	if rs := []rune(full); len(rs) > fullMax {
+		full = string(rs[:fullMax])
+	}
+	body, _ := json.Marshal(map[string]string{"actor_token": b.actorToken(r), "op": op, "summary": summary, "full": full})
 	req, _ := http.NewRequestWithContext(r.Context(), "POST", b.taintURL+"/taint/check", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	client := b.taintHTTP
@@ -279,10 +286,26 @@ func pushSummary(entries []string) string {
 	return strings.Join(out, ", ") + fmt.Sprintf(" +%d more (%s)", len(entries)-n, hex.EncodeToString(sum[:])[:12])
 }
 
-// prSummary is the title with its branches, so two pull requests with one title differ.
-func prSummary(title, head, base string) string {
-	tail := " (" + oneLine(head, 60) + " -> " + oneLine(base, 60) + ")"
+// fullMax bounds what goes to ms-broker as the step in full; ms-broker shows at most 4000
+// characters and won't let the person allow a step it had to cut.
+const fullMax = 8000
+
+// prSummary is the title with its branches, so two pull requests with one title differ, and the
+// first 16 hex of the sha256 of the request sent to GitHub, so an approval covers its body too.
+func prSummary(title, head, base string, sent []byte) string {
+	sum := sha256.Sum256(sent)
+	tail := " (" + oneLine(head, 60) + " -> " + oneLine(base, 60) + ") body sha256:" + hex.EncodeToString(sum[:])[:16]
 	return oneLine(title, summaryMax-len(tail)) + tail
+}
+
+// prFull is the pull request as the person should read it: title, branches, then the body exactly
+// as GitHub gets it.
+func prFull(pr map[string]any) string {
+	title, _ := pr["title"].(string)
+	head, _ := pr["head"].(string)
+	base, _ := pr["base"].(string)
+	body, _ := pr["body"].(string)
+	return "title: " + title + "\n" + head + " -> " + base + "\n\n" + body
 }
 
 func short(id string) string {
@@ -387,10 +410,12 @@ func (b *Broker) handleAPI(w http.ResponseWriter, r *http.Request) {
 		detail = []any{"head", head, "base", pr["base"], "title", pr["title"]}
 		title, _ := pr["title"].(string)
 		base, _ := pr["base"].(string)
-		if !b.confirmed(w, r, o, "pull request "+org.Name+"/"+repo, prSummary(title, head, base)) {
+		// The approval is for exactly this request: the summary ends with a digest of the JSON
+		// GitHub gets (body included), and the person reads the body under "Show full".
+		buf, _ := json.Marshal(pr)
+		if !b.confirmed(w, r, o, "pull request "+org.Name+"/"+repo, prSummary(title, head, base, buf), prFull(pr)) {
 			return
 		}
-		buf, _ := json.Marshal(pr)
 		body = bytes.NewReader(buf)
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api")
