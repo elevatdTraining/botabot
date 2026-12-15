@@ -48,22 +48,18 @@ pub fn starred_first(leads: &[usize], starred: impl Fn(usize) -> bool) -> Vec<us
     first
 }
 
-/// Which of `ids` are starred, from meter: one read per [`BATCH`] ids, the first [`BURST`] at
-/// once, then `pause(SPACING)` before each. Fails on the first read that fails.
-pub fn load(
-    kagent_url: &str,
-    token: Option<&str>,
-    ids: &[String],
-    mut pause: impl FnMut(Duration),
-) -> anyhow::Result<HashSet<String>> {
-    let mut starred = HashSet::new();
-    for (n, chunk) in ids.chunks(BATCH).enumerate() {
-        if n >= BURST {
-            pause(SPACING);
-        }
-        starred.extend(kagent::metas(kagent_url, token, chunk)?.into_iter().filter(|(_, m)| m.starred).map(|(id, _)| id));
-    }
-    Ok(starred)
+/// How to read the stars of `ids`: one read per [`BATCH`] ids, each with the wait before it (none
+/// for the first [`BURST`], [`SPACING`] after that). The caller waits on a timer, never a thread.
+pub fn batches(ids: &[String]) -> Vec<(Duration, Vec<String>)> {
+    ids.chunks(BATCH)
+        .enumerate()
+        .map(|(n, chunk)| (if n < BURST { Duration::ZERO } else { SPACING }, chunk.to_vec()))
+        .collect()
+}
+
+/// Which of `ids` (at most [`BATCH`]) are starred, from meter.
+pub fn read_batch(kagent_url: &str, token: Option<&str>, ids: &[String]) -> anyhow::Result<HashSet<String>> {
+    Ok(kagent::metas(kagent_url, token, ids)?.into_iter().filter(|(_, m)| m.starred).map(|(id, _)| id).collect())
 }
 
 /// For whom, and when, something was asked: an answer is taken only for the same account, and
@@ -284,7 +280,20 @@ mod tests {
     }
 
     #[test]
-    fn loads_in_batches_and_spaces_them_past_the_burst() {
+    fn loads_in_batches_spaced_past_the_burst() {
+        let all: Vec<String> = (0..(BATCH * (BURST + 2) + 1)).map(|i| format!("c{i}")).collect();
+        let plan = batches(&all);
+        assert_eq!(plan.len(), BURST + 3, "one read per {BATCH} ids");
+        assert!(plan.iter().all(|(_, ids)| !ids.is_empty() && ids.len() <= BATCH));
+        assert_eq!(plan.iter().flat_map(|(_, ids)| ids.clone()).collect::<Vec<_>>(), all);
+        let waits: Vec<Duration> = plan.iter().map(|(d, _)| *d).collect();
+        assert_eq!(&waits[..BURST], &[Duration::ZERO; BURST]);
+        assert_eq!(&waits[BURST..], &[SPACING; 3], "the reads past the burst are spaced");
+        assert!(batches(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_batch_read_asks_meter_for_its_ids() {
         let (url, log) = mock(|method, path, _| match (method, path) {
             ("GET", p) if p.starts_with("/conversation-meta?ids=") => {
                 let ids = p.trim_start_matches("/conversation-meta?ids=").split(',');
@@ -295,21 +304,20 @@ mod tests {
             }
             _ => (404, r#"{"error":"not found"}"#.into()),
         });
-        let all: Vec<String> = (0..(BATCH * (BURST + 2) + 1)).map(|i| format!("c{i}")).collect();
-        let mut pauses = Vec::new();
-        let starred = load(&url, None, &all, |d| pauses.push(d)).unwrap();
-        let log = log.lock().unwrap();
-        assert_eq!(log.len(), BURST + 3, "one read per {BATCH} ids");
-        assert!(log.iter().all(|(m, p, _)| m == "GET" && p.split(',').count() <= BATCH));
-        assert_eq!(pauses, vec![SPACING; 3], "the reads past the burst are spaced");
-        assert_eq!(starred, all.iter().filter(|id| id.ends_with('7')).cloned().collect());
-        assert!(load(&url, None, &[], |_| unreachable!()).unwrap().is_empty());
+        assert_eq!(read_batch(&url, None, &ids(&["c7", "c8", "c17"])).unwrap(), set(&["c7", "c17"]));
+        assert_eq!(log.lock().unwrap()[0].1, "/conversation-meta?ids=c7,c8,c17");
+        let (url, _) = mock(|_, _, _| (429, "slow down".into()));
+        assert!(read_batch(&url, None, &ids(&["c1"])).is_err());
     }
 
     #[test]
-    fn a_failed_load_is_an_error() {
-        let (url, _) = mock(|_, _, _| (429, "slow down".into()));
-        assert!(load(&url, None, &ids(&["c1"]), |_| {}).is_err());
+    fn batches_that_came_back_are_kept_when_a_later_one_fails() {
+        // Each batch is taken as it arrives; a later 429 takes nothing back.
+        let mut s = Stars::new(0);
+        let t = s.ticket();
+        assert!(s.loaded(t, 0, &set(&["c1"]), &ids(&["c1", "c2"])));
+        // (the second batch, c3 and c4, failed: nothing to take)
+        assert!(s.is_starred("c1") && !s.is_starred("c2"));
     }
 
     #[test]

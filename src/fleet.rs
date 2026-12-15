@@ -336,7 +336,7 @@ impl Fleet {
             fleet.add_session(config, cx);
         }
         fleet.refresh_past(cx);
-        fleet.load_stars(cx);
+        fleet.load_stars(None, cx);
         if fleet.sessions.is_empty() {
             fleet.new_conversation(window, cx);
         } else {
@@ -486,7 +486,7 @@ impl Fleet {
         self.save(cx);
         self.select(self.sessions.len() - 1, window, cx);
         // Its star, if it has one (from another device).
-        self.load_stars(cx);
+        self.load_stars(Some(self.sessions.len() - 1), cx);
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -546,7 +546,7 @@ impl Fleet {
         if self.account.is_some() {
             self.refresh_m365(cx);
             self.poll_confirmations(cx);
-            self.load_stars(cx);
+            self.load_stars(None, cx);
         } else {
             // The agents' questions were the signed-out person's: the next person never sees them.
             for session in self.sessions.clone() {
@@ -729,14 +729,41 @@ impl Fleet {
     /// order: starred conversations first, then the rest, each in the fleet's order. The sidebar
     /// rows, their number hints and ⌘1–9 all come from here.
     fn leads(&self, cx: &App) -> Vec<usize> {
-        let mut seen = std::collections::HashSet::new();
-        let leads: Vec<usize> = (0..self.sessions.len())
-            .filter(|&i| match &self.sessions[i].read(cx).config.conversation {
-                Some(c) => seen.insert(c.clone()),
-                None => true,
+        self.sidebar_rows(cx).into_iter().map(|r| r.0).collect()
+    }
+
+    /// [`Self::leads`], each with where its star lives (None: can't be starred) and whether it's
+    /// starred. One pass over the fleet.
+    fn sidebar_rows(&self, cx: &App) -> Vec<(usize, Option<String>, bool)> {
+        let configs: Vec<&SessionConfig> = self.sessions.iter().map(|s| &s.read(cx).config).collect();
+        let mut groups: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+        let mut leads = Vec::new();
+        for (i, c) in configs.iter().enumerate() {
+            match c.conversation.as_deref() {
+                Some(conv) => {
+                    let members = groups.entry(conv).or_default();
+                    if members.is_empty() {
+                        leads.push(i);
+                    }
+                    members.push(i);
+                }
+                None => leads.push(i),
+            }
+        }
+        let rows: Vec<(usize, Option<String>, bool)> = leads
+            .into_iter()
+            .map(|i| {
+                let ctx = match configs[i].conversation.as_deref() {
+                    Some(conv) => stars::star_context(groups[conv].iter().map(|&j| configs[j])),
+                    None => stars::star_context([configs[i]]),
+                };
+                let starred = ctx.as_deref().is_some_and(|c| self.stars.is_starred(c));
+                (i, ctx, starred)
             })
             .collect();
-        stars::starred_first(&leads, |i| self.is_starred(i, cx))
+        let order = stars::starred_first(&(0..rows.len()).collect::<Vec<_>>(), |r| rows[r].2);
+        let mut rows: Vec<Option<_>> = rows.into_iter().map(Some).collect();
+        order.into_iter().filter_map(|r| rows[r].take()).collect()
     }
 
     /// Where session `ix`'s conversation keeps its star; None when it can't be starred (a
@@ -749,15 +776,20 @@ impl Fleet {
         self.star_ctx(ix, cx).is_some_and(|c| self.stars.is_starred(&c))
     }
 
-    /// Asks meter which conversations in the fleet are starred (at startup, on sign-in, and when
-    /// one is opened from kagent). Nothing when signed out; answers for another account are dropped.
-    fn load_stars(&mut self, cx: &mut Context<Self>) {
+    /// Asks meter which conversations in the fleet are starred (at startup and on sign-in), or
+    /// only `only`'s (a conversation just opened from kagent). Nothing when signed out. Batches
+    /// past the burst wait on a timer; each is taken as it comes back (a later failure keeps the
+    /// earlier ones), and answers for another account are dropped.
+    fn load_stars(&mut self, only: Option<usize>, cx: &mut Context<Self>) {
         if self.auth_configured && self.account.is_none() {
             return;
         }
         let mut by_url: Vec<(String, Vec<String>)> = Vec::new();
-        for i in 0..self.sessions.len() {
-            let Some(ctx) = self.star_ctx(i, cx) else { continue };
+        let rows: Vec<(usize, String)> = match only {
+            Some(ix) => self.star_ctx(ix, cx).map(|c| (ix, c)).into_iter().collect(),
+            None => self.sidebar_rows(cx).into_iter().filter_map(|(i, c, _)| Some((i, c?))).collect(),
+        };
+        for (i, ctx) in rows {
             let url = self.sessions[i].read(cx).config.kagent_url.clone();
             match by_url.iter_mut().find(|(u, _)| *u == url) {
                 Some((_, ids)) if !ids.contains(&ctx) => ids.push(ctx),
@@ -768,22 +800,37 @@ impl Fleet {
         for (url, ids) in by_url {
             let ticket = self.stars.ticket();
             cx.spawn(async move |this, cx| {
-                let asked = ids.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let token = crate::backend::kagent::bearer("")?;
-                        stars::load(&url, token.as_deref(), &ids, std::thread::sleep)
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(starred) => {
-                        if this.stars.loaded(ticket, auth::account_epoch(), &starred, &asked) {
-                            cx.notify();
-                        }
+                for (wait, batch) in stars::batches(&ids) {
+                    if !wait.is_zero() {
+                        cx.background_executor().timer(wait).await;
                     }
-                    Err(e) => log::info!("loading stars: {e:#}"),
-                });
+                    let (u, b) = (url.clone(), batch.clone());
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let token = crate::backend::kagent::bearer("")?;
+                            stars::read_batch(&u, token.as_deref(), &b)
+                        })
+                        .await;
+                    let go_on = this
+                        .update(cx, |this, cx| match result {
+                            Ok(starred) => {
+                                let taken = this.stars.loaded(ticket, auth::account_epoch(), &starred, &batch);
+                                if taken {
+                                    cx.notify();
+                                }
+                                taken
+                            }
+                            Err(e) => {
+                                log::info!("loading stars: {e:#}");
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !go_on {
+                        break;
+                    }
+                }
             })
             .detach();
         }
@@ -1308,20 +1355,19 @@ fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
 
 impl Fleet {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let leads = self.leads(cx);
+        let rows = self.sidebar_rows(cx);
         let mut waiting = 0;
-        let count = leads.len();
+        let count = rows.len();
         let show_hints = hints_visible(self.modifier_since.map(|t| t.elapsed().as_millis()), cfg!(target_os = "macos"));
-        let starred_rows = leads.iter().take_while(|&&ix| self.is_starred(ix, cx)).count();
+        let starred_rows = rows.iter().take_while(|r| r.2).count();
         // One row per conversation: its name, and a dot only for a status that matters (the one
         // that most needs you), and a star (shown on hover, filled when starred). Nothing about
         // agents, backends or money.
-        let mut cards: Vec<AnyElement> = leads
+        let mut cards: Vec<AnyElement> = rows
             .into_iter()
             .enumerate()
-            .map(|(pos, ix)| {
-                let starred = pos < starred_rows;
-                let can_star = self.star_ctx(ix, cx).is_some();
+            .map(|(pos, (ix, star_ctx, starred))| {
+                let can_star = star_ctx.is_some();
                 let row_group = SharedString::from(format!("session-row-{ix}"));
                 let group = self.members(ix, cx);
                 let s = self.sessions[ix].read(cx);
