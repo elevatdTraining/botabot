@@ -452,6 +452,11 @@ impl Session {
         let Some(Entry::Question(card)) = self.transcript.get_mut(ix) else { return };
         card.state = CardState::Closed;
         let parked = card.parked.clone();
+        // A restored conversation may not have its backend running yet: start it so the cancel
+        // reaches kagent, as `interrupt` does; otherwise the task stays parked.
+        if !self.is_running() {
+            self.start(cx);
+        }
         if let Some(tx) = &self.commands {
             let _ = tx.try_send(SessionCommand::CancelQuestion { parked, dismiss: true });
         }
