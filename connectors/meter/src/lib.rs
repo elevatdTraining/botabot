@@ -24,6 +24,9 @@
 //! The store holds counts and ids only: never prompt, reply, tool-argument or title text.
 //! Timestamps are Unix seconds.
 
+pub mod http;
+pub mod ingest;
+pub mod owner;
 pub mod price;
 pub mod store;
 

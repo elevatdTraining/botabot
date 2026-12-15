@@ -12,7 +12,19 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 anyhow = "1"
+connector-core = { path = "../core" }
+axum = "0.8"
+# OTLP/HTTP protobuf: the few ExportLogsServiceRequest messages meter reads are declared in
+# ingest.rs, so no opentelemetry-proto/tonic tree.
+prost = "0.14"
+# Same client and features as connector-core's Upstream; no redirects, timeouts, body cap (owner.rs).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde_json = "1"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio-util = "0.7"
+log = "0.4"
 
 [dev-dependencies]
-serde_json = "1"
 tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing"] }

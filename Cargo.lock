@@ -4327,10 +4327,18 @@ name = "meter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "connector-core",
+ "log",
+ "prost",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
  "toml 1.1.0+spec-1.1.0",
 ]
 
