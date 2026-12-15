@@ -135,7 +135,9 @@ Charts result, 2026-12-15 (`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, ms-broker 0.4
   ok   charts_refuses_oversize Charts: over the cap refused, not cut valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000
   ok   assistant_no_shell assistant: no shell, own tools only offered only its MCP tools + AskUserQuestion (probe: Bash); claude-assistant b0421db04cea ran it, settings ok
   ok   show_chart_not_held tainted: show_chart passes, no card shown at once after the taint (broker allow-agent), no card
-  ok   charts_only_assistant show_chart: refused for another agent 403 kagent/delegate-probe may not use show_chart
+  ok   charts_only_assistant show_chart: refused for another agent 403 kagent/coder may not use show_chart
+  ok   tools_from_dprobe  the tools gateway: not granted to it 000
+  ok   delegate_probe_reach delegate-probe: only ask_agent     servers: delegate [ask_agent], no egressPolicyRefs
   ok   charts_no_egress   charts-mcp: no egress, not even DNS net=000 ip=000 dns=000 imds=000 api=000 controller=000 kagentgw=000
 ```
 
