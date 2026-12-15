@@ -1597,7 +1597,14 @@ impl Fleet {
             let member = self.sessions[i].clone();
             let sid = member.entity_id().as_u64();
             member.update(cx, |s, cx| {
-                let me = cx.entity();
+                // The session is being updated here: entries get what they need of it by value
+                // (reading it again would panic).
+                let me = EntrySession {
+                    entity: cx.entity(),
+                    status: s.status,
+                    kagent_url: s.config.kagent_url.clone(),
+                    read_only: s.config.read_only,
+                };
                 for (ix, e) in s.transcript.iter().enumerate() {
                     let at = s.times.get(ix).copied().unwrap_or(SystemTime::UNIX_EPOCH);
                     timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, &me, &fleet, window, cx)));
@@ -1934,11 +1941,20 @@ const TOOL_RESULT_LIMIT: usize = 8_000;
 
 /// `sid` and `ix` key each entry's element state (an open tool card stays open) per session.
 /// Messages are selectable text views: one selection can run across the whole transcript.
+/// What rendering an entry needs of its session, read before the session is leased for the
+/// render: `entity` is only for click handlers (they run later), never read while rendering.
+struct EntrySession {
+    entity: Entity<Session>,
+    status: Status,
+    kagent_url: String,
+    read_only: bool,
+}
+
 fn render_entry(
     sid: u64,
     ix: usize,
     entry: &Entry,
-    session: &Entity<Session>,
+    session: &EntrySession,
     fleet: &WeakEntity<Fleet>,
     window: &mut Window,
     cx: &mut App,
@@ -1979,10 +1995,10 @@ fn render_entry(
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
         Entry::Tool { name, summary, result, step, .. } => {
-            let live = session.read(cx).status == Status::Working;
+            let live = session.status == Status::Working;
             // The link to the coder's own conversation, opened read-only with this session's kagent.
             let open = step.child.clone().zip(step.child_agent.clone()).map(|(context, agent)| {
-                let (fleet, url, title) = (fleet.clone(), session.read(cx).config.kagent_url.clone(), format!("Coder · {summary}"));
+                let (fleet, url, title) = (fleet.clone(), session.kagent_url.clone(), format!("Coder · {summary}"));
                 move |window: &mut Window, cx: &mut App| {
                     let _ = fleet.update(cx, |f, cx| f.open_child(agent.clone(), context.clone(), url.clone(), &title, window, cx));
                 }
@@ -2032,12 +2048,13 @@ fn render_entry(
 /// with hidden characters) can only be denied. Everything on it comes from the agent, so it is
 /// plain text (never markdown), already one capped line each (`hitl::parse`). Dismiss closes a card
 /// whatever kagent says. Buttons name their card by its request key: history loading moves cards.
-fn question_card(card: &QuestionCard, session: &Entity<Session>, window: &mut Window, cx: &mut App) -> AnyElement {
+fn question_card(card: &QuestionCard, entry_session: &EntrySession, window: &mut Window, cx: &mut App) -> AnyElement {
+    let session = &entry_session.entity;
     let key = card.parked.key();
     let id = SharedString::from(format!("q-{}-{key}", session.entity_id().as_u64()));
     // In a read-only conversation (the coder's work for the assistant) nothing can be answered:
     // no choice, no button; the assistant passed the question on.
-    let read_only = session.read(cx).config.read_only;
+    let read_only = entry_session.read_only;
     let open = card.state == CardState::Open && !read_only;
     let (title, color) = match card.state {
         CardState::Open if read_only => ("The agent asked this; your assistant passed it on to you", theme::text_muted()),
