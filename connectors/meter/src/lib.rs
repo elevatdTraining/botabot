@@ -26,9 +26,11 @@
 
 pub mod http;
 pub mod ingest;
+pub mod namer;
 pub mod owner;
 pub mod price;
 pub mod store;
+pub mod title;
 
 pub use price::{Price, Prices};
 pub use store::Store;
