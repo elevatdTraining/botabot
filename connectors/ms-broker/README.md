@@ -57,7 +57,8 @@ The scope is fixed by the purpose in code; nothing in a request chooses it.
 ## Routes
 
 On `:8080` (through the `kagent` gateway; all but the callback need a Botabot sign-in, audience
-`ENTRA_AUDIENCE`, role `Botabot.User`, verified again here). The `/mail/link`, `/mail/callback`,
+`ENTRA_AUDIENCE`, role `Botabot.User`, verified again here, issued to one of `PERSON_CLIENTS`: an
+agent identity's on-behalf-of token names the person too and is refused with 403). The `/mail/link`, `/mail/callback`,
 `/mail/status` and `/mail/unlink` paths are aliases of the `/link/m365` ones.
 
 | Route | Answer |
@@ -114,6 +115,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `LINK_APP_ID` | the link app (`botabot-lab-link`), the authorization-code client (required) |
 | `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required; must be `api://<appId>/<scope name>`, one scope, no spaces) |
 | `CALLBACK_URL` | `https://<vm>/link/m365/callback`, the link app's redirect URI (required, https) |
+| `PERSON_CLIENTS` | the appIds a person's own sign-in comes from, comma-separated: the Botabot desktop app (`botabot_client_id` in `lab/out/lab.json`) and Azure CLI (`04b07795-8ddb-461a-bbee-02f9e1bf7b46`, for `lab/isolation.sh` and `lab/mail-link.sh`). The person-only routes refuse any other token's `azp`/`appid`; it may never name an agent identity or the blueprint (required) |
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
 | `IMDS_URL` | default `http://169.254.169.254` (only `ms-broker`'s egress may reach it) |
@@ -141,4 +143,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.3.1
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4

@@ -10,7 +10,10 @@
 //!   the call passes without asking anyone. Otherwise the actor token is resolved to its session;
 //!   untainted, it passes; tainted, each gated call needs a one-shot approval, or the request is
 //!   refused with 403 `needs your confirmation in Botabot: <tool> <summary>` and the call is held
-//!   for the session's creator to confirm. A body that can't be read while tainted is refused.
+//!   for the session's creator to confirm. A body that can't be read while tainted is refused, and
+//!   so is an empty POST body (the gateway may have dropped one too big to forward). A call whose
+//!   arguments carry hidden characters ([`is_hidden`]) or that is too long to show whole
+//!   ([`FULL_CHARS`]) is held for the person to see, escaped, and can only be denied.
 //! - **The person** (`:8080`, routes in [`crate::link`]): lists their held calls and allows or
 //!   denies each. An approval is for that exact call (session, tool, arguments) and is spent by
 //!   the first request that uses it.
@@ -23,6 +26,9 @@
 //! `{"status": "allowed"|"denied"|"waiting"}`. Allow records a one-shot approval for each listed
 //! fingerprint, so exactly those calls pass, once each; Deny approves nothing.
 //!
+//! A taint lasts as long as its session: [`sweep`] (hourly) removes the records of sessions kagent
+//! no longer lists.
+//!
 //! Held calls, batches and approvals live in memory for 24 hours: a restart drops them, and the assistant's
 //! next try holds the call again. Audit lines name the session, person, tool and decision; never
 //! the arguments, the summary or a token.
@@ -34,7 +40,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -65,6 +71,10 @@ pub const FULL_CHARS: usize = 4000;
 pub const MAX_OPEN_BATCHES: usize = 5;
 /// The longest an approval's long-poll waits.
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
+/// Why a held call can't be allowed, for the person: it has characters they can't see.
+pub const REFUSED_HIDDEN: &str = "it has hidden characters (shown as ⟨U+…⟩), so it can't be allowed";
+/// Why a held call can't be allowed, for the person: it couldn't be shown whole.
+pub const REFUSED_TOO_LONG: &str = "too long to show in full, so it can't be allowed";
 
 /// A call held for the person's confirmation.
 #[derive(Clone, Debug)]
@@ -77,6 +87,8 @@ pub(crate) struct Held {
     pub summary: String,
     full: String,
     full_cut: bool,
+    /// Set when the call can never be allowed (only denied): why, for the person.
+    refused: Option<&'static str>,
     /// RFC 3339.
     pub created_at: String,
     fingerprint: String,
@@ -95,6 +107,9 @@ pub(crate) struct HeldView {
     /// The whole call (canonical JSON), at most [`FULL_CHARS`]; `full_cut` when that cut it.
     full: String,
     full_cut: bool,
+    /// When set, the call can only be denied: why ([`REFUSED_HIDDEN`], [`REFUSED_TOO_LONG`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<&'static str>,
     created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<String>,
@@ -210,6 +225,12 @@ impl Drop for Waiter<'_> {
 }
 
 impl Taints {
+    /// Whether `session` is known tainted here (the cache in front of the store).
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self, session: &str) -> bool {
+        self.tainted.lock().unwrap().contains(session)
+    }
+
     /// Holds a call for `person` to confirm, unless the same call is already held.
     pub(crate) fn hold(&self, session: &str, person: &str, call: &Call, now: Instant) {
         let mut st = self.state.lock().unwrap();
@@ -228,6 +249,7 @@ impl Taints {
                 summary: call.summary.clone(),
                 full: call.full.clone(),
                 full_cut: call.full_cut,
+                refused: call.refused,
                 created_at: rfc3339_now(),
                 fingerprint: call.fingerprint.clone(),
                 until: now + PENDING_TTL,
@@ -274,6 +296,7 @@ impl Taints {
                     summary: h.summary.clone(),
                     full: h.full.clone(),
                     full_cut: h.full_cut,
+                    refused: h.refused,
                     created_at: h.created_at.clone(),
                     batch: None,
                     reason: None,
@@ -291,6 +314,7 @@ impl Taints {
                     summary: c.summary.clone(),
                     full: c.full.clone(),
                     full_cut: c.full_cut,
+                    refused: c.refused,
                     created_at: b.created_at.clone(),
                     batch: Some(b.id.clone()),
                     reason: Some(b.reason.clone()),
@@ -400,19 +424,32 @@ impl Taints {
     }
 
     /// Settles `person`'s held call `id`: allowed, the same call passes once; denied, it's dropped.
-    /// `None` when there's no such call for this person (someone else's id included).
-    pub(crate) fn confirm(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<Held> {
+    /// [`Settle::NotFound`] when there's no such call for this person (someone else's id
+    /// included); [`Settle::CannotAllow`] for an Allow of a call that can only be denied (it stays
+    /// held).
+    pub(crate) fn confirm(&self, person: &str, id: &str, allow: bool, now: Instant) -> Result<Held, Settle> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
-        if st.held.get(id).is_none_or(|h| h.person != person) {
-            return None;
+        let Some(h) = st.held.get(id).filter(|h| h.person == person) else {
+            return Err(Settle::NotFound);
+        };
+        if let (true, Some(why)) = (allow, h.refused) {
+            return Err(Settle::CannotAllow(why));
         }
-        let held = st.held.remove(id)?;
+        let held = st.held.remove(id).ok_or(Settle::NotFound)?;
         if allow {
             st.approved.insert(held.fingerprint.clone(), now + PENDING_TTL);
         }
-        Some(held)
+        Ok(held)
     }
+}
+
+/// Why a held call wasn't settled.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Settle {
+    NotFound,
+    /// An Allow of a call that can only be denied: why, for the person.
+    CannotAllow(&'static str),
 }
 
 fn random(n: usize) -> Vec<u8> {
@@ -435,6 +472,9 @@ pub(crate) struct Call {
     pub full: String,
     pub full_cut: bool,
     pub fingerprint: String,
+    /// Set when the call can never be allowed: why, for the person ([`REFUSED_HIDDEN`],
+    /// [`REFUSED_TOO_LONG`]).
+    pub refused: Option<&'static str>,
 }
 
 impl Call {
@@ -443,21 +483,91 @@ impl Call {
     /// (keys sorted), so key order doesn't make another call.
     pub(crate) fn new(session: &str, tool: &str, args: &Value) -> Call {
         let canonical = canonical(args);
-        let mut h = Sha256::new();
-        for part in [session, tool, &canonical] {
-            h.update((part.len() as u64).to_be_bytes());
-            h.update(part.as_bytes());
-        }
         let text = match args {
             Value::String(s) => s.as_str(),
             _ => canonical.as_str(),
         };
-        let (full, full_cut) = shown(text, FULL_CHARS);
-        Call { tool: one_line(tool), summary: one_line(text), full, full_cut, fingerprint: hex::encode(h.finalize()) }
+        Call::build(session, tool, &canonical, text, text, hidden_in(args))
     }
 
+    /// A git-broker step: `summary` (one line) and `full` (the whole step, e.g. a pull request's
+    /// body), both part of the fingerprint and both shown.
+    pub(crate) fn described(session: &str, op: &str, summary: &str, full: &str) -> Call {
+        let args = json!({ "summary": summary, "full": full });
+        Call::build(session, op, &canonical(&args), summary, full, hidden_in(&args))
+    }
+
+    fn build(session: &str, tool: &str, fingerprinted: &str, summary: &str, full: &str, hidden: bool) -> Call {
+        let mut h = Sha256::new();
+        for part in [session, tool, fingerprinted] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        let (full, full_cut) = shown(full, FULL_CHARS);
+        let hidden = hidden || tool.chars().any(is_hidden);
+        let refused = if hidden {
+            Some(REFUSED_HIDDEN)
+        } else if full_cut {
+            Some(REFUSED_TOO_LONG)
+        } else {
+            None
+        };
+        Call {
+            tool: one_line(tool),
+            summary: one_line(summary),
+            full,
+            full_cut,
+            fingerprint: hex::encode(h.finalize()),
+            refused,
+        }
+    }
+
+    /// What the caller is told when the call is held (or refused outright).
     fn message(&self) -> String {
-        format!("{CONFIRM}: {} {}", self.tool, self.summary)
+        match self.refused {
+            Some(REFUSED_HIDDEN) => format!(
+                "refused: this {} call's arguments contain hidden characters (control, zero-width, bidi, variation or tag characters), which Botabot never sends once a conversation has read mail: make the call again without them",
+                self.tool
+            ),
+            Some(_) => format!(
+                "refused: this {} call is too long to show the person in full (at most {FULL_CHARS} characters of arguments), so they can't allow it: make it shorter",
+                self.tool
+            ),
+            None => format!("{CONFIRM}: {} {}", self.tool, self.summary),
+        }
+    }
+}
+
+/// Whether any string in `v` (keys included) has a character the person couldn't see.
+fn hidden_in(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.chars().any(is_hidden),
+        Value::Array(a) => a.iter().any(hidden_in),
+        Value::Object(m) => m.iter().any(|(k, v)| k.chars().any(is_hidden) || hidden_in(v)),
+        _ => false,
+    }
+}
+
+/// Characters a gated call may not carry after mail: they're invisible (or move text around), so
+/// they could carry or disguise text the person never sees. Control characters but line feed and
+/// tab, Unicode format characters ([`is_format`], tags included), variation selectors, the
+/// combining grapheme joiner, Hangul and Khmer fillers, Mongolian selectors, and the line and
+/// paragraph separators.
+pub(crate) fn is_hidden(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || is_format(c)
+        || matches!(c as u32,
+            0x034F | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x2028 | 0x2029 | 0x3164
+            | 0xFE00..=0xFE0F | 0xFFA0 | 0xE0100..=0xE01EF)
+}
+
+/// How `c` is shown: hidden characters and whitespace other than space, line feed and tab as
+/// `⟨U+XXXX⟩`, so nothing invisible or look-alike reaches the person; everything else as is.
+fn visible(c: char, out: &mut String) {
+    if is_hidden(c) || (c.is_whitespace() && !matches!(c, ' ' | '\n' | '\t')) {
+        out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+    } else {
+        out.push(c);
     }
 }
 
@@ -497,11 +607,11 @@ fn canonical(v: &Value) -> String {
     out
 }
 
-/// No line breaks or other control characters, and at most [`SUMMARY_CHARS`] characters, the last
-/// of them `…` when it was cut. Format characters (bidi controls, zero-width, tags) are dropped
-/// too, so nothing invisible reaches the person.
+/// One line: line feeds and tabs as spaces, hidden characters and odd whitespace escaped
+/// ([`visible`]), at most [`SUMMARY_CHARS`] characters, the last of them `…` when it was cut.
 fn one_line(s: &str) -> String {
-    let (mut line, cut) = shown(s, SUMMARY_CHARS);
+    let flat: String = s.chars().map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c }).collect();
+    let (mut line, cut) = shown(&flat, SUMMARY_CHARS);
     if cut {
         line = line.chars().take(SUMMARY_CHARS - 1).collect();
         line.push('…');
@@ -509,11 +619,18 @@ fn one_line(s: &str) -> String {
     line
 }
 
-/// `s` without control or format characters, cut to `max` characters; and whether it was cut.
+/// `s` exactly, but with hidden characters and odd whitespace escaped ([`visible`]), cut to `max`
+/// characters; and whether it was cut.
 fn shown(s: &str, max: usize) -> (String, bool) {
-    let mut kept = s.chars().filter(|c| !c.is_control() && !is_format(*c));
-    let out: String = kept.by_ref().take(max).collect();
-    (out, kept.next().is_some())
+    let mut out = String::new();
+    for c in s.chars() {
+        visible(c, &mut out);
+    }
+    let n = out.chars().count();
+    if n <= max {
+        return (out, false);
+    }
+    (out.chars().take(max).collect(), true)
 }
 
 /// Unicode General_Category Cf (format): bidi embeddings, overrides and isolates, zero-width
@@ -589,10 +706,12 @@ impl<'de> Visitor<'de> for StrictVisitor {
 }
 
 /// The gated `tools/call`s in a JSON-RPC body (one message or a batch), as (tool, arguments).
-/// `Err` when the body can't be read with certainty; an empty body has none.
-fn gated_calls(body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
+/// `Err` when the body can't be read with certainty. An empty body has none on a GET (the SSE
+/// stream) or a DELETE (closing the MCP session); on a POST it's unreadable: the gateway may have
+/// dropped a body too big to forward, so it fails closed.
+fn gated_calls(method: &Method, body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
     if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Vec::new());
+        return if method == Method::POST { Err(()) } else { Ok(Vec::new()) };
     }
     let Strict(v) = serde_json::from_slice(body).map_err(|_| ())?;
     let messages = match v {
@@ -644,6 +763,58 @@ async fn is_tainted<S: LinkStore>(b: &Broker<S>, session: &str) -> anyhow::Resul
     Ok(tainted)
 }
 
+/// How often [`sweep`] runs, and how old a taint must be before it may go.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+pub const SWEEP_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// Removes the taints of deleted sessions (spec D1: a taint lasts as long as its session). A
+/// taint older than `grace` goes when its session isn't in kagent's list of its agent's sessions
+/// (the agent it was recorded with; for older records, every agent in `DELEGATE_FROM`). Fails
+/// closed: any list that can't be read whole stops the sweep, and an agent that lists no sessions
+/// at all removes nothing. Returns how many were removed.
+pub async fn sweep<S: LinkStore>(b: &Broker<S>, grace: Duration) -> anyhow::Result<usize> {
+    let records = b.store().taints().await?;
+    let old: Vec<_> = records.into_iter().filter(|r| r.age.is_some_and(|a| a >= grace)).collect();
+    if old.is_empty() {
+        return Ok(0);
+    }
+    let mut agents: Vec<String> = b.config().delegate_from.clone();
+    agents.extend(old.iter().filter_map(|r| r.agent.clone()));
+    agents.sort();
+    agents.dedup();
+    // agent -> its sessions' taint names.
+    let mut live: HashMap<String, HashSet<String>> = HashMap::new();
+    for a in &agents {
+        let Some((ns, name)) = a.split_once('/') else { continue };
+        let sessions =
+            b.identity.sessions_of(ns, name).await.map_err(|e| anyhow::anyhow!("listing {a}'s sessions: {e}"))?;
+        live.insert(a.clone(), sessions.iter().map(|s| crate::store::taint_secret_name(s)).collect());
+    }
+    let legacy: HashSet<String> =
+        b.config().delegate_from.iter().filter_map(|a| live.get(a)).flatten().cloned().collect();
+    let mut removed = HashSet::new();
+    for r in &old {
+        let listed = match &r.agent {
+            Some(a) => live.get(a).cloned().unwrap_or_default(),
+            None => legacy.clone(),
+        };
+        if listed.is_empty() || listed.contains(&r.name) {
+            continue;
+        }
+        b.store().untaint(&r.name).await?;
+        log::info!(
+            "audit taint={} agent={} decision=taint-removed-session-gone",
+            r.name,
+            r.agent.as_deref().unwrap_or("-")
+        );
+        removed.insert(r.name.clone());
+    }
+    if !removed.is_empty() {
+        b.taints.tainted.lock().unwrap().retain(|s| !removed.contains(&crate::store::taint_secret_name(s)));
+    }
+    Ok(removed.len())
+}
+
 /// The internal taint API (`:8083`): `delegate-mcp` and `git-broker` only.
 pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
     Router::new()
@@ -658,14 +829,34 @@ pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
 #[derive(Deserialize)]
 struct TaintBody {
     session: String,
+    /// The session's agent (`namespace/name`), so the sweep knows whose session list to check.
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+/// `namespace/name`, each part letters, digits, `-` and `.`.
+fn agent_name(a: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty() && p.len() <= 253 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    };
+    a.split_once('/').is_some_and(|(ns, name)| part(ns) && part(name))
 }
 
 async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
-    let session = match serde_json::from_slice::<TaintBody>(&body) {
-        Ok(t) if !t.session.trim().is_empty() && t.session.len() <= 256 => t.session,
-        _ => return error_json(StatusCode::BAD_REQUEST, "expected {\"session\": \"<session id>\"}"),
+    let (session, agent) = match serde_json::from_slice::<TaintBody>(&body) {
+        Ok(t)
+            if !t.session.trim().is_empty() && t.session.len() <= 256 && t.agent.as_deref().is_none_or(agent_name) =>
+        {
+            (t.session, t.agent)
+        }
+        _ => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "expected {\"session\": \"<session id>\", \"agent\"?: \"<namespace/name>\"}",
+            );
+        }
     };
-    if let Err(e) = b.store().taint(&session).await {
+    if let Err(e) = b.store().taint(&session, agent.as_deref()).await {
         log::error!("audit session={} decision=taint-failed error={e:#}", session.escape_default());
         return error_json(StatusCode::BAD_GATEWAY, "couldn't record the taint");
     }
@@ -680,6 +871,10 @@ struct CheckBody {
     op: String,
     #[serde(default)]
     summary: String,
+    /// The whole step (pushed refs, a pull request's title, branches and body): shown, and part
+    /// of what's approved.
+    #[serde(default)]
+    full: Option<String>,
 }
 
 /// git-broker's check: `{allow, message?}`.
@@ -708,9 +903,17 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             allow()
         }
         Ok(true) => {
-            let call = Call::new(&owner.session, &req.op, &Value::String(req.summary));
+            let call = match &req.full {
+                Some(full) => Call::described(&owner.session, &req.op, &req.summary, full),
+                None => Call::new(&owner.session, &req.op, &Value::String(req.summary.clone())),
+            };
             let calls = [call];
             let now = Instant::now();
+            if calls[0].refused.is_some() {
+                b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+                audit(&owner.session, &owner.creator, kind, "held-refused");
+                return deny(&calls[0].message());
+            }
             if b.taints.take_approvals(&calls, now).is_empty() {
                 audit(&owner.session, &owner.creator, kind, "allow-confirmed");
                 return allow();
@@ -773,6 +976,11 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
     if req.reason.trim().is_empty() {
         return bad("say in a few words why you need these calls (reason)");
     }
+    if req.reason.chars().any(is_hidden) {
+        return bad(
+            "the reason contains hidden characters (control, zero-width, bidi, variation or tag characters): write it without them",
+        );
+    }
     let (session, caller) = (req.session.as_str(), req.caller.as_str());
     let tools: Vec<&str> = req.calls.iter().map(|c| c.tool.as_str()).collect();
     let tools = tools.join(",");
@@ -810,6 +1018,12 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
         Ok(true) => {
             let calls: Vec<Call> =
                 req.calls.iter().map(|c| Call::new(session, &c.tool, &Value::Object(c.arguments.clone()))).collect();
+            if let Some(c) = calls.iter().find(|c| c.refused == Some(REFUSED_HIDDEN)) {
+                return bad(&format!(
+                    "a {} call's arguments contain hidden characters (control, zero-width, bidi, variation or tag characters), which Botabot never sends once a conversation has read mail: list it without them",
+                    c.tool
+                ));
+            }
             if let Some(c) = calls.iter().find(|c| c.full_cut) {
                 return bad(&format!(
                     "a {} call is too long to show the person in full (at most {FULL_CHARS} characters of arguments): make it shorter",
@@ -891,8 +1105,13 @@ pub fn tools_authz_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
     Router::new().fallback(tools_check::<S>).with_state(broker)
 }
 
-async fn tools_check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap, body: Bytes) -> Response {
-    let calls = gated_calls(&body);
+async fn tools_check<S: LinkStore>(
+    State(b): State<Arc<Broker<S>>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let calls = gated_calls(&method, &body);
     if matches!(calls, Ok(ref c) if c.is_empty()) {
         // Housekeeping and ungated tools: nothing to decide.
         return StatusCode::OK.into_response();
@@ -927,6 +1146,15 @@ async fn tools_check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: Hea
     };
     let calls: Vec<Call> = calls.iter().map(|(tool, args)| Call::new(session, tool, args)).collect();
     let now = Instant::now();
+    // Calls the person could never allow are held for them to see, and refused.
+    let refused: Vec<&Call> = calls.iter().filter(|c| c.refused.is_some()).collect();
+    if let Some(first) = refused.first() {
+        for c in &refused {
+            b.taints.hold(session, person, c, now);
+            audit(session, person, log_name(&c.tool), "held-refused");
+        }
+        return error_json(StatusCode::FORBIDDEN, &first.message());
+    }
     let missing = b.taints.take_approvals(&calls, now);
     let Some(first) = missing.first() else {
         audit(session, person, &tools, "allow-confirmed");
@@ -976,7 +1204,7 @@ mod tests {
 
         t.hold("s", "oid-a", &call(json!({"q": 2})), now);
         let id = t.held_for("oid-a", now)[0].id.clone();
-        assert!(t.confirm("oid-a", &id, true, now).is_some());
+        assert!(t.confirm("oid-a", &id, true, now).is_ok());
         let calls = [call(json!({"q": 2}))];
         assert_eq!(t.take_approvals(&calls, now + PENDING_TTL).len(), 1, "a day-old approval was used");
     }
@@ -995,11 +1223,12 @@ mod tests {
     #[test]
     fn gated_calls_reads_batches_and_refuses_the_odd() {
         let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "save_issue"}}]);
-        let got = gated_calls(body.to_string().as_bytes()).unwrap();
+        let got = gated_calls(&Method::POST, body.to_string().as_bytes()).unwrap();
         assert_eq!(got, vec![("save_issue".to_string(), Value::Null)]);
-        assert!(gated_calls(b"  \n").unwrap().is_empty());
+        assert!(gated_calls(&Method::GET, b"  \n").unwrap().is_empty());
+        assert!(gated_calls(&Method::POST, b"  \n").is_err(), "an empty POST is unreadable");
         for bad in [&b"nope"[..], b"null", b"[null]", br#"{"a":1,"a":2}"#, br#"{"method":"tools/call","params":[]}"#] {
-            assert!(gated_calls(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(gated_calls(&Method::POST, bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
     }
 }

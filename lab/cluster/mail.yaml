@@ -33,7 +33,7 @@
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind
 # (see connectors/*/README.md):
 #   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.2
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.3.1
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4
 #
 # Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
@@ -41,9 +41,11 @@
 # namespace (the broker refuses to start without it):
 #   ms-broker (namespace mail): lab/out/agents.env (tofu-managed: BLUEPRINT_APP_ID, TENANT_ID,
 #   UAMI_CLIENT_ID, AGENT_IDS, SERVER_SCOPE, CALLBACK_URL, LINK_APP_ID), plus the Botabot sign-in
-#   (ENTRA_* from lab/out/lab.json, as git-broker), KAGENT_URL and STORE_NAMESPACE:
+#   (ENTRA_* from lab/out/lab.json, as git-broker), PERSON_CLIENTS (the Botabot app and Azure CLI:
+#   the only clients whose sign-in counts as the person), KAGENT_URL and STORE_NAMESPACE:
 #     { cat lab/out/agents.env
 #       jq -r '"ENTRA_ISSUER=\(.issuer)\nENTRA_JWKS_URI=\(.jwks_uri)\nENTRA_AUDIENCE=\(.server.client_id)"' lab/out/lab.json
+#       jq -r '"PERSON_CLIENTS=\(.botabot_client_id),04b07795-8ddb-461a-bbee-02f9e1bf7b46"' lab/out/lab.json
 #       echo KAGENT_URL=http://kagent-controller.kagent.svc.cluster.local:8083
 #       echo STORE_NAMESPACE=mail
 #     } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
@@ -139,9 +141,10 @@ metadata:
   name: ms-broker-links
   namespace: mail
 rules:
+  # list: the hourly sweep finds taint Secrets (label botabot.dev/taint) of deleted sessions.
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, update, delete]
+    verbs: [get, list, create, update, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -172,7 +175,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.3.1
+          image: botabot/ms-broker:0.4
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway

@@ -22,6 +22,9 @@ pub struct Claims {
     /// `upn`, or `preferred_username` when the token has no `upn`.
     pub upn: Option<String>,
     pub roles: Vec<String>,
+    /// The app the token was issued to: `azp` (v2 tokens) or `appid` (v1). An agent identity's
+    /// on-behalf-of token names the person's `oid` too; only this tells them apart.
+    pub client: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +37,10 @@ struct RawClaims {
     preferred_username: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
+    #[serde(default)]
+    azp: Option<String>,
+    #[serde(default)]
+    appid: Option<String>,
 }
 
 struct Keys {
@@ -127,7 +134,7 @@ impl EntraVerifier {
         {
             return Err(format!("your account doesn't have the {role} role"));
         }
-        Ok(Claims { oid: c.oid, upn: c.upn.or(c.preferred_username), roles: c.roles })
+        Ok(Claims { oid: c.oid, upn: c.upn.or(c.preferred_username), roles: c.roles, client: c.azp.or(c.appid) })
     }
 }
 
@@ -177,7 +184,15 @@ mod tests {
         let (uri, _) = jwks().await;
         let v = EntraVerifier::new(ISSUER, &uri);
         let c = v.verify(&jwt(good()), AUD, ROLE).await.unwrap();
-        assert_eq!(c, Claims { oid: "oid-1".into(), upn: Some("sam@example.com".into()), roles: vec![ROLE.into()] });
+        assert_eq!(
+            c,
+            Claims { oid: "oid-1".into(), upn: Some("sam@example.com".into()), roles: vec![ROLE.into()], client: None }
+        );
+        // The client: azp (v2), or appid (v1).
+        let c = v.verify(&with(json!({"azp": "app-2"})), AUD, ROLE).await.unwrap();
+        assert_eq!(c.client.as_deref(), Some("app-2"));
+        let c = v.verify(&with(json!({"appid": "app-1"})), AUD, ROLE).await.unwrap();
+        assert_eq!(c.client.as_deref(), Some("app-1"));
         // preferred_username stands in for upn (v2 tokens carry it by default).
         let c = v.verify(&with(json!({"upn": null, "preferred_username": "p@example.com"})), AUD, ROLE).await.unwrap();
         assert_eq!(c.upn.as_deref(), Some("p@example.com"));

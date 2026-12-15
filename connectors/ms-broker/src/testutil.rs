@@ -160,14 +160,21 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
             }
         }
     };
-    let list = move |headers: HeaderMap| {
+    let list = move |headers: HeaderMap, body: axum::body::Bytes| {
         let sessions = sessions.clone();
         async move {
             if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {sa_token}")) {
                 return (StatusCode::OK, grpc_frame(&[], 16));
             }
+            // ListSessionsRequest's agent (field 6: namespace 1, name 2), as kagent filters.
+            let req = body.get(5..).unwrap_or_default();
+            let agent = pb::field(req, 6);
+            let (ns, name) = (pb::field(agent, 1), pb::field(agent, 2));
             let mut reply = Vec::new();
-            for s in &sessions {
+            for s in sessions
+                .iter()
+                .filter(|s| agent.is_empty() || (s.namespace.as_bytes() == ns && s.agent.as_bytes() == name))
+            {
                 reply = pb::put_bytes(reply, 1, &pb::put_str(pb::put_str(Vec::new(), 1, &s.session), 2, &s.creator));
             }
             (StatusCode::OK, grpc_frame(&reply, 0))

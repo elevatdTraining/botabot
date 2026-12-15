@@ -9,9 +9,11 @@
 //! kubelet rotates it) and CA. Its Role allows only Secrets in its own namespace.
 //!
 //! Tainted sessions (D1) are Secrets too: `taint-<first 20 hex of sha256(session)>`, labelled
-//! `botabot.dev/taint: "true"`, with no data at all, so nothing of the session is kept.
+//! `botabot.dev/taint: "true"`, annotated with the session's agent (`botabot.dev/agent`) when
+//! known, with no data at all, so nothing of the session is kept. They go when their session is
+//! deleted ([`crate::taint::sweep`]); the broker's Role needs `list` on Secrets for that.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -42,11 +44,28 @@ pub trait LinkStore: Send + Sync + 'static {
     fn put(&self, link: &Link) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Removes the person's link; removing none is not an error.
     fn delete(&self, oid: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
-    /// Marks `session` tainted (D1), for good; tainting it again is not an error.
-    fn taint(&self, session: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Marks `session` (of `agent`, `namespace/name`, when known) tainted (D1), for as long as
+    /// the session lives; tainting it again is not an error.
+    fn taint(&self, session: &str, agent: Option<&str>) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Whether `session` was marked tainted. An error when the store can't tell.
     fn is_tainted(&self, session: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// Every taint record, for the sweep that removes those of deleted sessions.
+    fn taints(&self) -> impl Future<Output = anyhow::Result<Vec<TaintRecord>>> + Send;
+    /// Removes the taint record `name` (a [`taint_secret_name`]); removing none is not an error.
+    fn untaint(&self, name: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
+
+/// A stored taint: its record's name (a hash of the session), the session's agent when it was
+/// recorded, and how old it is (when the store can tell).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaintRecord {
+    pub name: String,
+    pub agent: Option<String>,
+    pub age: Option<Duration>,
+}
+
+/// The annotation naming a taint's agent.
+pub const TAINT_AGENT: &str = "botabot.dev/agent";
 
 /// The label every taint Secret carries.
 pub const TAINT_LABEL: &str = "botabot.dev/taint";
@@ -206,8 +225,8 @@ impl LinkStore for KubeStore {
         Ok(())
     }
 
-    async fn taint(&self, session: &str) -> anyhow::Result<()> {
-        let body = json!({
+    async fn taint(&self, session: &str, agent: Option<&str>) -> anyhow::Result<()> {
+        let mut body = json!({
             "apiVersion": "v1",
             "kind": "Secret",
             "metadata": {
@@ -217,6 +236,9 @@ impl LinkStore for KubeStore {
             },
             "type": "Opaque",
         });
+        if let Some(a) = agent {
+            body["metadata"]["annotations"] = json!({ TAINT_AGENT: a });
+        }
         let (status, _) = self.send(reqwest::Method::POST, &self.path(None), Some(&body)).await?;
         // 409: already tainted.
         if status >= 300 && status != 409 {
@@ -237,13 +259,53 @@ impl LinkStore for KubeStore {
             s => bail!("reading taint: HTTP {s}"),
         }
     }
+
+    async fn taints(&self) -> anyhow::Result<Vec<TaintRecord>> {
+        let selector: String = url::form_urlencoded::byte_serialize(format!("{TAINT_LABEL}=true").as_bytes()).collect();
+        let (status, data) =
+            self.send(reqwest::Method::GET, &format!("{}?labelSelector={selector}", self.path(None)), None).await?;
+        if status != 200 {
+            bail!("listing taints: HTTP {status}");
+        }
+        let list: Value = serde_json::from_slice(&data).context("reading taints")?;
+        let now = time::OffsetDateTime::now_utc();
+        Ok(list["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s["metadata"]["labels"][TAINT_LABEL] == "true")
+            .filter_map(|s| {
+                let m = &s["metadata"];
+                let name = m["name"].as_str().filter(|n| n.starts_with("taint-"))?.to_string();
+                let agent = m["annotations"][TAINT_AGENT].as_str().map(String::from);
+                let age = m["creationTimestamp"]
+                    .as_str()
+                    .and_then(|t| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+                    .and_then(|t| Duration::try_from(now - t).ok());
+                Some(TaintRecord { name, agent, age })
+            })
+            .collect())
+    }
+
+    async fn untaint(&self, name: &str) -> anyhow::Result<()> {
+        if !name.starts_with("taint-") || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("not a taint record: {name}");
+        }
+        let (status, _) = self.send(reqwest::Method::DELETE, &self.path(Some(name)), None).await?;
+        if status >= 300 && status != 404 {
+            bail!("removing taint: HTTP {status}");
+        }
+        Ok(())
+    }
 }
 
 /// Links in memory: for tests, and for running the broker on a laptop.
 #[derive(Default)]
 pub struct MemoryStore {
     links: Mutex<HashMap<String, Link>>,
-    tainted: Mutex<HashSet<String>>,
+    /// session -> its agent, if known, and when it was tainted.
+    tainted: Mutex<HashMap<String, (Option<String>, std::time::Instant)>>,
 }
 
 impl LinkStore for MemoryStore {
@@ -258,12 +320,29 @@ impl LinkStore for MemoryStore {
         self.links.lock().unwrap().remove(oid);
         Ok(())
     }
-    async fn taint(&self, session: &str) -> anyhow::Result<()> {
-        self.tainted.lock().unwrap().insert(session.to_string());
+    async fn taint(&self, session: &str, agent: Option<&str>) -> anyhow::Result<()> {
+        self.tainted
+            .lock()
+            .unwrap()
+            .entry(session.to_string())
+            .or_insert_with(|| (agent.map(String::from), std::time::Instant::now()));
         Ok(())
     }
     async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
-        Ok(self.tainted.lock().unwrap().contains(session))
+        Ok(self.tainted.lock().unwrap().contains_key(session))
+    }
+    async fn taints(&self) -> anyhow::Result<Vec<TaintRecord>> {
+        Ok(self
+            .tainted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, (a, at))| TaintRecord { name: taint_secret_name(s), agent: a.clone(), age: Some(at.elapsed()) })
+            .collect())
+    }
+    async fn untaint(&self, name: &str) -> anyhow::Result<()> {
+        self.tainted.lock().unwrap().retain(|s, _| taint_secret_name(s) != name);
+        Ok(())
     }
 }
 
@@ -330,8 +409,17 @@ pub(crate) mod tests {
     async fn memory_store_taints() {
         let s = MemoryStore::default();
         assert!(!s.is_tainted("s1").await.unwrap());
-        s.taint("s1").await.unwrap();
-        s.taint("s1").await.unwrap();
+        s.taint("s1", Some("kagent/assistant")).await.unwrap();
+        s.taint("s1", None).await.unwrap();
+        let listed = s.taints().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].name.as_str(), listed[0].agent.as_deref()),
+            (taint_secret_name("s1").as_str(), Some("kagent/assistant"))
+        );
+        s.untaint(&taint_secret_name("s1")).await.unwrap();
+        assert!(!s.is_tainted("s1").await.unwrap());
+        s.taint("s1", None).await.unwrap();
         assert!(s.is_tainted("s1").await.unwrap());
         assert!(!s.is_tainted("s2").await.unwrap());
         // A taint isn't a link.
@@ -347,12 +435,31 @@ pub(crate) mod tests {
         std::fs::write(&token_file, "kube-sa").unwrap();
         let s = KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
         assert!(!s.is_tainted("s1").await.unwrap());
-        s.taint("s1").await.unwrap();
-        s.taint("s1").await.unwrap(); // already there: fine
+        s.taint("s1", Some("kagent/assistant")).await.unwrap();
+        s.taint("s1", Some("kagent/assistant")).await.unwrap(); // already there: fine
         assert!(s.is_tainted("s1").await.unwrap());
         assert!(!s.is_tainted("s2").await.unwrap());
         let stored = secrets.lock().unwrap().get(&taint_secret_name("s1")).cloned().unwrap();
         assert_eq!(stored["metadata"]["labels"]["botabot.dev/taint"], "true");
+        assert_eq!(stored["metadata"]["annotations"]["botabot.dev/agent"], "kagent/assistant");
+        // Listed (by label, with its agent and age), and removable by name.
+        s.taint("s2", None).await.unwrap();
+        secrets.lock().unwrap().insert(
+            "m365-link-x".into(),
+            json!({"metadata": {"name": "m365-link-x", "labels": {"botabot.dev/link": "m365"}}}),
+        );
+        let mut listed = s.taints().await.unwrap();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut want = vec![(taint_secret_name("s1"), Some("kagent/assistant")), (taint_secret_name("s2"), None)];
+        want.sort();
+        assert_eq!(listed.iter().map(|t| (t.name.clone(), t.agent.as_deref())).collect::<Vec<_>>(), want);
+        assert!(listed.iter().all(|t| t.age.is_some_and(|a| a < Duration::from_secs(60))), "{listed:?}");
+        s.untaint(&taint_secret_name("s2")).await.unwrap();
+        s.untaint(&taint_secret_name("s2")).await.unwrap(); // gone already: fine
+        assert!(!s.is_tainted("s2").await.unwrap());
+        assert!(secrets.lock().unwrap().contains_key("m365-link-x"), "only taints are removed");
+        // Only a taint-… name is ever removed.
+        assert!(s.untaint("m365-link-x").await.is_err());
         // A Secret under that name without the label isn't a taint.
         let mut other = stored.clone();
         other["metadata"]["labels"] = json!({});
@@ -361,7 +468,8 @@ pub(crate) mod tests {
         // Unreachable: an error, never "not tainted".
         let down = KubeStore::new("http://127.0.0.1:9", "mail", token_file.to_str().unwrap(), None).unwrap();
         assert!(down.is_tainted("s1").await.is_err());
-        assert!(down.taint("s1").await.is_err());
+        assert!(down.taint("s1", None).await.is_err());
+        assert!(down.taints().await.is_err());
     }
 
     /// A fake API server holding Secrets in one namespace; records each request's method, path
@@ -384,6 +492,19 @@ pub(crate) mod tests {
                     let name = rest.trim_start_matches('/').to_string();
                     let mut map = secrets.lock().unwrap();
                     match method {
+                        Method::GET if name.is_empty() => {
+                            let selector = uri.query().unwrap_or("").replace("%2F", "/").replace("%3D", "=");
+                            let (k, v) = selector
+                                .strip_prefix("labelSelector=")
+                                .and_then(|l| l.split_once('='))
+                                .unwrap_or(("", ""));
+                            let items: Vec<Value> = map
+                                .values()
+                                .filter(|s| k.is_empty() || s["metadata"]["labels"][k] == v)
+                                .cloned()
+                                .collect();
+                            (StatusCode::OK, axum::Json(json!({"items": items})))
+                        }
                         Method::GET => match map.get(&name) {
                             Some(v) => (StatusCode::OK, axum::Json(v.clone())),
                             None => (StatusCode::NOT_FOUND, axum::Json(json!({"reason": "NotFound"}))),
@@ -398,7 +519,12 @@ pub(crate) mod tests {
                             (StatusCode::OK, axum::Json(v))
                         }
                         Method::POST => {
-                            let v: Value = serde_json::from_slice(&body).unwrap();
+                            let mut v: Value = serde_json::from_slice(&body).unwrap();
+                            v["metadata"]["creationTimestamp"] = json!(
+                                time::OffsetDateTime::now_utc()
+                                    .format(&time::format_description::well_known::Rfc3339)
+                                    .unwrap()
+                            );
                             let name = v["metadata"]["name"].as_str().unwrap().to_string();
                             if map.contains_key(&name) {
                                 return (StatusCode::CONFLICT, axum::Json(json!({"reason": "AlreadyExists"})));

@@ -10,7 +10,7 @@
 //! kagent speaks gRPC-Web here; the few messages involved are encoded by hand ([`pb`]), with the
 //! field numbers noted beside each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,8 +60,9 @@ pub struct Identity {
     http: reqwest::Client,
     /// sha256(actor token) -> (owner, until when the answer may be reused).
     owners: Mutex<HashMap<String, (Owner, Instant)>>,
-    /// session id -> creator (kagent's user id), for every session seen.
-    creators: Mutex<HashMap<String, String>>,
+    /// (agent `namespace/name`, session id) -> creator (kagent's user id), for every session
+    /// seen: per agent, so a session found under one agent is never taken for another's.
+    creators: Mutex<HashMap<(String, String), String>>,
 }
 
 const MAX_REPLY: usize = 8 << 20;
@@ -141,9 +142,51 @@ impl Identity {
     }
 
     pub(crate) async fn creator_of(&self, session: &str, ns: &str, name: &str) -> Result<String, IdentityError> {
-        if let Some(c) = self.creators.lock().unwrap().get(session) {
+        let agent = format!("{ns}/{name}");
+        let key = (agent, session.to_string());
+        if let Some(c) = self.creators.lock().unwrap().get(&key) {
             return Ok(c.clone());
         }
+        let mut found = None;
+        self.list_sessions(ns, name, |id, _| {
+            if id == session {
+                found = Some(());
+            }
+            found.is_some()
+        })
+        .await?;
+        match (found, self.creators.lock().unwrap().get(&key)) {
+            (Some(()), Some(c)) => Ok(c.clone()),
+            _ => Err(IdentityError::NotAPerson("kagent has no creator for this session".into())),
+        }
+    }
+
+    /// Every live session of `ns/name`, from kagent's session list. `Err` unless the whole list
+    /// was read: a caller deciding that a session is gone must have seen them all.
+    pub(crate) async fn sessions_of(&self, ns: &str, name: &str) -> Result<HashSet<String>, IdentityError> {
+        let mut all = HashSet::new();
+        let complete = self
+            .list_sessions(ns, name, |id, _| {
+                all.insert(id.to_string());
+                false
+            })
+            .await?;
+        if !complete {
+            return Err(IdentityError::Unreachable("kagent's session list didn't end".into()));
+        }
+        Ok(all)
+    }
+
+    /// Reads `ns/name`'s sessions page by page (at most 50 pages of 100), caching each creator and
+    /// calling `seen(id, creator)` for each, until it returns true. Returns whether the list ended
+    /// (rather than `seen` stopping it, or the page cap).
+    async fn list_sessions(
+        &self,
+        ns: &str,
+        name: &str,
+        mut seen: impl FnMut(&str, &str) -> bool,
+    ) -> Result<bool, IdentityError> {
+        let agent = format!("{ns}/{name}");
         let sa = std::fs::read_to_string(&self.sa_token_file)
             .map_err(|e| IdentityError::Unreachable(format!("broker has no kagent credential: {e}")))?;
         // ListSessionsRequest { bool all_creators = 2; PageRequest page = 3; ResourceReference agent = 6; }
@@ -165,23 +208,30 @@ impl Identity {
                 .map_err(|e| IdentityError::Unreachable(format!("listing sessions: {e}")))?;
             // ListSessionsResponse { repeated Session sessions = 1; PageResponse page = 2; }
             // Session { string id = 1; string creator = 2; }  PageResponse { string next_page_token = 1; }
-            let mut creators = self.creators.lock().unwrap();
-            for s in pb::fields(&reply, 1) {
-                let id = String::from_utf8_lossy(pb::field(&s, 1)).into_owned();
-                let creator = String::from_utf8_lossy(pb::field(&s, 2)).into_owned();
-                if !id.is_empty() && !creator.is_empty() {
-                    creators.insert(id, creator);
+            let mut stop = false;
+            {
+                let mut creators = self.creators.lock().unwrap();
+                for s in pb::fields(&reply, 1) {
+                    let id = String::from_utf8_lossy(pb::field(&s, 1)).into_owned();
+                    let creator = String::from_utf8_lossy(pb::field(&s, 2)).into_owned();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    if !creator.is_empty() {
+                        creators.insert((agent.clone(), id.clone()), creator.clone());
+                    }
+                    stop = stop || seen(&id, &creator);
                 }
             }
-            if let Some(c) = creators.get(session) {
-                return Ok(c.clone());
+            if stop {
+                return Ok(false);
             }
             page_token = String::from_utf8_lossy(pb::field(pb::field(&reply, 2), 1)).into_owned();
             if page_token.is_empty() {
-                break;
+                return Ok(true);
             }
         }
-        Err(IdentityError::NotAPerson("kagent has no creator for this session".into()))
+        Ok(false)
     }
 
     /// Calls `kagent.api.v1.<method>` over gRPC-Web (HTTP/1.1) and returns the reply message.

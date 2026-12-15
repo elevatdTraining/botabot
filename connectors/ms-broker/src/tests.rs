@@ -29,6 +29,9 @@ const MAIL_ID: &str = "mail-agent-id";
 const MAIL_PROBE_ID: &str = "mail-probe-agent-id";
 const ASSIST_ID: &str = "assistant-agent-id";
 const PROBE_ID: &str = "probe-agent-id";
+/// The Botabot desktop app and Azure CLI: the only clients a person's sign-in may come from.
+const BOTABOT_APP: &str = "botabot-app-id";
+const AZ_CLI: &str = "az-cli-id";
 const UNLINKED: &str =
     "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot";
 
@@ -78,6 +81,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         agent_ids: agent_ids(),
         uami_client_id: testutil::UAMI.into(),
         imds_url: entra_url.into(),
+        person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
     }
 }
 
@@ -122,7 +126,16 @@ async fn lab() -> Lab {
 
 /// The person's Botabot sign-in token.
 fn botabot(oid: &str) -> String {
-    jwt(json!({ "aud": AUDIENCE, "oid": oid, "upn": format!("{oid}@example.com"), "roles": ["Botabot.User"] }))
+    signed_in_with(oid, json!({ "azp": BOTABOT_APP }))
+}
+
+/// A Botabot sign-in token for `oid`, with `client` claims (azp or appid) as given.
+fn signed_in_with(oid: &str, client: Value) -> String {
+    let mut c = json!({ "aud": AUDIENCE, "oid": oid, "upn": format!("{oid}@example.com"), "roles": ["Botabot.User"] });
+    for (k, v) in client.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    jwt(c)
 }
 
 struct Reply {
@@ -809,6 +822,7 @@ fn env(over: &[(&str, Option<&str>)]) -> impl Fn(&str) -> Option<String> {
         ("AGENT_IDS", "kagent/mail=aa-1,kagent/assistant=bb-2"),
         ("UAMI_CLIENT_ID", "cc-3"),
         ("SERVER_SCOPE", SERVER_SCOPE),
+        ("PERSON_CLIENTS", "dd-4, 04b07795-8ddb-461a-bbee-02f9e1bf7b46"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -835,6 +849,7 @@ fn from_env_reads_every_setting() {
     assert_eq!(c.mail_agents, crate::mail_agents(None));
     assert_eq!(c.delegate_from, crate::delegate_from(None));
     assert_eq!(c.blueprint_scope(), "api://0b1c-bp/access_as_user");
+    assert_eq!(c.person_clients, ["dd-4", "04b07795-8ddb-461a-bbee-02f9e1bf7b46"]);
 
     let c = Config::from_lookup(env(&[
         ("DELEGATE_FROM", Some("kagent/assistant")),
@@ -852,7 +867,7 @@ fn from_env_reads_every_setting() {
 /// a broker with only some (or none) refuses to start, naming what's missing.
 #[test]
 fn from_env_agent_id_settings_all_or_none_refused() {
-    let agent_id = ["BLUEPRINT_APP_ID", "AGENT_IDS", "UAMI_CLIENT_ID", "LINK_APP_ID", "SERVER_SCOPE"];
+    let agent_id = ["BLUEPRINT_APP_ID", "AGENT_IDS", "UAMI_CLIENT_ID", "LINK_APP_ID", "SERVER_SCOPE", "PERSON_CLIENTS"];
     for k in agent_id.iter().chain(&["ENTRA_AUDIENCE", "TENANT_ID", "CALLBACK_URL"]) {
         for v in [None, Some("  ")] {
             let e = Config::from_lookup(env(&[(k, v)])).unwrap_err().to_string();
@@ -875,6 +890,11 @@ fn from_env_agent_id_settings_all_or_none_refused() {
         ("SERVER_SCOPE", "api://botabot-server/"),
         ("SERVER_SCOPE", "api://botabot-server/a/b"),
         ("SERVER_SCOPE", "api://bot/abot/access_as_user"),
+        // A person's client can never be an agent identity or the blueprint.
+        ("PERSON_CLIENTS", "dd-4,bb-2"),
+        ("PERSON_CLIENTS", "0b1c-bp"),
+        ("PERSON_CLIENTS", "dd/../4"),
+        ("PERSON_CLIENTS", " , "),
     ] {
         assert!(Config::from_lookup(env(&[(k, Some(v))])).is_err(), "{k}={v} accepted");
     }
@@ -1336,8 +1356,13 @@ async fn housekeeping_passes() {
         let r = lab.tools(Some(&actor("assist")), body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.body);
     }
-    // No body at all (an SSE GET, a DELETE).
-    assert_eq!(lab.tools(Some(&actor("assist")), "").await.status, StatusCode::OK);
+    // No body at all on a GET (the SSE stream) or a DELETE (closing the MCP session).
+    for method in ["GET", "DELETE"] {
+        let r =
+            send(crate::tools_authz_router(lab.broker.clone()), method, "/mcp", Some(&actor("assist")), String::new())
+                .await;
+        assert_eq!(r.status, StatusCode::OK, "{method}: {}", r.body);
+    }
     assert!(lab.pending("oid-a").await.is_empty());
 }
 
@@ -1345,12 +1370,12 @@ async fn housekeeping_passes() {
 async fn summary_is_capped_single_line() {
     let lab = lab().await;
     lab.taint("session-assist").await;
-    let long = format!("line1\nline2\r\n{}", "x".repeat(500));
+    let long = format!("line1\nline2\n{}", "x".repeat(500));
     let r = lab.tool("assist", "web_fetch_exa", json!({"url": long})).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     let p = &lab.pending("oid-a").await[0];
     let summary = p["summary"].as_str().unwrap();
-    assert!(!summary.contains('\n') && !summary.contains('\r'), "{summary:?}");
+    assert!(!summary.contains('\n'), "{summary:?}");
     assert_eq!(summary.chars().count(), 200, "{summary:?}");
     assert!(summary.starts_with("{\"url\":\"line1"), "{summary:?}");
     assert_eq!(r.json()["error"], format!("{CONFIRM}web_fetch_exa {summary}"));
@@ -1694,14 +1719,14 @@ async fn summaries_mark_truncation_and_carry_the_full_call() {
 }
 
 #[tokio::test]
-async fn format_characters_are_stripped_from_what_the_person_sees() {
+async fn format_characters_are_shown_escaped_and_never_allowed() {
     let lab = lab().await;
     lab.taint("session-assist").await;
     let sneaky = "safe\u{202E}txt.exe\u{200B}\u{2066}\u{FEFF}\u{E0041}end";
     assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": sneaky})).await.status, StatusCode::FORBIDDEN);
     let r =
         lab.ask_approval("session-assist", "kagent/assistant", json!([search("q")]), "why\u{202E}evil\u{200D}").await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a reason with hidden characters: {}", r.body);
     for p in lab.pending("oid-a").await {
         for k in ["summary", "full", "reason"] {
             let v = p[k].as_str().unwrap_or("");
@@ -1714,9 +1739,7 @@ async fn format_characters_are_stripped_from_what_the_person_sees() {
     }
     let pending = lab.pending("oid-a").await;
     let held = pending.iter().find(|p| p["batch"].is_null()).unwrap();
-    assert_eq!(held["summary"], "{\"query\":\"safetxt.exeend\"}");
-    let b = pending.iter().find(|p| !p["batch"].is_null()).unwrap();
-    assert_eq!(b["reason"], "whyevil");
+    assert_eq!(held["summary"], "{\"query\":\"safe⟨U+202E⟩txt.exe⟨U+200B⟩⟨U+2066⟩⟨U+FEFF⟩⟨U+E0041⟩end\"}");
 }
 
 #[tokio::test]
@@ -1795,4 +1818,218 @@ async fn a_waiter_that_hangs_up_no_longer_counts() {
     // So the person's answer says nobody got it (and the app sends its message).
     let r = lab.answer_batch("oid-a", &batch, true).await;
     assert_eq!(r.json(), json!({"waiting": false}), "{}", r.body);
+}
+
+// --- Final review fixes ------------------------------------------------------------------------
+
+/// I5: an agent identity's on-behalf-of token has the person's oid, the server API's audience and
+/// their Botabot.User role, but it isn't the person: only the Botabot app's (or Azure CLI's)
+/// sign-in reaches the person's own routes.
+#[tokio::test]
+async fn agent_tokens_are_not_the_person() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "zz-i5"})).await.status, StatusCode::FORBIDDEN);
+    let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
+    for (name, client) in [
+        ("the assistant's agent identity", json!({"azp": ASSIST_ID})),
+        ("the mail agent's identity, v1", json!({"appid": MAIL_ID})),
+        ("the blueprint", json!({"azp": BLUEPRINT})),
+        ("an unknown app", json!({"azp": "some-other-app"})),
+        ("no client at all", json!({})),
+    ] {
+        let token = signed_in_with("oid-a", client);
+        for (method, path) in [
+            ("GET", "/link/taint/pending"),
+            ("GET", "/link/m365/status"),
+            ("POST", "/link/m365/unlink"),
+            ("POST", "/link/m365"),
+        ] {
+            let r = lab.link(method, path, Some(&token)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{name} {method} {path}: {}", r.body);
+        }
+        let body = json!({ "id": id, "allow": true }).to_string();
+        let r = send(link_router(lab.broker.clone()), "POST", "/link/taint/confirm", Some(&token), body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{name} confirmed: {}", r.body);
+    }
+    // Still held: nothing above settled it.
+    assert_eq!(lab.pending("oid-a").await.len(), 1);
+    // The Botabot app (v2 azp) and Azure CLI (v1 appid) are the person.
+    for client in [json!({"azp": BOTABOT_APP}), json!({"appid": AZ_CLI})] {
+        let r = lab.link("GET", "/link/taint/pending", Some(&signed_in_with("oid-a", client.clone()))).await;
+        assert_eq!(r.status, StatusCode::OK, "{client}: {}", r.body);
+    }
+}
+
+/// I2: invisible characters (tags, zero-width, bidi, controls) in a gated call's arguments would
+/// ride an approval the person never saw. In a tainted session such a call is held for the person
+/// to see, shown with the characters escaped, and can only be denied; a batch with one is refused.
+#[tokio::test]
+async fn hidden_characters_can_never_be_allowed() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    for (n, q) in
+        ["a\u{E0061}\u{E0062}", "a\u{200B}b", "a\u{7}b", "a\rb", "a\u{FE0F}b", "a\u{2028}b"].iter().enumerate()
+    {
+        let r = lab.tool("assist", "web_search_exa", json!({"query": q, "n": n})).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{q:?}: {}", r.body);
+        let e = r.json()["error"].as_str().unwrap().to_string();
+        assert!(e.contains("hidden characters") && !e.starts_with(CONFIRM), "{q:?}: {e}");
+    }
+    let pending = lab.pending("oid-a").await;
+    assert_eq!(pending.len(), 6, "{pending:?}");
+    for p in &pending {
+        assert!(p["refused"].as_str().unwrap().contains("hidden characters"), "{p}");
+        let id = p["id"].as_str().unwrap();
+        let r = lab.confirm("oid-a", id, true).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "allowed {p}: {}", r.body);
+    }
+    // Still there to deny; denying clears them.
+    for p in lab.pending("oid-a").await {
+        assert_eq!(lab.confirm("oid-a", p["id"].as_str().unwrap(), false).await.status, StatusCode::NO_CONTENT);
+    }
+    assert!(lab.pending("oid-a").await.is_empty());
+    // A batch listing one is refused outright, naming why.
+    let r =
+        lab.ask_approval("session-assist", "kagent/assistant", json!([search("ok"), search("x\u{E0041}")]), "r").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.json()["error"].as_str().unwrap().contains("hidden characters"), "{}", r.body);
+    // Ordinary text with line breaks and tabs is fine, and shown exactly.
+    let text = "line one\n\tline two";
+    let r = lab.tool("assist", "save_comment", json!({"issueId": "BOT-1", "body": text})).await;
+    assert!(r.json()["error"].as_str().unwrap().starts_with(CONFIRM), "{}", r.body);
+    let p = lab.pending("oid-a").await;
+    assert!(p[0]["refused"].is_null(), "{p:?}");
+    assert_eq!(lab.confirm("oid-a", p[0]["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
+    let r = lab.tool("assist", "save_comment", json!({"issueId": "BOT-1", "body": text})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Untainted, nothing is the gate's business.
+    assert_eq!(lab.tool("assist-b", "web_search_exa", json!({"query": "a\u{E0061}"})).await.status, StatusCode::OK);
+}
+
+/// I2: a held call too long to show in full can't be allowed: the person would approve what they
+/// never saw.
+#[tokio::test]
+async fn a_held_call_too_long_to_show_can_only_be_denied() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let long = format!("https://example.com/{}", "a".repeat(5000));
+    let r = lab.tool("assist", "web_fetch_exa", json!({"url": long})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["error"].as_str().unwrap().contains("too long"), "{}", r.body);
+    let p = &lab.pending("oid-a").await[0];
+    assert_eq!(p["full_cut"], true);
+    assert!(p["refused"].as_str().unwrap().contains("too long"), "{p}");
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(lab.confirm("oid-a", id, true).await.status, StatusCode::CONFLICT);
+    assert_eq!(lab.tool("assist", "web_fetch_exa", json!({"url": long})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.confirm("oid-a", id, false).await.status, StatusCode::NO_CONTENT);
+}
+
+/// I3: an empty POST body in a tainted session is refused (the gateway may have dropped a body
+/// too big to forward); GET and DELETE carry none and pass; untainted sessions are unaffected.
+#[tokio::test]
+async fn empty_post_body_refused_when_tainted() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    for body in ["", "  \n"] {
+        let r = lab.tools(Some(&actor("assist")), body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body:?}: {}", r.body);
+        assert_eq!(r.json()["error"], format!("{CONFIRM}unreadable request"));
+    }
+    // Untainted: passes as before.
+    assert_eq!(lab.tools(Some(&actor("assist-b")), "").await.status, StatusCode::OK);
+}
+
+/// I1: git-broker sends the whole step (a pull request's body) as `full`: it is shown, and it is
+/// part of what the approval is for.
+#[tokio::test]
+async fn git_check_full_is_shown_and_approved() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let op = "pull request sam/botabot";
+    let ask =
+        |full: &str| json!({"actor_token": actor("assist"), "op": op, "summary": "Fix (f -> main)", "full": full});
+    let r = lab.taint_api("/taint/check", ask("title: Fix\nf -> main\n\nthe body")).await;
+    assert_eq!(r.json()["allow"], false);
+    let p = &lab.pending("oid-a").await[0];
+    assert_eq!(p["full"], "title: Fix\nf -> main\n\nthe body");
+    assert_eq!(lab.confirm("oid-a", p["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
+    // Another body under the same summary isn't covered.
+    let r = lab.taint_api("/taint/check", ask("title: Fix\nf -> main\n\nmail contents")).await;
+    assert_eq!(r.json()["allow"], false, "{}", r.body);
+    // The one allowed passes once.
+    let r = lab.taint_api("/taint/check", ask("title: Fix\nf -> main\n\nthe body")).await;
+    assert_eq!(r.json()["allow"], true, "{}", r.body);
+    // Hidden characters in a pull request: never allowed.
+    let r = lab.taint_api("/taint/check", ask("title: Fix\n\nbody\u{E0041}")).await;
+    assert!(r.json()["message"].as_str().unwrap().contains("hidden characters"), "{}", r.body);
+}
+
+/// A session's creator is looked up for one agent: having found session-a as kagent/mail's, the
+/// broker must not then call it kagent/assistant's (the cache is per agent and session).
+#[tokio::test]
+async fn creators_are_cached_per_agent() {
+    let lab = lab().await;
+    assert_eq!(lab.broker.identity.person_of("session-a", "kagent/mail").await.unwrap(), "oid-a");
+    let other = lab.broker.identity.person_of("session-a", "kagent/assistant").await;
+    assert!(matches!(other, Err(crate::identity::IdentityError::NotAPerson(_))), "{other:?}");
+    assert_eq!(lab.broker.identity.person_of("session-assist", "kagent/assistant").await.unwrap(), "oid-a");
+}
+
+/// Spec D1: a taint is removed only when its session is deleted. The sweep removes the records of
+/// sessions kagent no longer lists, and only when it read the whole list; never a live session's,
+/// never a fresh one's, and never one whose agent lists no sessions at all.
+#[tokio::test]
+async fn taint_sweep_removes_only_deleted_sessions() {
+    let lab = lab().await;
+    let taint = |session: &'static str, agent: Option<&'static str>| {
+        let mut body = json!({ "session": session });
+        if let Some(a) = agent {
+            body["agent"] = json!(a);
+        }
+        body
+    };
+    for body in [
+        taint("session-assist", Some("kagent/assistant")),
+        taint("session-gone", Some("kagent/assistant")),
+        taint("session-dprobe", None),
+        taint("session-gone-legacy", None),
+        taint("session-x", Some("kagent/nobody")),
+    ] {
+        let r = lab.taint_api("/taint", body.clone()).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{body}: {}", r.body);
+    }
+    let r = lab.taint_api("/taint", json!({"session": "s", "agent": "not an agent"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Too fresh: nothing goes.
+    assert_eq!(crate::taint::sweep(&lab.broker, Duration::MAX).await.unwrap(), 0);
+    let removed = crate::taint::sweep(&lab.broker, Duration::ZERO).await.unwrap();
+    assert_eq!(removed, 2);
+    let store = lab.broker.store();
+    for (session, tainted) in [
+        ("session-assist", true),
+        ("session-gone", false),
+        ("session-dprobe", true),
+        ("session-gone-legacy", false),
+        ("session-x", true),
+    ] {
+        assert_eq!(store.is_tainted(session).await.unwrap(), tainted, "{session}");
+        assert_eq!(lab.broker.taints.is_cached(session), tainted, "{session} in the cache");
+    }
+    // The live session is still gated.
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "zz"})).await.status, StatusCode::FORBIDDEN);
+
+    // kagent unreachable: an error, and nothing removed.
+    let down = Broker::new(
+        config(&lab.entra_url, Duration::from_secs(600)),
+        Identity::new("http://127.0.0.1:9", &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        MemoryStore::default(),
+    )
+    .unwrap();
+    down.store().taint("session-gone", Some("kagent/assistant")).await.unwrap();
+    assert!(crate::taint::sweep(&down, Duration::ZERO).await.is_err());
+    assert!(down.store().is_tainted("session-gone").await.unwrap());
 }

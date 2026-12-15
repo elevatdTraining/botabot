@@ -111,6 +111,12 @@ pub struct Config {
     pub uami_client_id: String,
     /// `IMDS_URL`, default [`DEFAULT_IMDS_URL`].
     pub imds_url: String,
+    /// `PERSON_CLIENTS`: the apps a person's own Botabot sign-in comes from (the desktop app, and
+    /// Azure CLI for the lab's scripts), by appId. The person-only routes take a token only when
+    /// its `azp` (or v1 `appid`) is one of these: an agent identity's on-behalf-of token names
+    /// the person's oid and role too, and must never act as them. Never an agent identity or the
+    /// blueprint.
+    pub person_clients: Vec<String>,
 }
 
 fn agent_list(setting: Option<&str>, default: &[&str]) -> Vec<String> {
@@ -157,7 +163,7 @@ impl Config {
 
     /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
-    /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
+    /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
     /// `DELEGATE_FROM` ([`delegate_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
@@ -212,6 +218,25 @@ impl Config {
                     bail!("SERVER_SCOPE must be api://<server appId>/<scope>, like api://<id>/access_as_user");
                 }
                 scope
+            },
+            person_clients: {
+                let list: Vec<String> = var("PERSON_CLIENTS")?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(String::from)
+                    .collect();
+                if list.is_empty() || !list.iter().all(|c| plain_id(c)) {
+                    bail!("PERSON_CLIENTS must list appIds, comma-separated");
+                }
+                if let Some(c) =
+                    list.iter().find(|c| **c == agent_ids.blueprint || agent_ids.map.values().any(|a| a == *c))
+                {
+                    bail!(
+                        "PERSON_CLIENTS names {c}, an agent identity or the blueprint: agents never act as the person"
+                    );
+                }
+                list
             },
             agent_ids,
             uami_client_id: var("UAMI_CLIENT_ID")?,

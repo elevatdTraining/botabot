@@ -36,6 +36,21 @@ async fn main() -> anyhow::Result<()> {
     let store = KubeStore::in_cluster(&env_or("STORE_NAMESPACE", ""))?;
     let broker = Broker::new(config, identity, entra, store)?;
 
+    // Taints of deleted sessions go (spec D1), checked hourly.
+    {
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ms_broker::taint::SWEEP_EVERY);
+            loop {
+                every.tick().await;
+                match ms_broker::taint::sweep(&broker, ms_broker::taint::SWEEP_GRACE).await {
+                    Ok(n) => log::info!("taint sweep: removed {n}"),
+                    Err(e) => log::warn!("taint sweep skipped: {e:#}"),
+                }
+            }
+        });
+    }
+
     let shutdown = CancellationToken::new();
     // Any listener ending (a signal, or a failure) ends them all.
     let run = |name: &'static str, addr_var: &str, default: &str, router| {

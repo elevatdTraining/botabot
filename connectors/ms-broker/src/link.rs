@@ -60,15 +60,33 @@ fn random(n: usize) -> Vec<u8> {
 }
 
 /// The caller's Botabot sign-in, verified again here (the gateway checked it too): the broker
-/// holds people's refresh tokens, so it doesn't rely on one check.
+/// holds people's refresh tokens, so it doesn't rely on one check. The token must come from one of
+/// `PERSON_CLIENTS` (its `azp`, or `appid` in a v1 token): an agent identity's on-behalf-of token
+/// carries the person's oid, the server API's audience and their role too, and is refused (403),
+/// as is the blueprint's, whatever the setting says.
 async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> Result<crate::Claims, Box<Response>> {
     let Some(token) = bearer(headers) else {
         return Err(Box::new(error_json(StatusCode::UNAUTHORIZED, "sign in to Botabot first")));
     };
-    b.entra
-        .verify(token, &b.config().entra_audience, USER_ROLE)
-        .await
-        .map_err(|e| Box::new(error_json(StatusCode::UNAUTHORIZED, &format!("your sign-in isn't valid here: {e}"))))
+    let claims =
+        b.entra.verify(token, &b.config().entra_audience, USER_ROLE).await.map_err(|e| {
+            Box::new(error_json(StatusCode::UNAUTHORIZED, &format!("your sign-in isn't valid here: {e}")))
+        })?;
+    let c = b.config();
+    let client = claims.client.as_deref().unwrap_or("");
+    let agent = client == c.agent_ids.blueprint || c.agent_ids.map.values().any(|a| a == client);
+    if agent || !c.person_clients.iter().any(|p| p == client) {
+        log::info!(
+            "audit person={} client={} decision=deny-not-the-person",
+            claims.oid,
+            if client.is_empty() { "-".to_string() } else { client.escape_default().to_string() }
+        );
+        return Err(Box::new(error_json(
+            StatusCode::FORBIDDEN,
+            "only your own Botabot sign-in can do this, not an agent's token",
+        )));
+    }
+    Ok(claims)
 }
 
 async fn start<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {
@@ -327,8 +345,15 @@ async fn taint_confirm<S: LinkStore>(
     }
     let id = req.id.unwrap_or_default();
     // Someone else's id is the same 404 as an unknown one.
-    let Some(held) = b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) else {
-        return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
+    let held = match b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) {
+        Ok(h) => h,
+        Err(crate::taint::Settle::NotFound) => {
+            return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
+        }
+        Err(crate::taint::Settle::CannotAllow(why)) => {
+            log::info!("audit person={} decision=allow-refused", who.oid);
+            return error_json(StatusCode::CONFLICT, &format!("this call can only be denied: {why}"));
+        }
     };
     log::info!(
         "audit session={} person={} tool={} decision={decision}",

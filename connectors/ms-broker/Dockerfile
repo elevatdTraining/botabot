@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # ms-broker: mail links and the mail gateway's ext_authz. Build context is the repo root (it's a
 # workspace member):
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3.1 .
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4 .
 # Dockerfile.dockerignore beside this file is an allowlist, so nothing else (lab/out secrets
 # included) reaches the build daemon.
 FROM rust:1.95-slim-bookworm AS build
