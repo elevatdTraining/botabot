@@ -5,6 +5,8 @@
 #     (AgentgatewayPolicy llm-meter below: tokens, model, response id and jwt.sub per model call;
 #      never a prompt, a reply or a token)
 #   delegate-mcp ──POST /internal/child (child token + the person's token)──▶ meter :9102
+#     (retried after ~3 s and ~15 s; if every try fails, POST /internal/unlinked marks the parent's
+#      usage partial)
 #   namer ──POST /internal/naming (naming token)──▶ meter :9102                 (namer.yaml)
 #   Botabot ──Entra token──▶ agentgateway "kagent" ──▶ meter :8080 GET /usage/<ctx>,
 #     GET/PUT /conversation-meta/<ctx>  (rules in the kagent HTTPRoute, kagent-gateway.yaml, so the
@@ -23,7 +25,7 @@
 #        kagent controller, no IMDS.
 #
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.1 . && kind load docker-image --name botabot-lab botabot/meter:0.1.1
+#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.2 . && kind load docker-image --name botabot-lab botabot/meter:0.1.2
 #   docker build -f connectors/meter/Dockerfile --target namer -t botabot/namer:0.1.1 . && kind load docker-image --name botabot-lab botabot/namer:0.1.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/meter.yaml (over ssh), after
@@ -124,7 +126,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: meter
-          image: botabot/meter:0.1.1
+          image: botabot/meter:0.1.2
           imagePullPolicy: Never
           ports:
             - {name: public, containerPort: 8080}

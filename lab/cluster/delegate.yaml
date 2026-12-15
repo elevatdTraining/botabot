@@ -24,7 +24,8 @@
 #         hash, ids only ──▶ one ConfigMap per parent in this namespace (CHILDREN_STORE), so a
 #         restart continues them
 #       each new child conversation ──▶ meter :9102 POST /internal/child (METER_CHILD_TOKEN plus the
-#         person's token, so meter checks both ids are theirs; meter.yaml), once, ids only
+#         person's token, so meter checks both ids are theirs; meter.yaml), once, ids only; retried
+#         after ~3 s and ~15 s, then POST /internal/unlinked (the parent's usage shows partial)
 #       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
 #         every planned call), then GET /approval/<id>?wait=120 (long-poll; the route's request
 #         timeout is 0s, the MCP backend's 330s, and the assistant's MCP client's 330 s:
@@ -36,7 +37,7 @@
 # API, meter's internal port and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.7.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.7.0
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.7.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.7.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and meter.yaml (meter, and the meter-child-token
@@ -101,7 +102,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.7.0
+          image: botabot/delegate-mcp:0.7.1
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}

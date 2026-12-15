@@ -1,6 +1,6 @@
 [package]
 name = "meter"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Per-conversation model usage from the llm agentgateway: records, delegated-child rollup, cost from a price table"

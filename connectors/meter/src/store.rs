@@ -8,11 +8,14 @@
 //! - `children(parent, child, agent)`: one parent per child (the first link wins), no cycles
 //! - `meta(context, manual_name, named_turns)`
 //! - `gaps(at, n)`: `n` records known lost around `at`
+//! - `unlinked(parent)`: a child of `parent` whose link delegate-mcp couldn't report, so its
+//!   usage is missing from `parent`'s total (the summary is `partial`)
 //! - `runs(id, started, heartbeat)`: meter's own up-intervals; between one run's last heartbeat
 //!   and the next run's start meter was down, and any record sent then is lost
 //!
 //! The schema version is kept in SQLite's `user_version`; a database from a newer meter is
-//! refused rather than misread.
+//! refused rather than misread. A table added with `CREATE TABLE IF NOT EXISTS` (as `unlinked`
+//! was) doesn't change the version: an older meter opens the file and ignores the table.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -63,6 +66,9 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS gaps (
     at INTEGER NOT NULL,
     n INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unlinked (
+    parent TEXT NOT NULL PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
@@ -195,6 +201,14 @@ impl Store {
         Ok(())
     }
 
+    /// Notes that a child of `parent` was started but its link couldn't be stored, so its usage
+    /// is missing: `parent`'s summary (and every ancestor's that counts it) is then `partial`.
+    pub fn mark_unlinked(&self, parent: &str) -> Result<()> {
+        let parent = context_id(parent)?;
+        self.conn()?.execute("INSERT OR IGNORE INTO unlinked (parent) VALUES (?1)", [parent])?;
+        Ok(())
+    }
+
     /// Notes that `n` records were lost at about `at` (Unix seconds). Conversations active around
     /// then get [`Summary::gaps`].
     pub fn note_gap(&self, at: i64, n: u64) -> Result<()> {
@@ -266,6 +280,11 @@ impl Store {
             window = Some(window.map_or((at, at), |(lo, hi)| (lo.min(at), hi.max(at))));
         };
         let mut partial = false;
+        for c in std::iter::once(&ctx).chain(descendants.iter().map(|d| &d.0)) {
+            let marked: bool =
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM unlinked WHERE parent = ?1)", [c], |r| r.get(0))?;
+            partial |= marked;
+        }
         let mut recorded = false;
         for session in std::iter::once(&ctx).chain(descendants.iter().map(|d| &d.0)).chain([&naming]) {
             let (n, lo, hi, p): (i64, Option<i64>, Option<i64>, Option<bool>) = conn.query_row(
@@ -452,6 +471,22 @@ mod tests {
         let m = &sum.models[0];
         assert_eq!((m.requests, m.input, m.output), (2, 300, 30));
         assert!(sum.recorded);
+    }
+
+    #[test]
+    fn an_unlinked_child_makes_the_summary_partial() {
+        let (_d, s) = store();
+        s.record(&rec("p", "claude-sonnet-5", 10, 1, 1)).unwrap();
+        assert!(!s.summary("p", &prices()).unwrap().partial);
+        s.mark_unlinked("P").unwrap();
+        s.mark_unlinked("p").unwrap();
+        let sum = s.summary("p", &prices()).unwrap();
+        assert!(sum.partial, "a child whose link was lost isn't counted");
+        // A marked descendant makes its ancestors partial too, unless it is left out.
+        s.link_child("g", "p", "coder").unwrap();
+        assert!(s.summary("g", &prices()).unwrap().partial);
+        assert!(!s.summary_of("g", &prices(), &[], &|_| false).unwrap().partial);
+        assert!(s.mark_unlinked("naming:p").is_err());
     }
 
     #[test]
@@ -689,7 +724,8 @@ mod tests {
                 "children.parent",
                 "children.child",
                 "children.agent",
-                "meta.context"
+                "meta.context",
+                "unlinked.parent"
             ]
         );
     }

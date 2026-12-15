@@ -26,8 +26,12 @@
 //!
 //! Each new child conversation is reported to meter (`POST {METER_URL}/internal/child`, once, when
 //! its id is first known: right after it is made and marked for a tainted parent, else at the first
-//! stream event naming it), so its usage rolls up into the asking conversation. The report runs
-//! beside the ask, with a short timeout: it never holds up, reorders or fails it.
+//! stream event naming it, or when the turn ends if no event got that far), so its usage rolls up
+//! into the asking conversation. The report runs beside the ask, with a short timeout: it never
+//! holds up, reorders or fails it. A report meter didn't take (unreachable, timed out, 403 while
+//! kagent doesn't show the child yet, 5xx, 429) is sent again after [`Meter::retry`] (about 3 s
+//! and 15 s; a link is idempotent); if every try fails, meter is told the parent has a child it
+//! couldn't link (`POST /internal/unlinked`), so the parent's usage shows partial, not exact.
 //!
 //! A second tool, `request_approval` (D2), lets the assistant ask the person up front: it posts
 //! the outbound calls it plans to the broker (`POST /approval`), which holds them as one card in
@@ -97,6 +101,8 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long one child-link report to meter may take (it runs beside the ask, never in its way).
 const METER_TIMEOUT: Duration = Duration::from_secs(2);
+/// The waits before each retry of a child-link report meter didn't take ([`Meter::retry`]).
+const METER_RETRY: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(15)];
 
 /// Unicode format characters (General_Category Cf): invisible, so text could read as something it
 /// isn't. The app's confirmation cards drop the same set (src/backend/confirm.rs).
@@ -304,6 +310,8 @@ pub struct Meter {
     /// Base URL, no trailing slash (`http://meter.meter.svc:9102`).
     pub url: String,
     pub child_token: Secret,
+    /// The wait before each retry of a report meter didn't take (default about 3 s, then 15 s).
+    pub retry: Vec<Duration>,
 }
 
 /// `http(s)://host[:port][/path]`, no query; without a trailing slash.
@@ -422,7 +430,7 @@ impl Config {
         if child_token.is_empty() {
             bail!("METER_URL is set but METER_CHILD_TOKEN is not");
         }
-        Ok(Some(Meter { url, child_token }))
+        Ok(Some(Meter { url, child_token, retry: METER_RETRY.to_vec() }))
     }
 }
 
@@ -610,6 +618,8 @@ struct Turn {
     bytes: usize,
     /// Result events read (an error envelope is not one).
     events: usize,
+    /// The child this turn runs in was given or has been reported to meter.
+    child_reported: bool,
 }
 
 /// How one delegate turn went.
@@ -1213,12 +1223,31 @@ impl Delegate {
         Ok(Some(ctx))
     }
 
+    /// Reports the turn's child to meter if the turn started without one, the stream has named
+    /// it, and it hasn't been reported yet.
+    fn report_new_child(&self, c: &Caller, target: &str, turn: &mut Turn) {
+        if !turn.child_reported
+            && let Some(ctx) = &turn.context_id
+        {
+            turn.child_reported = true;
+            self.report_child(c, ctx, target);
+        }
+    }
+
     /// Tells meter that `child` (a conversation with `agent`) was started by the caller's session,
     /// so its usage rolls up there: `POST {METER_URL}/internal/child`, with meter's token and the
     /// person's own `Authorization` (`x-person-authorization`; meter checks with kagent that both
-    /// conversations are theirs). Runs on its own task, at most [`METER_TIMEOUT`], and only logs
-    /// how it went (ids only): it never holds up, reorders or fails the ask. No retry: meter
-    /// attributes a missing link's usage to the parent's own total, and a link is idempotent.
+    /// conversations are theirs). Runs on its own task, each try at most [`METER_TIMEOUT`], and
+    /// only logs how it went (ids only): it never holds up, reorders or fails the ask.
+    ///
+    /// A link is idempotent, so one meter didn't take is sent again after each of
+    /// [`Meter::retry`]'s waits: unreachable or timed out (meter checks both ids with kagent), 403
+    /// (kagent may not show a just-made child yet), 5xx or 429. 400, 401 and 409 would fail the
+    /// same way again: not retried. A missing link's usage is not counted anywhere (meter sums
+    /// only linked children), so when every try has failed meter is told the parent has a child
+    /// it couldn't link (`POST /internal/unlinked`, one try), and shows the parent's usage as
+    /// partial. If meter can't be reached for that either, the undercount isn't flagged; the log
+    /// line `meter child-link lost` names the ids.
     fn report_child(&self, c: &Caller, child: &str, agent: &str) {
         let Some(meter) = self.config.meter.clone() else { return };
         let ids = format!("parent={} child={} agent={}", log_field(&c.session), log_field(child), log_field(agent));
@@ -1228,28 +1257,57 @@ impl Delegate {
             log::warn!("meter child-link failed {ids} why=token-not-a-header-value");
             return;
         };
-        let req = self
-            .client
-            .post(format!("{}/internal/child", meter.url))
-            .timeout(METER_TIMEOUT)
-            .header(reqwest::header::AUTHORIZATION, auth)
-            .header("x-person-authorization", person)
-            .json(&json!({"parent": c.session, "child": child, "agent": agent}));
+        let client = self.client.clone();
+        let link = json!({"parent": c.session, "child": child, "agent": agent});
+        let unlinked = json!({"parent": c.session, "agent": agent});
         tokio::spawn(async move {
-            let started = Instant::now();
-            let sent = req.send().await;
-            let status =
-                sent.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
-            log::info!(
-                "upstream connector=delegate-mcp method=POST path=/internal/child status={status} latency_ms={}",
-                started.elapsed().as_millis()
-            );
-            match sent.map(|r| r.status()) {
-                Ok(s) if s.is_success() => log::info!("meter child-link {ids}"),
-                // Not the person's (403), or would make a loop (409): the link is wrong, not missing.
-                // Bad request (400) or meter's token refused (401): a retry would fail the same way.
-                Ok(s) => log::warn!("meter child-link failed {ids} status={}", s.as_u16()),
-                Err(_) => log::warn!("meter child-link failed {ids} status=unreachable"),
+            let post = |path: &'static str, body: &Value| {
+                let req = client
+                    .post(format!("{}{path}", meter.url))
+                    .timeout(METER_TIMEOUT)
+                    .header(reqwest::header::AUTHORIZATION, auth.clone())
+                    .header("x-person-authorization", person.clone())
+                    .json(body);
+                async move {
+                    let started = Instant::now();
+                    let status = req.send().await.ok().map(|r| r.status().as_u16());
+                    log::info!(
+                        "upstream connector=delegate-mcp method=POST path={path} status={} latency_ms={}",
+                        status.map_or("unreachable".into(), |s| s.to_string()),
+                        started.elapsed().as_millis()
+                    );
+                    status
+                }
+            };
+            let mut waits = meter.retry.iter();
+            loop {
+                let status = post("/internal/child", &link).await;
+                let shown = status.map_or("unreachable".into(), |s| s.to_string());
+                match status {
+                    Some(200..=299) => {
+                        log::info!("meter child-link {ids}");
+                        return;
+                    }
+                    // A loop (409), a bad request (400), meter's token refused (401): the same again.
+                    Some(400 | 401 | 409) => {
+                        log::warn!("meter child-link failed {ids} status={shown}");
+                        return;
+                    }
+                    _ => {}
+                }
+                let Some(wait) = waits.next() else {
+                    log::warn!("meter child-link lost {ids} status={shown} (marking the parent's usage partial)");
+                    match post("/internal/unlinked", &unlinked).await {
+                        Some(200..=299) => log::info!("meter unlinked-mark {ids}"),
+                        s => log::warn!(
+                            "meter unlinked-mark failed {ids} status={}",
+                            s.map_or("unreachable".into(), |s| s.to_string())
+                        ),
+                    }
+                    return;
+                };
+                log::warn!("meter child-link failed {ids} status={shown} retry_in_ms={}", wait.as_millis());
+                tokio::time::sleep(*wait).await;
             }
         });
     }
@@ -1348,8 +1406,10 @@ impl Delegate {
         }
         let body = json!({"jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": "SendStreamingMessage",
             "params": {"message": message}});
-        let mut turn = Turn { context_id: context, ..Turn::default() };
+        let mut turn = Turn { child_reported: context.is_some(), context_id: context, ..Turn::default() };
         let read = tokio::time::timeout(self.config.timeout, self.stream(c, target, &body, &mut turn)).await;
+        // However the stream ended (broken, timed out), a child it named is reported.
+        self.report_new_child(c, target, &mut turn);
         let end = match read {
             Ok(r) => turn.end(r, false),
             Err(_) => turn.end(Ok(()), true),
@@ -1360,13 +1420,7 @@ impl Delegate {
     async fn stream(&self, c: &Caller, target: &str, body: &Value, turn: &mut Turn) -> Result<(), String> {
         let url = format!("{}/agents/{target}", self.config.kagent_url);
         // A child started by this send (none given) is reported once, at the first event naming it.
-        let mut reported = turn.context_id.is_some();
-        let mut on_event = |turn: &Turn| {
-            if !reported && let Some(ctx) = &turn.context_id {
-                reported = true;
-                self.report_child(c, ctx, target);
-            }
-        };
+        let on_event = |turn: &mut Turn| self.report_new_child(c, target, turn);
         let auth = c.token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
         let started = Instant::now();
         let sent = self

@@ -41,6 +41,8 @@ enum Reply {
     CancelFails,
     /// As `Complete`, with an answer made at run time.
     Long(&'static str, String),
+    /// A task naming its context, then an event that isn't JSON: the stream breaks.
+    Garbled(&'static str),
 }
 
 /// One A2A request the fake kagent saw: path, Authorization, A2A-Version, JSON body, and whether
@@ -138,6 +140,15 @@ async fn fake_kagent(kagent: Kagent) -> String {
                     sse(vec![task(&ctx, "TASK_STATE_WORKING"), chunk, status(&ctx, "TASK_STATE_COMPLETED")])
                         .chain(futures::stream::pending()),
                 )
+            }
+            Reply::Garbled(fresh) => {
+                let ctx = ctx(fresh);
+                let first = json!({"jsonrpc": "2.0", "id": "1", "result": task(&ctx, "TASK_STATE_WORKING")});
+                let events = vec![
+                    Ok::<_, Infallible>(Bytes::from(format!("data: {first}\n\n"))),
+                    Ok(Bytes::from("data: {not json\n\n")),
+                ];
+                Body::from_stream(futures::stream::iter(events))
             }
             Reply::NotFound => return (StatusCode::NOT_FOUND, "no such session").into_response(),
             Reply::Ask(fresh) => {
@@ -278,31 +289,45 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
 }
 
 /// The fake meter's internal API: `POST /internal/child` records (Authorization,
-/// x-person-authorization, body) and answers `status`; with `hang`, it never answers.
+/// x-person-authorization, body) and answers the next of `answers`, else `status`; with `hang`, it
+/// never answers. `POST /internal/unlinked` records its body in `unlinked` and answers 204.
 #[derive(Clone)]
 struct FakeMeter {
     seen: Arc<Mutex<Vec<(String, String, Value)>>>,
     status: Arc<Mutex<StatusCode>>,
+    answers: Arc<Mutex<VecDeque<StatusCode>>>,
     hang: Arc<std::sync::atomic::AtomicBool>,
+    unlinked: Arc<Mutex<Vec<(String, String, Value)>>>,
 }
 
 const METER_TOKEN: &str = "meter-child-secret";
 
 async fn fake_meter() -> (String, FakeMeter) {
-    let meter =
-        FakeMeter { seen: Arc::default(), status: Arc::new(Mutex::new(StatusCode::NO_CONTENT)), hang: Arc::default() };
+    let meter = FakeMeter {
+        seen: Arc::default(),
+        status: Arc::new(Mutex::new(StatusCode::NO_CONTENT)),
+        answers: Arc::default(),
+        hang: Arc::default(),
+        unlinked: Arc::default(),
+    };
     async fn handle(State(m): State<FakeMeter>, req: Request) -> Response {
         let (path, auth, person) = {
             let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             (req.uri().path().to_string(), header("authorization"), header("x-person-authorization"))
         };
         let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if path == "/internal/unlinked" {
+            m.unlinked.lock().unwrap().push((auth, person, body));
+            return StatusCode::NO_CONTENT.into_response();
+        }
         assert_eq!(path, "/internal/child");
-        m.seen.lock().unwrap().push((auth, person, serde_json::from_slice(&bytes).unwrap_or(Value::Null)));
+        m.seen.lock().unwrap().push((auth, person, body));
         if m.hang.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
-        let status = *m.status.lock().unwrap();
+        let next = m.answers.lock().unwrap().pop_front();
+        let status = next.unwrap_or(*m.status.lock().unwrap());
         status.into_response()
     }
     let app = axum::Router::new().fallback(handle).with_state(meter.clone());
@@ -350,7 +375,7 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
         approval_from: BTreeSet::from(["kagent/assistant".to_string()]),
         approval_wait: Duration::from_secs(120),
         limits: Config::parse_limits("kagent/coder=12000,keep-links").unwrap(),
-        meter: Config::meter_from(Some(meter_url), Some(METER_TOKEN.into())).unwrap(),
+        meter: Config::meter_from(Some(meter_url), Some(METER_TOKEN.into())).unwrap().map(quick_retry),
     };
     serve(Delegate::new(config.clone()).unwrap(), config, kagent, broker, meter).await
 }
@@ -1248,6 +1273,11 @@ impl Env {
     }
 }
 
+/// Retries after 100 ms and 200 ms, so tests don't wait out the real 3 s and 15 s.
+fn quick_retry(m: Meter) -> Meter {
+    Meter { retry: vec![Duration::from_millis(100), Duration::from_millis(200)], ..m }
+}
+
 fn link(parent: &str, child: &str, agent: &str) -> Value {
     json!({"parent": parent, "child": child, "agent": agent})
 }
@@ -1295,18 +1325,16 @@ async fn reports_untainted_child_mid_turn() {
 /// meter refusing, hanging or gone never fails or holds up an ask.
 #[tokio::test]
 async fn meter_down_does_not_fail_ask() {
-    for status in [
-        StatusCode::FORBIDDEN,
-        StatusCode::CONFLICT,
-        StatusCode::BAD_REQUEST,
-        StatusCode::UNAUTHORIZED,
-        StatusCode::INTERNAL_SERVER_ERROR,
-    ] {
+    // A wrong link (409) or a request that would fail the same way again (400, 401): no retry,
+    // and nothing marked.
+    for status in [StatusCode::CONFLICT, StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED] {
         let e = env().await;
         *e.meter.status.lock().unwrap() = status;
         e.script(&[Reply::Complete("ctx-refused", "fine")]);
         assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(e.wait_links(1).await.len(), 1, "no retry after {status}");
+        assert!(e.meter.unlinked.lock().unwrap().is_empty(), "{status}");
     }
     assert!(log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-refused")));
     // meter never answers: the ask doesn't wait on it.
@@ -1346,6 +1374,59 @@ async fn meter_down_does_not_fail_ask() {
     assert!(e.wait_links(1).await.is_empty());
 }
 
+/// A link meter couldn't take yet (403 while kagent doesn't show the child yet, 5xx, 429) is
+/// sent again later; once taken, nothing more is sent.
+#[tokio::test]
+async fn retries_a_link_meter_did_not_take() {
+    for first in [StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS] {
+        let e = env().await;
+        e.meter.answers.lock().unwrap().extend([first, StatusCode::NO_CONTENT]);
+        e.script(&[Reply::Complete("ctx-retry", "fine")]);
+        let started = std::time::Instant::now();
+        assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
+        assert!(started.elapsed() < Duration::from_millis(100), "never on the request path");
+        let links = e.wait_links(2).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(links, vec![link("sess-1", "ctx-retry", "kagent/mail"); 2], "after {first}");
+        assert_eq!(e.links().len(), 2, "no third try once meter took it ({first})");
+        assert!(e.meter.unlinked.lock().unwrap().is_empty());
+    }
+}
+
+/// A link still not taken after every retry (or meter unreachable): meter is told the parent
+/// has a child it couldn't link, so the parent's usage shows partial rather than exact.
+#[tokio::test]
+async fn marks_the_parent_when_every_try_fails() {
+    let e = env().await;
+    *e.meter.status.lock().unwrap() = StatusCode::FORBIDDEN;
+    e.script(&[Reply::Complete("ctx-lost", "fine")]);
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
+    for _ in 0..40 {
+        if !e.meter.unlinked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(e.links().len(), 3, "the first try and two retries");
+    let unlinked = e.meter.unlinked.lock().unwrap().clone();
+    assert_eq!(unlinked.len(), 1, "{unlinked:?}");
+    let (auth, person, body) = &unlinked[0];
+    assert_eq!(auth, &format!("Bearer {METER_TOKEN}"));
+    assert_eq!(person, "Bearer tok-person-secret");
+    assert_eq!(body, &json!({"parent": "sess-1", "agent": "kagent/mail"}));
+    assert!(log_lines().iter().any(|l| l.contains("meter child-link lost") && l.contains("ctx-lost")));
+}
+
+/// A stream that names its new child and then breaks still reports the child.
+#[tokio::test]
+async fn reports_child_of_a_broken_stream() {
+    let e = env().await;
+    e.script(&[Reply::Garbled("ctx-garbled")]);
+    let out = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
+    assert!(out.get("answer").is_none(), "{out}");
+    assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-garbled", "kagent/mail")]);
+}
+
 /// Neither meter's token nor the person's reaches the log, whatever meter answers.
 #[tokio::test]
 async fn token_never_logged() {
@@ -1372,6 +1453,7 @@ fn config_meter() {
         Config::meter_from(Some("http://meter.meter:9102/".into()), Some(" tok-meter-x \n".into())).unwrap().unwrap();
     assert_eq!(m.url, "http://meter.meter:9102");
     assert_eq!(m.child_token.expose_secret(), "tok-meter-x");
+    assert_eq!(m.retry, [Duration::from_secs(3), Duration::from_secs(15)], "retried after about 3 s and 15 s");
     assert!(!format!("{m:?}").contains("tok-meter-x"), "{m:?}");
     assert!(Config::meter_from(Some("http://meter.meter:9102".into()), None).is_err(), "a URL needs the token");
     assert!(Config::meter_from(Some("ftp://meter".into()), Some("t".into())).is_err());

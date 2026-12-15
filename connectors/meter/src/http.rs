@@ -11,6 +11,10 @@
 //! - `POST /internal/child` (`METER_CHILD_TOKEN`, plus the person's own `Authorization` value in
 //!   `x-person-authorization`): `{"parent","child","agent":"namespace/name"}` → 204; 403 unless
 //!   kagent shows both conversations to that person
+//! - `POST /internal/unlinked` (`METER_CHILD_TOKEN` and `x-person-authorization`, as above):
+//!   `{"parent","agent"}` → 204; delegate-mcp's last word on a child link it couldn't make: the
+//!   parent's usage is shown `partial` from then on. 403 unless kagent shows the parent to the
+//!   person
 //! - `POST /internal/naming` (`METER_NAMING_TOKEN`): `{"context","model","input","output",
 //!   "cache_read"?,"cache_write"?}` → 204
 //!
@@ -295,6 +299,45 @@ async fn child(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
 }
 
 #[derive(Deserialize)]
+struct UnlinkedBody {
+    parent: String,
+    agent: String,
+}
+
+async fn unlinked(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    const ROUTE: &str = "/internal/unlinked";
+    if !token_ok(&headers, &app.child_token) {
+        return done(ROUTE, "-", error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let parsed = serde_json::from_slice::<UnlinkedBody>(&body).ok().and_then(|b| {
+        let parent = b.parent.to_ascii_lowercase();
+        (is_id(&parent) && namespaced_agent(&b.agent)).then_some((parent, b.agent))
+    });
+    let Some((parent, agent)) = parsed else {
+        return done(
+            ROUTE,
+            "-",
+            error(StatusCode::BAD_REQUEST, "expected {\"parent\": \"<ctx>\", \"agent\": \"<namespace/name>\"}"),
+        );
+    };
+    let Some(person) = headers.get(PERSON_AUTHORIZATION).filter(|v| is_bearer(v)) else {
+        return done(ROUTE, &parent, error(StatusCode::UNAUTHORIZED, "the person's authorization is missing"));
+    };
+    if !app.kagent.owns(person, &parent).await {
+        log::warn!("unlinked mark refused parent={parent}: not the person's");
+        return done(ROUTE, &parent, error(StatusCode::FORBIDDEN, "not the person's conversation"));
+    }
+    let store = app.store.clone();
+    let p = parent.clone();
+    let resp = match blocking(move || store.mark_unlinked(&p)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => store_failed(e),
+    };
+    log::info!("request route={ROUTE} status={} context={parent} agent={agent}", resp.status().as_u16());
+    resp
+}
+
+#[derive(Deserialize)]
 struct NamingBody {
     context: String,
     model: String,
@@ -353,6 +396,7 @@ async fn naming(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
 pub fn internal_router(app: App) -> Router {
     Router::new()
         .route("/internal/child", post(child))
+        .route("/internal/unlinked", post(unlinked))
         .route("/internal/naming", post(naming))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(app)

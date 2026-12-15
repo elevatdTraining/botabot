@@ -318,6 +318,41 @@ async fn child_link_refused_unless_the_person_owns_both() {
     assert_eq!(post_as(&url, Some(&auth), Some(OWNER), body).await, 204);
 }
 
+/// A child link delegate-mcp couldn't make (after its retries) marks the parent: its usage is
+/// shown partial, never as an exact total.
+#[tokio::test]
+async fn unlinked_child_marks_the_parent_partial() {
+    let r = rig().await;
+    let url = format!("{}/internal/unlinked", r.internal);
+    let auth = format!("Bearer {CHILD_TOKEN}");
+    let body = json!({"parent": CTX, "agent": "kagent/mail"});
+    assert_eq!(post_as(&url, None, Some(OWNER), body.clone()).await, 401);
+    assert_eq!(post_as(&url, Some(&format!("Bearer {NAMING_TOKEN}")), Some(OWNER), body.clone()).await, 401);
+    assert_eq!(post_as(&url, Some(&auth), None, body.clone()).await, 401);
+    // Not the person's: refused, nothing marked.
+    let foreign = json!({"parent": "01a2dddd-0000-7000-8000-000000000004", "agent": "kagent/mail"});
+    assert_eq!(post_as(&url, Some(&auth), Some(OWNER), foreign).await, 403);
+    assert_eq!(post_as(&url, Some(&auth), Some("Bearer someone-else"), body.clone()).await, 403);
+    for bad in [json!({"parent": "naming:x", "agent": "kagent/mail"}), json!({"parent": CTX}), json!("x")] {
+        assert_eq!(post_as(&url, Some(&auth), Some(OWNER), bad.clone()).await, 400, "{bad}");
+    }
+    r.store.record(&record(CTX, "msg_own", 10, 1)).unwrap();
+    let (_, before) = get(&format!("{}/usage/{CTX}", r.public), Some(OWNER)).await;
+    assert_eq!(before["partial"], false);
+    assert_eq!(post_as(&url, Some(&auth), Some(OWNER), body.clone()).await, 204);
+    assert_eq!(post_as(&url, Some(&auth), Some(OWNER), body).await, 204, "a repeat is fine");
+    let (status, after) = get(&format!("{}/usage/{CTX}", r.public), Some(OWNER)).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["partial"], true);
+    let s = post_json(
+        &format!("{}/internal/unlinked", r.public),
+        Some(&auth),
+        json!({"parent": CTX, "agent": "kagent/mail"}),
+    )
+    .await;
+    assert_eq!(s, 404, "not on the public port");
+}
+
 #[tokio::test]
 async fn usage_excludes_children_the_caller_does_not_own() {
     let r = rig().await;
