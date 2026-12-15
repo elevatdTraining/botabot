@@ -5,7 +5,7 @@
 //! Every name shown comes from the network or a model (agent, model, account names) and is shown
 //! as plain text only.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::confirm::HeldCounts;
 use crate::backend::kagent::{ModelUsage, Usage};
@@ -166,22 +166,40 @@ pub fn usage_children(parts: &[Part]) -> Vec<String> {
     out
 }
 
-/// "$0.42"; under a cent, "under $0.01".
+/// "$0.42"; under a cent, "less than $0.01".
 pub fn money(c: f64) -> String {
-    if c > 0.0 && c < 0.005 { "under $0.01".to_owned() } else { format!("${c:.2}") }
+    if c > 0.0 && c < 0.005 { "less than $0.01".to_owned() } else { format!("${c:.2}") }
 }
 
-/// The estimate's headline: "≈ $0.42 estimate", or "At least $0.42 (estimate)" when a model has
-/// no price.
+/// A cost that may leave out unpriced models: "at least $0.42", or "cost unknown" when what's
+/// priced rounds to nothing (never "at least $0.00").
+pub fn cost_words(c: f64, unpriced: bool) -> String {
+    match (unpriced, c >= 0.005) {
+        (true, true) => format!("at least {}", money(c)),
+        (true, false) => "cost unknown".to_owned(),
+        (false, _) => money(c),
+    }
+}
+
+/// The estimate's headline: "≈ $0.42 estimate", "Less than $0.01 (estimate)", "At least $0.42
+/// (estimate)" when a model has no price, or "Cost unknown".
 pub fn total_text(total: f64, unpriced: bool) -> String {
-    if unpriced { format!("At least {} (estimate)", money(total)) } else { format!("≈ {} estimate", money(total)) }
+    let words = cost_words(total, unpriced);
+    if unpriced && total < 0.005 {
+        capitalize(&words)
+    } else if unpriced || (total > 0.0 && total < 0.005) {
+        format!("{} (estimate)", capitalize(&words))
+    } else {
+        format!("≈ {words} estimate")
+    }
 }
 
 /// 950, 12.3k, 1.2M.
 pub fn tokens(n: u64) -> String {
+    // Bounds by what rounds to one decimal: 999,950 is "1M", not "1000k".
     match n {
         0..=999 => n.to_string(),
-        1_000..=999_999 => trim_point(format!("{:.1}", n as f64 / 1_000.0)) + "k",
+        1_000..=999_949 => trim_point(format!("{:.1}", n as f64 / 1_000.0)) + "k",
         _ => trim_point(format!("{:.1}", n as f64 / 1_000_000.0)) + "M",
     }
 }
@@ -256,7 +274,7 @@ pub fn usage_text(state: &UsageState) -> UsageText {
             by_agent: if t.agents.len() > 1 {
                 t.agents
                     .iter()
-                    .map(|a| [a.label.clone(), if a.unpriced { format!("at least {}", money(a.cost)) } else { money(a.cost) }])
+                    .map(|a| [a.label.clone(), cost_words(a.cost, a.unpriced)])
                     .collect()
             } else {
                 Vec::new()
@@ -431,29 +449,33 @@ fn no_shell(agent: &str) -> bool {
     matches!(agent.trim().rsplit('/').next().unwrap_or_default(), "assistant" | "mail")
 }
 
-/// How the conversation was kept safe, only the clauses that apply: kagent agents run sandboxed
-/// and hold no passwords; mail is read-only and, once mail was read, anything going out waited for
-/// the person's OK; the assistant and mail have no command line.
-pub fn protection(kagent: bool, read_mail: bool, agents: &[String]) -> Vec<String> {
-    if !kagent {
-        return vec!["Ran on this computer with Claude Code, outside Botabot's sandbox".to_owned()];
-    }
-    let mut out = vec!["Ran in an isolated sandbox".to_owned(), "Agents never held your passwords or keys".to_owned()];
-    if read_mail {
-        out.push("Mail was read-only".to_owned());
-        out.push("Anything sent outside after reading mail waited for your OK".to_owned());
-    }
-    let mut shell_free: Vec<String> = Vec::new();
-    for a in agents.iter().filter(|a| no_shell(a)) {
-        let h = crate::agents::human_agent(a);
-        if !shell_free.contains(&h) {
-            shell_free.push(h);
+/// How the conversation was kept safe, only the clauses that apply (wording held to
+/// `docs/wiki/Isolation.md`): kagent agents run sandboxed, reaching only Botabot's gateways, which
+/// hold the keys; mail is read-only and, once mail was read, the outbound steps waited for the
+/// person's OK; the assistant and mail have no command line. A group with both kagent agents and
+/// Claude Code on this computer gets both kinds.
+pub fn protection(kagent: bool, local: bool, read_mail: bool, agents: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if kagent {
+        out.push("Agents ran in isolated sandboxes that reach only Botabot's gateways".to_owned());
+        out.push("Agents never held your passwords or keys: the gateways hold them".to_owned());
+        if read_mail {
+            out.push("Mail could only be read, never sent or changed".to_owned());
+            out.push("After mail was read, web searches, Linear posts and code pushes waited for your OK".to_owned());
+        }
+        let mut shell_free: Vec<String> = Vec::new();
+        for a in agents.iter().filter(|a| no_shell(a)) {
+            let h = crate::agents::human_agent(a);
+            if !shell_free.contains(&h) {
+                shell_free.push(h);
+            }
+        }
+        if !shell_free.is_empty() {
+            out.push(format!("{} couldn't run commands", shell_free.join(" and ")));
         }
     }
-    match shell_free.as_slice() {
-        [] => {}
-        [one] => out.push(format!("{one} couldn't run commands")),
-        many => out.push(format!("{} couldn't run commands", many.join(" and "))),
+    if local {
+        out.push("Claude Code ran on this computer, outside Botabot's sandbox".to_owned());
     }
     out
 }
@@ -475,10 +497,11 @@ pub fn ago(d: Duration) -> String {
 // ---------------------------------------------------------------------------
 
 /// Which fetch the pane is waiting for: a fetch's results are kept only if no later fetch started
-/// and no one signed out or in since it began.
+/// and no one signed out or in since it began (in the sidebar or in Settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Ticket {
     generation: u64,
+    account: u64,
     seq: u64,
 }
 
@@ -489,19 +512,73 @@ pub struct Epoch {
 }
 
 impl Epoch {
-    /// Signed out, or someone signed in: everything in flight is dropped.
+    /// The account changed: everything in flight is dropped.
     pub fn reset(&mut self) {
         self.generation += 1;
     }
 
-    /// A new fetch; earlier ones are dropped when they come back.
-    pub fn begin(&mut self) -> Ticket {
+    /// A new fetch, for the account at `account` ([`crate::auth::account_epoch`]); earlier
+    /// fetches are dropped when they come back.
+    pub fn begin(&mut self, account: u64) -> Ticket {
         self.seq += 1;
-        Ticket { generation: self.generation, seq: self.seq }
+        Ticket { generation: self.generation, account, seq: self.seq }
     }
 
-    pub fn current(&self, t: Ticket) -> bool {
-        t.generation == self.generation && t.seq == self.seq
+    /// Whether `t`'s results may be applied now that the account is at `account`.
+    pub fn current(&self, t: Ticket, account: u64) -> bool {
+        t.generation == self.generation && t.account == account && t.seq == self.seq
+    }
+}
+
+// ---------------------------------------------------------------------------
+// When to fetch
+// ---------------------------------------------------------------------------
+
+/// How long the pane waits after switching conversations before it fetches (holding ⌥↓ moves
+/// through many).
+pub const DEBOUNCE: Duration = Duration::from_millis(300);
+/// A conversation fetched this recently isn't fetched again on a switch (only on reopening the
+/// pane or at a turn's end).
+pub const FRESH: Duration = Duration::from_secs(15);
+
+/// Decides which switches lead to a fetch: only the conversation still shown after [`DEBOUNCE`],
+/// and not one fetched within [`FRESH`].
+#[derive(Debug)]
+pub struct Schedule<K> {
+    pending: Option<(K, Instant)>,
+    fetched: std::collections::HashMap<K, Instant>,
+}
+
+impl<K> Default for Schedule<K> {
+    fn default() -> Self {
+        Schedule { pending: None, fetched: std::collections::HashMap::new() }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Schedule<K> {
+    /// The pane now shows `k`: fetch it once the switching stops.
+    pub fn switch_to(&mut self, k: K, now: Instant) {
+        self.pending = Some((k, now + DEBOUNCE));
+    }
+
+    /// The conversation to fetch now, if any.
+    pub fn due(&mut self, now: Instant) -> Option<K> {
+        let (k, at) = self.pending?;
+        if now < at {
+            return None;
+        }
+        self.pending = None;
+        if self.fetched.get(&k).is_some_and(|t| now.duration_since(*t) < FRESH) {
+            return None;
+        }
+        self.fetched.insert(k, now);
+        Some(k)
+    }
+
+    /// Fetch `k` now, whatever was fetched when (the pane opened, a turn ended).
+    pub fn force(&mut self, k: K, now: Instant) {
+        self.pending = None;
+        self.fetched.insert(k, now);
     }
 }
 
@@ -558,7 +635,14 @@ mod tests {
         let t = usage_text(&combine_usage(&[("a".into(), "x".into(), Got::Some(u))]));
         assert_eq!(t.headline, "At least $1.50 (estimate)");
         assert_eq!(t.rows[1][2], "no price");
-        assert_eq!(money(0.001), "under $0.01");
+        assert_eq!(money(0.001), "less than $0.01");
+        // Tiny, unpriced-only, and both: never "at least less than" or "at least $0.00".
+        assert_eq!(total_text(0.001, false), "Less than $0.01 (estimate)");
+        assert_eq!(total_text(0.0, true), "Cost unknown");
+        assert_eq!(total_text(0.001, true), "Cost unknown");
+        assert_eq!(total_text(0.0, false), "≈ $0.00 estimate");
+        assert_eq!(cost_words(0.0, true), "cost unknown");
+        assert_eq!(cost_words(0.2, true), "at least $0.20");
     }
 
     /// A conversation of two members, the assistant having asked mail: one table by model, each
@@ -588,6 +672,8 @@ mod tests {
         assert_eq!(tokens(950), "950");
         assert_eq!(tokens(12_000), "12k");
         assert_eq!(tokens(1_250_000), "1.2M");
+        assert_eq!(tokens(999_949), "999.9k");
+        assert_eq!(tokens(999_950), "1M");
     }
 
     /// Three mail reads in the stored history are "Reading your email ×3"; tools without a phrase
@@ -622,8 +708,20 @@ mod tests {
             crate::session::tool_entry("3".into(), "Read", &json!({"file_path": "a"})),
         ];
         let f = facts(steps.iter().filter_map(|e| if let Entry::Tool { step, .. } = e { Some(step) } else { None }));
-        assert_eq!(f.accounts, ["Microsoft 365", "GitHub"]);
+        // Handing work to the coder isn't using GitHub.
+        assert_eq!(f.accounts, ["Microsoft 365"]);
         assert!(facts([].iter()).accounts.is_empty());
+
+        // The coder's own history: arithmetic only, no GitHub; a push through the gateway, GitHub.
+        let arithmetic = [
+            crate::session::tool_entry("a".into(), "Bash", &json!({"command": "python3 -c 'print(6*7)'"})),
+            crate::session::tool_entry("b".into(), "Bash", &json!({"command": "git status"})),
+        ];
+        let f = facts(arithmetic.iter().filter_map(|e| if let Entry::Tool { step, .. } = e { Some(step) } else { None }));
+        assert!(f.accounts.is_empty());
+        let push = crate::session::tool_entry("c".into(), "Bash", &json!({"command": "git push -u origin fix"}));
+        let f = facts([&push].into_iter().filter_map(|e| if let Entry::Tool { step, .. } = e { Some(step) } else { None }));
+        assert_eq!(f.accounts, ["GitHub"]);
     }
 
     #[test]
@@ -650,28 +748,80 @@ mod tests {
 
     #[test]
     fn protection_only_what_applies() {
-        let base = ["Ran in an isolated sandbox", "Agents never held your passwords or keys"];
-        assert_eq!(protection(true, false, &["kagent/coder".into()]), base);
+        let base = ["Agents ran in isolated sandboxes that reach only Botabot's gateways", "Agents never held your passwords or keys: the gateways hold them"];
+        assert_eq!(protection(true, false, false, &["kagent/coder".into()]), base);
         assert_eq!(
-            protection(true, true, &["kagent/assistant".into(), "kagent/mail".into(), "kagent/coder".into()]),
-            [base[0], base[1], "Mail was read-only", "Anything sent outside after reading mail waited for your OK", "Assistant and Mail couldn't run commands"]
+            protection(true, false, true, &["kagent/assistant".into(), "kagent/mail".into(), "kagent/coder".into()]),
+            [
+                base[0],
+                base[1],
+                "Mail could only be read, never sent or changed",
+                "After mail was read, web searches, Linear posts and code pushes waited for your OK",
+                "Assistant and Mail couldn't run commands",
+            ]
         );
-        assert_eq!(protection(false, true, &[]), ["Ran on this computer with Claude Code, outside Botabot's sandbox"]);
+        let local = "Claude Code ran on this computer, outside Botabot's sandbox";
+        assert_eq!(protection(false, true, true, &[]), [local]);
+        // A group of both kinds gets both.
+        assert_eq!(protection(true, true, false, &[]), [base[0], base[1], local]);
         assert!(safety_url().starts_with("https://"));
     }
 
-    /// A fetch started before a sign-out or sign-in, or before a later fetch, is dropped.
+    /// A fetch started before a sign-out or sign-in (in the sidebar or in Settings: both bump
+    /// the account epoch), or before a later fetch, is dropped.
     #[test]
     fn epoch_drops_stale_results() {
         let mut e = Epoch::default();
-        let first = e.begin();
-        assert!(e.current(first));
-        let second = e.begin();
-        assert!(!e.current(first) && e.current(second));
+        let first = e.begin(7);
+        assert!(e.current(first, 7));
+        let second = e.begin(7);
+        assert!(!e.current(first, 7) && e.current(second, 7));
+        // A Settings sign-out while the fetch is out: the account moved on, the result is dropped.
+        assert!(!e.current(second, 8));
         e.reset();
-        assert!(!e.current(second));
-        let third = e.begin();
-        assert!(e.current(third));
+        assert!(!e.current(second, 7));
+        let third = e.begin(8);
+        assert!(e.current(third, 8));
+    }
+
+    /// Settings' sign-out goes through `auth::sign_out`, which moves the account epoch every
+    /// fetch checks, so a pane result in flight across it is dropped.
+    #[test]
+    fn settings_sign_out_drops_results_in_flight() {
+        let mut e = Epoch::default();
+        let t = e.begin(crate::auth::account_epoch());
+        crate::auth::note_account_change(); // what auth::sign_out and a finished sign-in do
+        assert!(!e.current(t, crate::auth::account_epoch()));
+    }
+
+    /// Holding ⌥↓ through 40 conversations (a switch every 30 ms) fetches once, for the one it
+    /// stops on; switching back to one fetched seconds ago doesn't fetch again; a turn's end
+    /// (force) does.
+    #[test]
+    fn switching_fast_fetches_once() {
+        let start = Instant::now();
+        let mut s: Schedule<u32> = Schedule::default();
+        let mut fetches = Vec::new();
+        let mut now = start;
+        for i in 0..40u32 {
+            s.switch_to(i % 10, now);
+            fetches.extend(s.due(now));
+            now += Duration::from_millis(30);
+            fetches.extend(s.due(now));
+        }
+        fetches.extend(s.due(now + DEBOUNCE));
+        assert_eq!(fetches, [9]);
+        // Back to 9 shortly after: fresh, no fetch. After FRESH: fetched again.
+        let later = now + DEBOUNCE + Duration::from_secs(2);
+        s.switch_to(9, later);
+        assert_eq!(s.due(later + DEBOUNCE), None);
+        let much_later = later + FRESH + DEBOUNCE;
+        s.switch_to(9, much_later);
+        assert_eq!(s.due(much_later + DEBOUNCE), Some(9));
+        // A forced fetch cancels a pending one.
+        s.switch_to(3, much_later);
+        s.force(9, much_later);
+        assert_eq!(s.due(much_later + DEBOUNCE), None);
     }
 
     /// Against the lab with this app's sign-in (`BOTABOT_LIVE_KAGENT=http://host:8083 cargo test

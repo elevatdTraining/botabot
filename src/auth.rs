@@ -140,6 +140,38 @@ pub fn sign_out() {
         *c = TokenCache::default();
         persist(c);
     });
+    note_account_change();
+}
+
+/// Bumped on every sign-out and sign-in, wherever it happens (the sidebar or Settings): work
+/// started for the account before must not be applied after.
+#[cfg(not(test))]
+static ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(test))]
+pub fn account_epoch() -> u64 {
+    ACCOUNT_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+pub(crate) fn note_account_change() {
+    ACCOUNT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+// Per test thread, so one test's sign-out doesn't reach another running alongside.
+#[cfg(test)]
+thread_local! {
+    static ACCOUNT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn account_epoch() -> u64 {
+    ACCOUNT_EPOCH.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn note_account_change() {
+    ACCOUNT_EPOCH.with(|e| e.set(e.get() + 1));
 }
 
 fn now() -> u64 {
@@ -254,6 +286,7 @@ impl PendingSignIn {
             store_tokens(c, &resource, &resp);
             persist(c);
         });
+        note_account_change();
         Ok(account)
     }
 }

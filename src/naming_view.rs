@@ -27,6 +27,9 @@ const RENAME_RETRY: Duration = Duration::from_secs(30);
 pub struct Naming {
     /// Bumped on every sign-in and sign-out: work started for an earlier account is dropped.
     generation: u64,
+    /// The account epoch this naming belongs to ([`crate::auth::account_epoch`]): a change made
+    /// in Settings drops results in flight even before the fleet takes it in.
+    account: u64,
     /// Lead contexts being named after a turn: one naming at a time per conversation.
     busy: HashSet<String>,
     /// A later turn ended while its conversation was being named: name it again afterwards.
@@ -45,7 +48,7 @@ impl Naming {
     /// Signed out, or someone signed in: forget all naming in flight and stop the batch.
     pub(super) fn reset(&mut self) {
         let generation = self.generation + 1;
-        *self = Naming { generation, ..Default::default() };
+        *self = Naming { generation, account: crate::auth::account_epoch(), ..Default::default() };
     }
 
     /// Starts naming conversation `lead` for the current account. None when it's already being
@@ -69,7 +72,7 @@ impl Naming {
     }
 
     fn current(&self, generation: u64) -> bool {
-        generation == self.generation
+        generation == self.generation && self.account == crate::auth::account_epoch()
     }
 }
 

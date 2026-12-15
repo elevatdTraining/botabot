@@ -96,8 +96,45 @@ fn legacy_coder(name: &str, input: &Value) -> bool {
     name == "Agent" && input.get("subagent_type").and_then(Value::as_str) == Some("coder")
 }
 
-/// The connected account a tool call uses, by name: mail is Microsoft 365, the coder works in
-/// GitHub (only through the git gateway), Linear's tools are Linear. None for anything else.
+/// The connected account a tool call uses: mail is Microsoft 365, Linear's tools are Linear, and
+/// GitHub is a step that really reached it, through the git gateway: a clone, fetch, pull or push
+/// (the coder's `github.com` remotes go to the gateway), or a pull request posted to the gateway.
+/// Handing work to the coder isn't GitHub, and neither is local git. None for anything else.
+/// The git gateway's host (`lab/cluster/coder.yaml`).
+const GIT_GATEWAY: &str = "git.agentgateway-system";
+
+/// Whether a shell command reaches GitHub through the git gateway: a git subcommand that talks
+/// to a remote, or a request to the gateway's pull-request API.
+fn reaches_github(cmd: &str) -> bool {
+    if cmd.contains(GIT_GATEWAY) && cmd.contains("/api/repos/") {
+        return true;
+    }
+    cmd.split(['\n', ';', '&', '|']).any(|part| {
+        let mut words = part.split_whitespace();
+        while let Some(w) = words.next() {
+            if w != "git" && !w.ends_with("/git") {
+                continue;
+            }
+            // Skip git's own options (`-C dir`, `-c k=v`, `--no-pager`) to the subcommand.
+            let mut sub = None;
+            while let Some(w) = words.next() {
+                match w {
+                    "-C" | "-c" => {
+                        words.next();
+                    }
+                    o if o.starts_with('-') => {}
+                    s => {
+                        sub = Some(s);
+                        break;
+                    }
+                }
+            }
+            return matches!(sub, Some("clone" | "fetch" | "pull" | "push" | "ls-remote"));
+        }
+        false
+    })
+}
+
 pub fn account(name: &str, input: &Value) -> Option<&'static str> {
     const M365: &str = "Microsoft 365";
     let tool = name.rsplit("__").next().unwrap_or(name);
@@ -105,24 +142,16 @@ pub fn account(name: &str, input: &Value) -> Option<&'static str> {
         let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
         return match agent.rsplit('/').next().unwrap_or(agent) {
             "mail" | "mail-probe" => Some(M365),
-            "coder" | "coder-worker" => Some("GitHub"),
             "linear" => Some("Linear"),
             _ => None,
         };
-    }
-    if legacy_coder(name, input) {
-        return Some("GitHub");
     }
     match tool {
         "list_messages" | "get_message" | "search_messages" => Some(M365),
         "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" | "save_issue" | "save_comment" => {
             Some("Linear")
         }
-        "Bash" => {
-            let cmd = input.get("command").and_then(Value::as_str).unwrap_or_default().trim_start();
-            let git = cmd.starts_with("git ") || cmd.starts_with("gh ") || cmd.contains("github.com");
-            git.then_some("GitHub")
-        }
+        "Bash" => reaches_github(input.get("command").and_then(Value::as_str).unwrap_or_default()).then_some("GitHub"),
         _ => None,
     }
 }
@@ -1057,13 +1086,25 @@ mod tests {
         let mail = step("delegate__ask_agent", json!({"agent": "kagent/mail", "task": "x"}));
         assert_eq!((mail.activity, mail.agent.as_deref(), mail.account), (Some("Reading your email"), Some("kagent/mail"), Some("Microsoft 365")));
         let coder = step("ask_agent", json!({"agent": "kagent/coder", "task": "x"}));
-        assert_eq!((coder.activity, coder.account), (Some("Writing code"), Some("GitHub")));
+        // Handing work to the coder isn't GitHub: only its own steps that reach it are.
+        assert_eq!((coder.activity, coder.account), (Some("Writing code"), None));
         let legacy = step("Agent", json!({"subagent_type": "coder", "description": "x"}));
-        assert_eq!((legacy.activity, legacy.agent, legacy.account), (Some("Writing code"), None, Some("GitHub")));
+        assert_eq!((legacy.activity, legacy.agent, legacy.account), (Some("Writing code"), None, None));
         assert_eq!(step("save_issue", json!({})).account, Some("Linear"));
         assert_eq!(step("mcp__ms__search_messages", json!({})).account, Some("Microsoft 365"));
-        assert_eq!(step("Bash", json!({"command": "git push origin main"})).account, Some("GitHub"));
-        assert_eq!(step("Bash", json!({"command": "ls"})).account, None);
+        let bash = |c: &str| step("Bash", json!({"command": c})).account;
+        for c in [
+            "git push origin main",
+            "cd /data/workspace/app && git push -u origin feature",
+            "git -C /data/workspace/app fetch",
+            "git clone https://github.com/elevatdTraining/app /data/workspace/app",
+            r#"curl -s -X POST -H "X-Botabot-Actor: placeholder" http://git.agentgateway-system.svc.cluster.local:8080/api/repos/o/r/pulls -d '{}'"#,
+        ] {
+            assert_eq!(bash(c), Some("GitHub"), "{c}");
+        }
+        for c in ["ls", "git status", "git commit -m 'x'", "git config --global user.name x", "echo https://github.com/x", "python3 -c 'print(6*7)'"] {
+            assert_eq!(bash(c), None, "{c}");
+        }
         let unknown = step("some_new_tool", json!({}));
         assert_eq!((unknown.activity, unknown.agent, unknown.account), (None, None, None));
     }

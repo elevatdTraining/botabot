@@ -120,6 +120,8 @@ pub struct Fleet {
     naming: naming_view::Naming,
     /// The conversation's Info pane (⌘I).
     info: info_view::Info,
+    /// The account epoch last taken in ([`Self::sync_account`]).
+    account_seen: u64,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
 }
@@ -251,11 +253,15 @@ impl Fleet {
             }
         });
 
-        // Repaint once a second so "working 12s" style timers advance.
+        // Repaint once a second so "working 12s" style timers advance, and take in a sign-out or
+        // sign-in made in Settings.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this.update(cx, |this, cx| {
+                    this.sync_account(cx);
+                    cx.notify()
+                }).is_err() {
                     break;
                 }
             }
@@ -290,6 +296,7 @@ impl Fleet {
             renaming: false,
             naming: naming_view::Naming::default(),
             info: info_view::Info::default(),
+            account_seen: auth::account_epoch(),
             _subs: subs,
             _ticker: ticker,
         };
@@ -474,13 +481,7 @@ impl Fleet {
                 match result {
                     Ok(acct) => {
                         this.account = Some(acct);
-                        // A different person may have signed in: their account, not the last one's.
-                        this.m365 = Default::default();
-                        this.naming.reset();
-                        this.info.reset();
-                        this.clear_confirmations();
-                        this.refresh_m365(cx);
-                        this.poll_confirmations(cx);
+                        this.sync_account(cx);
                     }
                     Err(e) => this.auth_error = Some(format!("{e:#}")),
                 }
@@ -492,15 +493,34 @@ impl Fleet {
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         auth::sign_out();
-        self.account = None;
+        self.sync_account(cx);
+        cx.notify();
+    }
+
+    /// The one place an account change (a sign-out or sign-in here or in Settings) is taken in:
+    /// everything asked for by the previous account is forgotten. Work still in flight checks
+    /// `auth::account_epoch()` itself, so nothing lands even before this runs.
+    fn sync_account(&mut self, cx: &mut Context<Self>) {
+        let now = auth::account_epoch();
+        if now == self.account_seen {
+            return;
+        }
+        self.account_seen = now;
+        self.account = auth::account();
+        // A different person may have signed in: their account, not the last one's.
         self.m365 = Default::default();
-        // Names on their way back were asked for by the signed-out person: dropped.
+        // Names and Info on their way back were asked for by the previous account: dropped.
         self.naming.reset();
         self.info.reset();
         self.clear_confirmations();
-        // The agents' questions were the signed-out person's: the next person never sees them.
-        for session in self.sessions.clone() {
-            session.update(cx, |s, cx| s.forget_questions(cx));
+        if self.account.is_some() {
+            self.refresh_m365(cx);
+            self.poll_confirmations(cx);
+        } else {
+            // The agents' questions were the signed-out person's: the next person never sees them.
+            for session in self.sessions.clone() {
+                session.update(cx, |s, cx| s.forget_questions(cx));
+            }
         }
         cx.notify();
     }
