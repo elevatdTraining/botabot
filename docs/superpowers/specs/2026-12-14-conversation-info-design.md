@@ -109,8 +109,9 @@ Details in `2026-12-14-conversation-info-spike.md`.
 
 - **`INGEST = otlp`**: the `llm` gateway's access-log OTLP export (`frontend.accessLog.otlp`,
   protocol `HTTP`, `POST /v1/logs`, OTLP protobuf) is pushed to `meter :9101`, with
-  `filter: has(llm.outputTokens)` so only usage records are sent. No ext_proc hop is needed, and
-  model calls never wait on `meter`.
+  `filter: has(llm.inputTokens) || has(llm.outputTokens)`. That sends usage records, including
+  streams cut short (which carry `message_start`'s counts, with output understated), and never
+  401s, refusals, 5xx or count_tokens. No ext_proc hop is needed.
 - Each record carries the validated `jwt.sub` (`actor/kagent/session-<id>`) together with
   `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.id`,
   and the int attributes `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
@@ -118,8 +119,13 @@ Details in `2026-12-14-conversation-info-spike.md`.
   `gen_ai.usage.input_tokens` is the **total** (uncached plus cache read plus cache write), so
   uncached input = input − cache_read − cache_creation. Streaming output counts are the final ones.
 - `count_tokens` is `gen_ai.operation.name=count_tokens` with no usage fields, and isn't metered.
-- If `meter` is down, model calls are unaffected, but the gateway drops the batch after 3 retries.
-  The stdout access log keeps every record for audit and backfill. `meter` de-duplicates on
-  `gen_ai.response.id`.
+- Measured: an OTLP endpoint that never answers, or answers after 30 s, didn't slow or fail model
+  calls (mean about 43 ms in both cases and in the baseline, 3,600-call burst included). The export
+  is async (`try_send` into a 2,048-record queue, 10 s per-export timeout, drop when full). No
+  extra setting is needed. `meter` must reply 2xx at once, or the gateway logs batches it received
+  as lost.
+- Records sent while `meter` is down or slow are lost to `meter`, so they aren't counted as gaps.
+  The gateway's stdout log holds them only for pod log retention, and no task reads it. De-dup on
+  `gen_ai.response.id` is precautionary.
 - The session id is the contextId, both lowercase (`sub` matches the app's stored `resume`).
 - kagent 1.0.1 `/mcp` has `rename_session {session_id, name}`, where an empty name clears it.
