@@ -404,8 +404,9 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    /// `tool` with `args` in `session`: the one fingerprint both the tools gate and batches use. The fingerprint is sha256 over the session, the tool and
-    /// the arguments as canonical JSON (keys sorted), so key order doesn't make another call.
+    /// `tool` with `args` in `session`: the one fingerprint both the tools gate and batches use.
+    /// The fingerprint is sha256 over the session, the tool and the arguments as canonical JSON
+    /// (keys sorted), so key order doesn't make another call.
     pub(crate) fn new(session: &str, tool: &str, args: &Value) -> Call {
         let canonical = canonical(args);
         let mut h = Sha256::new();
@@ -691,7 +692,13 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
     let Ok(req) = serde_json::from_value::<AskBody>(v) else {
         return bad("expected {\"session\", \"caller\", \"calls\": [{\"tool\", \"arguments\"}], \"reason\"}");
     };
-    if req.session.trim().is_empty() || req.session.len() > 256 || req.caller.len() > 256 {
+    let unprintable = |v: &str| v.chars().any(char::is_control);
+    if req.session.trim().is_empty()
+        || req.session.len() > 256
+        || req.caller.len() > 256
+        || unprintable(&req.session)
+        || unprintable(&req.caller)
+    {
         return bad("expected a session and a caller");
     }
     if req.calls.is_empty() || req.calls.len() > MAX_BATCH_CALLS {
