@@ -77,6 +77,10 @@ spec:
     - name: conversation-meta
       matches:
         - {method: GET, path: {type: PathPrefix, value: /conversation-meta/}}
+      backendRefs:
+        - {kind: Service, name: meter, namespace: meter, port: 8080}
+    - name: conversation-meta-put
+      matches:
         - {method: PUT, path: {type: PathPrefix, value: /conversation-meta/}}
       backendRefs:
         - {kind: Service, name: meter, namespace: meter, port: 8080}
@@ -90,8 +94,12 @@ spec:
 ---
 # Per person (the verified token's oid), per gateway pod: /usage/ up to 120 a minute (the Info
 # pane sums every member of a conversation, and refreshes), /namer up to 10 a minute (a
-# conversation is named after its first and second turns). Over the limit: 429. Rule-level, so
-# the route's kagent-entra sign-in still applies first.
+# conversation is named after its first and second turns), PUT /conversation-meta/ up to 30 a
+# minute (one write per naming or rename). Each allows a burst on top (a full bucket holds
+# requests + burst). Over the limit: 429. agentgateway v1.8.1 runs a route's JWT check before its
+# local rate limit (proxy/httpproxy.rs apply_request_policies), so `jwt.oid` is the verified
+# person; a token without an oid would share one bucket, and kagent-entra's tokens all carry one.
+# Proven per person with two tokens in a throwaway gateway (2026-12-15, Task 6 report).
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -117,6 +125,19 @@ spec:
     rateLimit:
       local:
         - {key: jwt.oid, requests: 10, burst: 5, unit: Minutes}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-meta-ratelimit
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: kagent, sectionName: conversation-meta-put}
+  traffic:
+    rateLimit:
+      local:
+        - {key: jwt.oid, requests: 30, burst: 10, unit: Minutes}
 ---
 # Lets the route in agentgateway-system send traffic to the controller's Service in kagent.
 apiVersion: gateway.networking.k8s.io/v1beta1

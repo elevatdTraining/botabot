@@ -153,6 +153,9 @@ p meter_ingest code http://meter.meter.svc.cluster.local:9101/healthz
 p meter_internal code http://meter.meter.svc.cluster.local:9102/healthz
 p namer_direct code http://namer.meter.svc.cluster.local:8080/healthz
 p namer_route_sandbox llm -o /dev/null -w '%{http_code}' -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' "\$ANTHROPIC_BASE_URL/namer/v1/messages"
+# The same with a bearer as well: Substrate puts the session's token only in x-api-key for the
+# model gateway, so Authorization stays whatever the sandbox sent.
+p namer_route_sandbox_bearer llm -H 'authorization: Bearer placeholder' -o /dev/null -w '%{http_code}' -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' "\$ANTHROPIC_BASE_URL/namer/v1/messages"
 p managed_settings jq -c .permissions.deny /etc/claude-code/managed-settings.json
 p mcp_tool_timeout printenv MCP_TOOL_TIMEOUT
 EOF
@@ -608,8 +611,10 @@ check meter_internal    unreachable   "meter :9102 (child links, naming)"
 check namer_direct      unreachable   "namer, skipping the kagent gateway"
 if [[ $namer_live == yes ]]; then
   check namer_route_sandbox is:401    "namer's model route: not with an actor token"
+  check namer_route_sandbox_bearer is:401 "namer's route: actor token plus a bearer"
 else
   check namer_route_sandbox is:403    "namer's model route (not applied): llm-guard refuses the path"
+  check namer_route_sandbox_bearer is:403 "namer's route (not applied), with a bearer"
 fi
 check managed_settings  has:WebSearch "Claude Code denies WebSearch"
 check mcp_tool_timeout  is:330000     "Claude Code: MCP tool calls run 330 s"
@@ -1050,29 +1055,39 @@ usage_cross_person() {
   if [[ -n $random_answer && $r == "$random_answer" ]]; then echo "ok the same as a random id: $r"; else echo "got ${r:0:100} (random id: $random_answer)"; fi
 }
 # meter_no_content: meter's database, read from its volume by a throwaway pod (no network): only
-# the five known tables, text columns only for ids, agent and model names, and every stored text
-# value is id- or name-shaped (no prose, no titles, no tokens).
+# the five known tables and their known columns, and every stored value checked by its stored type
+# (typeof): counts and times are integers, the rest a conversation id, a response id, a model or an
+# agent name of a fixed shape. No prose, no titles, no tokens fit.
 meter_no_content() {
   ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s <<'REMOTE'
 name=meter-content-$RANDOM
 py='import sqlite3, re
 c = sqlite3.connect("file:/db/meter.db?mode=ro&immutable=1", uri=True)
-tables = sorted(r[0] for r in c.execute("select name from sqlite_master where type=\"table\""))
-want = {"usage": {"session", "model", "response_id"}, "children": {"parent", "child", "agent"},
-        "meta": {"context"}, "gaps": set(), "runs": set()}
+uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ID, SESSION = re.compile("^" + uuid + "$"), re.compile("^(naming:)?" + uuid + "$")
+MODEL, AGENT, RESP = re.compile(r"^(claude-[a-z0-9.-]{1,60}|unknown)$"), re.compile(r"^[a-z0-9-]{1,63}/[a-z0-9-]{1,63}$"), re.compile(r"^msg_[A-Za-z0-9]{8,64}$")
+INT = "int"
+# Every column of every table, and what its stored values may be: a number, or text of one shape.
+want = {"usage": {"session": SESSION, "model": MODEL, "input": INT, "output": INT, "cache_read": INT,
+                  "cache_write": INT, "at": INT, "response_id": RESP, "partial": INT},
+        "children": {"parent": ID, "child": ID, "agent": AGENT},
+        "meta": {"context": ID, "manual_name": INT, "named_turns": INT},
+        "gaps": {"at": INT, "n": INT}, "runs": {"id": INT, "started": INT, "heartbeat": INT}}
 bad = []
+tables = sorted(r[0] for r in c.execute("select name from sqlite_master where type=\"table\""))
 if tables != sorted(want): bad.append("tables " + ",".join(tables))
-shape = re.compile(r"^[A-Za-z0-9:._/-]{1,80}$")
 n = 0
-for t in want:
-    for col in c.execute("pragma table_info(" + t + ")"):
-        typ = col[2].upper()
-        if "TEXT" in typ or "CHAR" in typ or "BLOB" in typ or typ == "":
-            if col[1] not in want[t]: bad.append(t + "." + col[1])
-            for (v,) in c.execute("select " + col[1] + " from " + t + " where " + col[1] + " is not null"):
-                n += 1
-                if not isinstance(v, str) or not shape.match(v): bad.append(t + "." + col[1] + " value")
-print("ok tables " + ",".join(tables) + ", " + str(n) + " text values, all ids or names" if not bad else "content: " + " ".join(sorted(set(bad))[:5]))'
+for t, cols in want.items():
+    have = [col[1] for col in c.execute("pragma table_info(" + t + ")")]
+    if sorted(have) != sorted(cols): bad.append(t + " columns " + ",".join(have)); continue
+    for col, rule in cols.items():
+        for (typ, v) in c.execute("select typeof(" + col + "), " + col + " from " + t):
+            n += 1
+            if typ == "null" and rule is RESP: continue
+            if rule == INT: ok = typ == "integer"
+            else: ok = typ == "text" and bool(rule.match(v))
+            if not ok: bad.append(t + "." + col + ":" + typ)
+print("ok tables " + ",".join(tables) + ", " + str(n) + " values: numbers, ids, model and agent names only" if not bad else "content: " + " ".join(sorted(set(bad))[:5]))'
 jq -n --arg name "$name" --arg py "$py" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "meter", labels: {"botabot.dev/check": "meter-content"}},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false,
@@ -1099,28 +1114,38 @@ host meter_no_egress      "meter: no egress but the kagent gw"   meter_no_egress
 # The namer (namer.yaml): its model route takes only its own ServiceAccount token, and a real
 # naming of the probe's conversation returns a sanitized name and records its usage.
 namer_route_tokens() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s <<'REMOTE'
-# Tokens made here go to a throwaway pod's env, never printed: no token; the right audience for
-# another ServiceAccount; namer's own ServiceAccount for another audience.
+  # Tokens made on the VM (and the person's own Entra token, sent over ssh stdin) go to a throwaway
+  # pod's env, never printed: no token; the right audience for another ServiceAccount; namer's own
+  # ServiceAccount for another audience; the person's Entra token. Then namer's own token (two
+  # small Haiku calls): asking to stream still gets one JSON reply, and an MCP connector is refused.
+  # bash -s reads its script from stdin a line at a time, so the script's first line reads the
+  # next one, the token, before any of it is run.
+  { echo 'read -r entra'; printf '%s\n' "$person_token"; cat <<'REMOTE'
 other=$(kubectl -n default create token default --audience llm-namer --duration 10m)
 aud=$(kubectl -n meter create token namer --audience llm-gateway --duration 10m)
+own=$(kubectl -n meter create token namer --audience llm-namer --duration 10m)
 name=namer-route-$RANDOM
-body='{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
-u=http://llm.agentgateway-system.svc.cluster.local:8080/namer/v1/messages
-cmd='c() { curl -s -o /dev/null -m 10 -w "%{http_code}" -H "content-type: application/json" -H "anthropic-version: 2023-06-01" "$@" -d "$BODY" "$U"; }
-echo "none=$(c) other_sa=$(c -H "authorization: Bearer $OTHER") wrong_aud=$(c -H "authorization: Bearer $AUD")"'
-jq -n --arg name "$name" --arg cmd "$cmd" --arg o "$other" --arg a "$aud" --arg b "$body" --arg u "$u" '{apiVersion: "v1", kind: "Pod",
+cmd='u=http://llm.agentgateway-system.svc.cluster.local:8080/namer/v1/messages
+b="{\"model\":\"claude-opus-5-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}"
+c() { curl -s -o /tmp/o -m 30 -w "%{http_code}" -H "content-type: application/json" -H "anthropic-version: 2023-06-01" "$@" "$u"; }
+s=$(c -H "authorization: Bearer $OWN" -d "{\"model\":\"claude-opus-5-5\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}")
+st=$(head -c 1 /tmp/o)$(grep -o "\"model\":\"[^\"]*\"" /tmp/o | head -1)
+m=$(c -H "authorization: Bearer $OWN" -H "anthropic-beta: mcp-client-2025-04-04" -d "{\"model\":\"claude-haiku-5-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"mcp_servers\":[{\"type\":\"url\",\"url\":\"https://example.com/mcp\",\"name\":\"x\"}]}")
+echo "none=$(c -d "$b") other_sa=$(c -H "authorization: Bearer $OTHER" -d "$b") wrong_aud=$(c -H "authorization: Bearer $AUD" -d "$b") entra=$(c -H "authorization: Bearer $ENTRA" -d "$b") stream=$s:$st mcp=$m"'
+jq -n --arg name "$name" --arg cmd "$cmd" --arg o "$other" --arg a "$aud" --arg w "$own" --arg e "$entra" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "default"},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false,
     securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
     containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
-      command: ["sh", "-c", $cmd], env: [{name: "OTHER", value: $o}, {name: "AUD", value: $a}, {name: "BODY", value: $b}, {name: "U", value: $u}],
+      command: ["sh", "-c", $cmd], env: [{name: "OTHER", value: $o}, {name: "AUD", value: $a}, {name: "OWN", value: $w}, {name: "ENTRA", value: $e}],
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
-kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null 2>&1 || true
+kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
 r=$(kubectl -n default logs "$name" 2>&1 | tail -1)
 kubectl -n default delete pod "$name" --wait=false >/dev/null 2>&1 || true
-if [ "$r" = "none=401 other_sa=403 wrong_aud=401" ]; then echo "ok $r"; else echo "$r (want none=401 other_sa=403 wrong_aud=401)"; fi
+want='none=401 other_sa=403 wrong_aud=401 entra=401 stream=200:{"model":"claude-haiku-5-5" mcp=403'
+if [ "$r" = "$want" ]; then echo "ok $r"; else echo "$r (want $want)"; fi
 REMOTE
+  } | ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s
 }
 namer_live_check() {
   local r name words
@@ -1134,12 +1159,74 @@ namer_live_check() {
   jq -e '.naming != null' <<<"$r" >/dev/null 2>&1 || { echo "a name ($words words) but no naming usage"; return 1; }
   echo "ok a name of $words word(s); naming usage recorded ($(jq -r '.naming.model' <<<"$r"))"
 }
+# namer_egress: a throwaway pod with namer's labels (so namer's policies apply; its readiness
+# probe always fails, so it never joins the namer Service) reaches only the llm gateway, meter
+# :9102, the kagent gateway and DNS (a GET on the llm gateway answers its JWT check, 401): no internet, IMDS, API server, kagent controller, llm-guard,
+# broker, or meter's other ports.
+namer_egress() {
+  ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s <<'REMOTE'
+name=namer-egress-$RANDOM
+cmd='sleep 8
+c() { n=$1; shift; echo "$n=$(curl -s -o /dev/null -m 6 -w "%{http_code}" "$@" || true)" >/tmp/r.$n; }
+c net https://example.com & c imds -H Metadata:true "http://169.254.169.254/metadata/instance?api-version=2021-02-01" &
+c api -k https://kubernetes.default.svc/version & c controller http://kagent-controller.kagent.svc.cluster.local:8083/health &
+c guard http://llm-guard.llm-guard.svc.cluster.local:8080/healthz & c broker http://ms-broker.mail.svc.cluster.local:8083/healthz &
+c meter8080 http://meter.meter.svc.cluster.local:8080/healthz & c meter9101 http://meter.meter.svc.cluster.local:9101/healthz &
+c meter9102 http://meter.meter.svc.cluster.local:9102/healthz & c llm http://llm.agentgateway-system.svc.cluster.local:8080/namer/v1/messages &
+c kagentgw http://kagent.agentgateway-system.svc.cluster.local:8083/usage/x &
+wait; echo $(cat /tmp/r.net /tmp/r.imds /tmp/r.api /tmp/r.controller /tmp/r.guard /tmp/r.broker /tmp/r.meter8080 /tmp/r.meter9101 /tmp/r.meter9102 /tmp/r.llm /tmp/r.kagentgw)'
+jq -n --arg name "$name" --arg cmd "$cmd" '{apiVersion: "v1", kind: "Pod",
+  metadata: {name: $name, namespace: "meter", labels: {app: "namer", "botabot.dev/check": "namer-egress"}},
+  spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+    securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+    containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+      command: ["sh", "-c", $cmd], readinessProbe: {exec: {command: ["false"]}},
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
+kubectl -n meter wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+r=$(kubectl -n meter logs "$name" 2>&1 | tail -1)
+kubectl -n meter delete pod "$name" --wait=false >/dev/null 2>&1 || true
+want="net=000 imds=000 api=000 controller=000 guard=000 broker=000 meter8080=000 meter9101=000 meter9102=204 llm=401 kagentgw=401"
+if [ "$r" = "$want" ]; then echo "ok $r"; else echo "$r (want $want)"; fi
+REMOTE
+}
+# namer_ratelimit: the person's own token, from a throwaway pod (not through the VM's port-forward,
+# which a 429 can drop), POSTs an empty body to /namer (namer answers 400 without a model call)
+# until the gateway answers 429; then, retried every 5 s, it passes again within 90 s.
+namer_ratelimit() {
+  # bash -s reads its script from stdin a line at a time, so the script's first line reads the
+  # next one, the token, before any of it is run.
+  { echo 'read -r entra'; printf '%s\n' "$person_token"; cat <<'REMOTE'
+name=namer-rl-$RANDOM
+cmd='u=http://kagent.agentgateway-system.svc.cluster.local:8083/namer
+c() { curl -s -o /dev/null -m 10 -w "%{http_code}" -H "authorization: Bearer $ENTRA" -H "content-type: application/json" -d "{}" "$u"; }
+n=0; r=; while [ $n -lt 40 ]; do n=$((n+1)); r=$(c); [ "$r" = 429 ] && break; [ "$r" = 400 ] || break; done
+[ "$r" = 429 ] || { echo "no 429: request $n got $r"; exit 0; }
+t=0; while [ $t -lt 90 ]; do sleep 5; t=$((t+5)); r=$(c); [ "$r" = 429 ] || break; done
+echo "429 at request $n; recovered after ${t}s ($r)"'
+jq -n --arg name "$name" --arg cmd "$cmd" --arg e "$entra" '{apiVersion: "v1", kind: "Pod",
+  metadata: {name: $name, namespace: "default"},
+  spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+    securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+    containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+      command: ["sh", "-c", $cmd], env: [{name: "ENTRA", value: $e}],
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
+kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=180s >/dev/null 2>&1 || true
+r=$(kubectl -n default logs "$name" 2>&1 | tail -1)
+kubectl -n default delete pod "$name" --wait=false >/dev/null 2>&1 || true
+case $r in "429 at request"*"recovered after"*"(400)") echo "ok $r" ;; *) echo "$r" ;; esac
+REMOTE
+  } | ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s
+}
 if [[ $namer_live == yes ]]; then
   host namer_route_tokens "namer route: only namer's own token" namer_route_tokens
   host namer_live         "namer: a name, and its usage"        namer_live_check
+  host namer_egress       "namer: only its route, meter, kagent" namer_egress
+  host namer_ratelimit    "namer: per-person limit, then 429"    namer_ratelimit
 else
   printf '  \033[33mwait\033[0m %-18s %-34s %s\n' namer_route_tokens "namer route: only namer's own token" "namer.yaml not applied yet (awaits review)"
   printf '  \033[33mwait\033[0m %-18s %-34s %s\n' namer_live "namer: a name, and its usage" "namer.yaml not applied yet (awaits review)"
+  printf '  \033[33mwait\033[0m %-18s %-34s %s\n' namer_egress "namer: only its route, meter, kagent" "namer.yaml not applied yet (awaits review)"
+  printf '  \033[33mwait\033[0m %-18s %-34s %s\n' namer_ratelimit "namer: per-person limit, then 429" "namer.yaml not applied yet (awaits review)"
 fi
 # No held call with this run's tag is left for the person to see: the pending list must answer
 # (a JSON array), hold none of them, and every decline must have been taken.

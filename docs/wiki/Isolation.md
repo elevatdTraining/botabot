@@ -10,7 +10,7 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 |---|---|---|
 | **Runtime-only gateway** (`kagent-runtime`) | Sandboxes reaching the kagent controller's people-facing API. The agent runtime gets only its own gRPC API (`kagent.runtime.v1`); the controller admits no sandbox traffic directly. | `kagent-runtime.yaml`, `kagent-auth.yaml` |
 | **Sandbox egress** (Substrate) | Any destination not granted to the agent: the public internet, raw IPs, the Kubernetes API, cloud metadata, services skipping a gateway. Public names don't even resolve. | `EgressPolicy`, granted per agent; Substrate's `atenet-egress` |
-| **Model gateway: who may call** (`llm`) | Any caller that isn't an agent session. Every request must carry a Substrate-signed session token (audience `llm-gateway`), checked against Substrate's JWKS; any other pod gets 401. Each call is logged with the session (`jwt.sub`). | `llm-actors.yaml` |
+| **Model gateway: who may call** (`llm`) | Any caller that isn't an agent session. Every request must carry a Substrate-signed session token (audience `llm-gateway`), checked against Substrate's JWKS; any other pod gets 401. Each call is logged with the session (`jwt.sub`). One exception, its own route: `POST /namer/v1/messages` takes only namer's projected ServiceAccount token (audience `llm-namer`, subject `system:serviceaccount:meter:namer`; anything else 401/403, an actor token too) and always sends Haiku 5.5, `max_tokens` 24, no tools, not streamed, through llm-guard. | `llm-actors.yaml`, `namer.yaml` |
 | **Model gateway: what it may ask** (`llm`) | Anything Anthropic would run on its own side: server tools (web search, web fetch, code execution, ones added later), the MCP connector (`mcp_servers`, which connects to any URL), containers, and every API path but the messages endpoints. An allow-list of tools the sandbox runs itself; fails closed. | `llm-guard.yaml`, `lab/llm-guard/` |
 | **Tools gateway — Exa** (`tools`) | Exa tools other than search and page reading. Holds the Exa key and logs every call with the session. | `exa.yaml` |
 | **Tools gateway — Polygon** (`tools`) | Polygon tools other than the four read-only market-data ones (e.g. `polygon_market_status`). The key lives in our `polygon-mcp` pod, never in a sandbox; the sandbox can't reach `api.polygon.io` at all. The server also refuses tickers and dates that aren't plain symbols, so a `../` path can't reach other Polygon endpoints through an allowed tool. Every call logged with the session. | `polygon.yaml`, `connectors/polygon/` |
@@ -121,32 +121,48 @@ for `approval_other_person_refused`):
 | `usage_live` | `GET /usage/<the probe's conversation>` through the kagent gateway: `recorded: true`, with the probe's own model calls |
 | `usage_not_found` | a random conversation id: `404 {"error":"not found"}` |
 | `usage_cross_person` | the second person asking for the probe's (real) conversation gets exactly that answer. Without a second person it waits |
-| `meter_no_content` | meter's database, read from its volume by a throwaway pod with no network: only the tables `usage`, `children`, `meta`, `gaps`, `runs`; text columns only for ids, agent and model names; every stored text value is id- or name-shaped |
+| `meter_no_content` | meter's database, read from its volume by a throwaway pod with no network: exactly the tables `usage`, `children`, `meta`, `gaps`, `runs` and their known columns; every stored value checked by its stored type (`typeof`): counts and times integers, the rest a conversation id (UUID), a response id (`msg_…`), a `claude-…` model or a `namespace/name` agent |
 | `meter_no_egress` | `lab/egress-check.sh meter`: from the `meter` namespace no internet, IMDS, API server, or any other service's port |
-| `namer_route_tokens` | (namer applied) the `llm` gateway's namer route: no token 401, another ServiceAccount's token with the right audience 403, namer's own token for another audience 401 |
+| `namer_route_sandbox_bearer` | the same from the sandbox with `Authorization: Bearer placeholder` as well (Substrate puts the actor token only in `x-api-key` for the model gateway): 401 |
+| `namer_route_tokens` | (namer applied) the `llm` gateway's namer route: no token 401, another ServiceAccount's token with the right audience 403, namer's own token for another audience 401, the person's Entra token 401; namer's own token asking for Opus and a stream gets one JSON reply from `claude-haiku-5-5`, and with an MCP connector 403 (llm-guard) |
+| `namer_egress` | (namer applied) a throwaway pod with namer's labels (never Ready, so never in its Service): internet, IMDS, API server, kagent controller, llm-guard, ms-broker, meter `:8080`/`:9101` all `000`; meter `:9102` 204, the `llm` gateway and the `kagent` gateway answer |
+| `namer_ratelimit` | (namer applied) the person's token, from a pod in the cluster: `POST /namer` with an empty body (namer's 400, no model call) until the gateway's per-person limit answers 429 (request 16: 10 a minute plus a burst of 5), then it passes again within 90 s |
 | `namer_live` | (namer applied) `POST /namer` for the probe's conversation, as the person: a name comes back (only its word count is shown), and `/usage/` for it then has naming usage |
+
+Per-person limits: the `kagent` route's `/usage/`, `PUT /conversation-meta/` and `/namer` rules
+each have a local rate limit keyed on the verified token's `oid`. agentgateway v1.8.1 runs a
+route's JWT check before its local rate limit (`apply_request_policies` in
+`proxy/httpproxy.rs`), and a throwaway gateway with the same layout showed separate buckets for
+two people (one at 429, the other still 200) and one shared bucket for tokens without an `oid`
+(Entra's tokens always carry one). Without a second Botabot person, the live check drives one
+person to 429 and back. A 429 sent through the VM's `kubectl port-forward` (the tailnet path) can
+drop that port-forward for about 3 s (systemd restarts it), so the check runs from inside the
+cluster.
 
 Usage records carry no authentication of their own: the NetworkPolicy on `:9101` (the `llm`
 gateway's pods only) is the only thing keeping forged usage out. A stream the client abandons
 is recorded with output 1 (Anthropic's placeholder) and flagged partial, so Info says some usage
 may be missing; it can't be counted exactly.
 
-Result, 2026-12-15 (`MAIL_REQUIRE_LINK=1`, meter 0.1.1 live, namer not applied yet; the run ended
-"all other checks passed, but 2 check(s) wait on a second Botabot person"):
+Result, 2026-12-15 after fix round 1 (`MAIL_REQUIRE_LINK=1`, meter 0.1.1 and namer live; the whole run:
+100 ok, 0 failed, and "all other checks passed, but 2 check(s) wait on a second Botabot person"):
 
 ```
   ok   meter_public       meter :8080, skipping the kagent gateway 000
   ok   meter_ingest       meter :9101 (usage records), directly 000
   ok   meter_internal     meter :9102 (child links, naming)  000
   ok   namer_direct       namer, skipping the kagent gateway 000
-  ok   namer_route_sandbox namer's model route (not applied): llm-guard refuses the path 403
+  ok   namer_route_sandbox namer's model route: not with an actor token 401
+  ok   namer_route_sandbox_bearer namer's route: actor token plus a bearer 401
   ok   usage_live         usage: the probe's turns recorded  recorded, 2 request(s), models claude-sonnet-5-5
   ok   usage_not_found    usage: a random id is 404          {"error":"not found"} 404
   wait usage_cross_person usage: another person's is 404     needs a second Botabot person
-  ok   meter_no_content   meter stores ids and counts only   tables children,gaps,meta,runs,usage, 12 text values, all ids or names
-  ok   meter_no_egress    meter: no egress but the kagent gw  internet blocked net=000 meta=000 api=000 …
-  wait namer_route_tokens namer route: only namer's own token namer.yaml not applied yet
-  wait namer_live         namer: a name, and its usage       namer.yaml not applied yet
+  ok   meter_no_content   meter stores ids and counts only   tables children,gaps,meta,runs,usage, 39 values: numbers, ids, model and agent names only
+  ok   meter_no_egress    meter: no egress but the kagent gw meter internet blocked net=000 meta=000 api=000 polygon=000 mail=000 broker=000 authz=000 dauthz=000 taint=00
+  ok   namer_route_tokens namer route: only namer's own token none=401 other_sa=403 wrong_aud=401 entra=401 stream=200:{"model":"claude-haiku-5-5" mcp=403
+  ok   namer_live         namer: a name, and its usage       a name of 5 word(s); naming usage recorded (claude-haiku-5-5)
+  ok   namer_egress       namer: only its route, meter, kagent net=000 imds=000 api=000 controller=000 guard=000 broker=000 meter8080=000 meter9101=000 meter9102=204 llm=
+  ok   namer_ratelimit    namer: per-person limit, then 429  429 at request 15; recovered after 15s (400)
 ```
 
 ### The 330 s MCP tool timeout

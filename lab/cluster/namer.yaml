@@ -12,7 +12,8 @@
 #          system:serviceaccount:meter:namer (anything else 401/403); 60 calls a minute in all
 #       2. llm-guard-namer: llm-guard checks the request, as on the sandboxes' route (fail closed)
 #       3. path rewritten to /v1/messages; backend anthropic-namer: the model is always
-#          claude-haiku-5-5, max_tokens always 24, tools always none, whatever the request says;
+#          claude-haiku-5-5, max_tokens always 24, tools always none, never streamed, whatever the
+#          request says;
 #          the same WIF credential as the sandboxes' backend (Secret anthropic-wif-token)
 #   ──▶ api.anthropic.com
 #   namer ──POST /internal/naming (meter-naming-token)──▶ meter :9102 (its usage, ids and counts)
@@ -163,6 +164,11 @@ spec:
       overrides:
         - {field: max_tokens, value: 24}
         - {field: tools, value: []}
+        - {field: stream, value: false}
+      # Not overridden: mcp_servers and container. llm-guard (llm-guard-namer, below) refuses
+      # any request with mcp_servers or a server-side tool (code execution included), and
+      # container does nothing without one. Setting them to null here is untested against
+      # Anthropic and could break every naming.
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
