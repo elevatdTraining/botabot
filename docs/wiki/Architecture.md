@@ -13,7 +13,7 @@ flowchart TB
   classDef planned fill:#ffffff,stroke:#999,stroke-dasharray:5 4,color:#666
 
   subgraph MAC["Your Mac"]
-    UI["Botabot app (Rust, GPUI)<br/>fleet view · composer · approvals<br/>schedules · GitHub link"]:::ui
+    UI["Botabot app (Rust, GPUI)<br/>fleet view · composer · approvals<br/>Info pane · schedules · GitHub link"]:::ui
     Local["local backends<br/>Claude Code CLI · Agent SDK"]:::ui
     Srv["Botabot server<br/>sign-in discovery"]:::ui
   end
@@ -52,6 +52,8 @@ flowchart TB
       BROKER["git-broker (Go)<br/>person's GitHub token"]:::conn
       MSB["ms-broker + mail-mcp<br/>Agent ID exchange, taint,<br/>confirmations (Rust)"]:::conn
       DMCP["delegate-mcp (Rust)<br/>ask_agent → mail, coder"]:::conn
+      METER["meter (Rust)<br/>usage per conversation<br/>ids and counts only"]:::conn
+      NAMER["namer (Rust)<br/>short conversation names<br/>Haiku, no tools"]:::conn
     end
   end
 
@@ -86,6 +88,14 @@ flowchart TB
   GIT -- 8 --> BROKER --> GH
   MAILGW --> MSB --> GRAPH
   KGW -- 9 --> BROKER
+  LLM -- 14 --> METER
+  DMCP -- 14 --> METER
+  KGW -- 15 --> METER
+  KGW -- 15 --> NAMER
+  NAMER -- 16 --> LLM
+  NAMER -- 14 --> METER
+  METER -. owner check .-> KGW
+  KGW -- 17 --> MSB
 ```
 
 **What happens, by number:**
@@ -103,6 +113,12 @@ flowchart TB
 11. Delegation: the assistant has no shell. It runs on the `claude-assistant` harness (Claude Code managed settings: only its MCP tools, Exa, Polygon, Linear and delegate, plus `AskUserQuestion` are allowed; every other built-in tool is denied and never offered; HTTP hooks only to loopback, which is kagent's own hook for parking a question), so code, scripts, queries, data files, analysis and git go to `kagent/coder`, the only agent with a shell besides the isolation probes. The assistant (or `probe`) calls `ask_agent` on the `delegate` gateway; the broker allows only those two callers, and the targets are `kagent/mail` and `kagent/coder` (a delegate can't delegate further). `delegate-mcp` asks the target through the `kagent` gateway as the same person, with the caller's Agent ID token. Mail's answers are cut to 6000 characters with links removed, and taint the conversation. The coder's answers get 12000 characters with links kept while the conversation hasn't seen mail; once it has, the strict rules apply and the coder's own conversation is tainted too, so what it does outbound needs the person's Allow. That taint is in place before the coder can run anything: `delegate-mcp` creates the coder's conversation first (kagent's `create_session`, as the person, with no message), marks it tainted at the broker, and only then sends the task into it; any failure before the send, and nothing is sent. `delegate-mcp` keeps one child conversation per (person, caller, conversation, target), in ConfigMaps in its namespace (ids and a binding hash), checks a remembered one with kagent as the person's before marking it, so the coder's workspace carries across asks and restarts. The app shows the step as "Writing code" and links "Open the coder's work" (the child conversation, read-only); the coder's held calls are shown for Allow or Deny in the assistant's conversation.
 12. Confirmations (D1): in a conversation tainted by mail, `web_search_exa`, `web_fetch_exa`, Linear's `save_issue` and `save_comment`, and git pushes and pull requests (body included) pass only with the person's Allow in the app, for exactly the call they were shown. A call with hidden characters, or too long to show whole, can only be denied; a request body the broker can't read whole (empty, or cut at the gateway's 1 MiB) is refused. Only the person's own sign-in (the Botabot app, or Azure CLI for the lab scripts) can Allow: an agent's token for the same person can't. The `tools` ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up.
 13. Asking first (D2): the assistant calls `request_approval` on the `delegate` gateway with every outbound call it plans; the app shows them as one card, and Allow approves exactly those calls, once each. The tool call waits up to 120 s for the answer (the assistant's MCP client allows a tool call 330 s, set in the `claude-assistant` harness).
+14. Usage (meter): the `llm` gateway sends an access-log record for every model call to `meter` (token counts, model name, response id and the session's id, nothing else). `delegate-mcp` tells `meter` which child conversation it made for which parent, and `namer` reports its own naming calls. `meter` keeps ids, model names and counts only (no prompts, answers, titles or tool arguments), adds up cost from a price table, and answers 404 for a conversation that isn't yours. If it was unreachable while a conversation was active, the Info pane says some usage may be missing.
+15. Info and names: the app asks `meter` (`/usage/`, `/conversation-meta/`) and `namer` (`/namer`) through the `kagent` gateway with the person's Entra token. Both ask kagent, with that same token, whether the conversation is the person's. The gateway limits each person's `/usage/` and `/namer` requests.
+16. Naming: after a conversation's first turns the app sends `namer` the first messages; `namer` asks Haiku for a name of at most six words on its own `llm` route (its own ServiceAccount token, model, `max_tokens` and tools fixed, llm-guard still applied) and gives the name back. It holds no API key and keeps no text. A sandbox can't use that route.
+17. Held-call counts: the Info pane asks `ms-broker` (`GET /link/taint/summary`, through the `kagent` gateway) how many calls waited for the person's Allow in a conversation and how many were allowed or denied. The broker keeps those counts per session, checks that the conversation is the caller's, and keeps them after the held calls are settled.
+
+**In the app:** the sidebar lists conversations (names from `namer`, or the person's own via Rename) with "+ New conversation" at the bottom; Ctrl/⌘-1 to 8 jump to the first eight and Ctrl/⌘-9 to the last. The Info pane (Ctrl/⌘-I, or the ⓘ button) shows usage, activity, held calls, accounts used and what protected the conversation.
 
 ## Who can reach what
 

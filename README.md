@@ -69,8 +69,35 @@ scripts/macos-bundle.sh target/release/botabot dist && scripts/macos-sign.sh dis
 open dist/Botabot.app
 ```
 
-Keys: **Ctrl/⌘-N** new session · **Alt-↑/↓** switch session · **Ctrl/⌘-.** interrupt ·
-**Enter** send · **Shift-Enter** new line · **Tab** next field.
+Keys (⌘ on macOS, Ctrl elsewhere; the full list is in Settings, ⌘/Ctrl-/):
+
+| Keys | Does |
+| --- | --- |
+| **⌘/Ctrl-N** | New session |
+| **Alt-↑ / Alt-↓** | Previous / next session |
+| **⌘/Ctrl-1 to 8** | Jump to that conversation in the sidebar |
+| **⌘/Ctrl-9** | Jump to the last conversation |
+| **⌘/Ctrl-I** | Show or hide the conversation's Info |
+| **⌘/Ctrl-.** | Interrupt the running turn |
+| **Enter** / **Shift-Enter** | Send / new line |
+| **⌘/Ctrl-,** | Settings |
+| **⌘/Ctrl-/** | Keyboard shortcuts |
+| **⌘/Ctrl-Q** | Quit |
+
+Holding ⌘ (or Ctrl, after a short pause) shows the numbers 1 to 9 beside the sidebar rows.
+**Tab** moves to the next field.
+
+### Conversations and Info
+
+Conversations on the kagent backend get a short name from Haiku after the first
+exchange. **Rename** (in the Info pane) sets your own name, and **Name These for Me** names
+the ones that have none. **+ New conversation** is at the bottom of the sidebar.
+
+The Info pane (ⓘ in the header, or ⌘/Ctrl-I) shows, for the conversation you are in:
+usage (models, calls, tokens and an estimated cost, not a bill), what the agents did, how
+many calls waited for your OK and what you decided, which accounts were used, and what
+protected the conversation. Usage comes from the `meter` service and names from `namer`;
+both are described in `docs/wiki/Architecture.md`.
 
 The icon is `assets/icon.svg`. After editing it, run `scripts/make-icons.sh` to regenerate the
 `.icns` and `.ico` files, and commit them.
