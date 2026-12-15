@@ -949,6 +949,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "chart-spec"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "charts-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chart-spec",
+ "connector-core",
+ "env_logger",
+ "log",
+ "reqwest",
+ "rmcp",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

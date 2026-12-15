@@ -1,0 +1,19 @@
+[package]
+name = "chart-spec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The show_chart chart schema (v1): types, caps and validation, shared by charts-mcp and the desktop app"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Structural errors name the field (`series[0].points[3]`), not just the problem.
+serde_path_to_error = "0.1"
+# Only charts-mcp needs the JSON Schema (its tool's input schema); the app builds without it.
+schemars = { version = "1", optional = true }
+
+[features]
+default = []
+schema = ["dep:schemars"]
