@@ -4,7 +4,12 @@
 //! caller's own token ([`crate::owner`]); a conversation the caller doesn't own is answered exactly
 //! like one that doesn't exist, `404 {"error":"not found"}`:
 //! - `GET /usage/{ctx}` → [`crate::Summary`], counting only descendants kagent also shows the caller
-//! - `GET /conversation-meta/{ctx}` → [`crate::Meta`]; `PUT` the whole `Meta` → 204
+//! - `GET /conversation-meta/{ctx}` → [`crate::Meta`]; `PUT` a [`crate::MetaUpdate`] (the fields
+//!   it names are set, the rest kept) → 204
+//! - `GET /conversation-meta?ids=a,b,…` (at most [`MAX_META_IDS`]) → `{"<id>": Meta, …}` for the
+//!   ids kagent shows the caller; any other id (someone else's, unknown, not an id) is simply
+//!   absent, so the answer says no more than one 404 per id would. One gateway request for the
+//!   app's startup star load, instead of one per conversation.
 //!
 //! Internal port (`:9102`, only delegate-mcp and namer may reach it), each path with its own
 //! bearer token:
@@ -25,7 +30,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -34,13 +39,16 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::owner::{Kagent, Session};
-use crate::{Meta, Prices, Store, UsageRecord, is_agent_name, is_id, is_model_name, naming_session};
+use crate::{MetaUpdate, Prices, Store, UsageRecord, is_agent_name, is_id, is_model_name, naming_session};
 
 /// The most delegated descendants checked with kagent for one `/usage`. Descendants past it are
 /// left out and the summary is marked `partial`.
 pub const MAX_CHILD_CHECKS: usize = 64;
 
-/// kagent calls in flight at once for one `/usage`.
+/// The most ids one `GET /conversation-meta?ids=` takes (each costs meter a kagent lookup).
+pub const MAX_META_IDS: usize = 50;
+
+/// kagent calls in flight at once for one `/usage` or one `GET /conversation-meta?ids=`.
 const CHECKS_IN_FLIGHT: usize = 8;
 
 /// The header delegate-mcp forwards the person's own `Authorization` value in, on
@@ -215,25 +223,79 @@ async fn put_meta(State(app): State<App>, headers: HeaderMap, Path(raw): Path<St
         Ok((c, _)) => c,
         Err(r) => return r.respond(ROUTE),
     };
-    let Ok(meta) = serde_json::from_slice::<Meta>(&body) else {
+    let Ok(update) = serde_json::from_slice::<MetaUpdate>(&body) else {
         return done(
             ROUTE,
             &ctx,
-            error(StatusCode::BAD_REQUEST, "expected {\"manual_name\": bool, \"named_turns\": 0..255}"),
+            error(
+                StatusCode::BAD_REQUEST,
+                "expected any of {\"manual_name\": bool, \"named_turns\": 0..255, \"starred\": bool}",
+            ),
         );
     };
     let (store, c) = (app.store.clone(), ctx.clone());
-    let resp = match blocking(move || store.set_meta(&c, &meta)).await {
+    let resp = match blocking(move || store.update_meta(&c, &update)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => store_failed(e),
     };
     done(ROUTE, &ctx, resp)
 }
 
+/// `GET /conversation-meta?ids=a,b,…`: the state of each id kagent shows the caller.
+async fn get_metas(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    const ROUTE: &str = "GET /conversation-meta?ids";
+    let Some(auth) = bearer_header(&headers).cloned() else {
+        return Refused::Unauthorized.respond(ROUTE);
+    };
+    let Some(raw) = query.get("ids") else {
+        return done(ROUTE, "-", error(StatusCode::BAD_REQUEST, "expected ?ids=<id>,<id>,…"));
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_META_IDS {
+        return done(ROUTE, "-", error(StatusCode::BAD_REQUEST, "too many ids"));
+    }
+    // Not an id: absent, as an unknown one is (and never sent to kagent).
+    ids.retain(|id| is_id(id));
+    let slots = Arc::new(tokio::sync::Semaphore::new(CHECKS_IN_FLIGHT));
+    let mut lookups = tokio::task::JoinSet::new();
+    for id in ids {
+        let (kagent, auth, slots) = (app.kagent.clone(), auth.clone(), slots.clone());
+        lookups.spawn(async move {
+            let _slot = slots.acquire_owned().await.ok()?;
+            kagent.owns(&auth, &id).await.then_some(id)
+        });
+    }
+    let mut owned = Vec::new();
+    while let Some(found) = lookups.join_next().await {
+        if let Ok(Some(id)) = found {
+            owned.push(id);
+        }
+    }
+    let n = owned.len();
+    let store = app.store.clone();
+    let resp = match blocking(move || store.metas(&owned)).await {
+        Ok(metas) => axum::Json(metas.into_iter().map(|(id, m)| (id, json!(m))).collect::<serde_json::Map<_, _>>())
+            .into_response(),
+        Err(e) => store_failed(e),
+    };
+    log::info!("request route={ROUTE} status={} owned={n}", resp.status().as_u16());
+    resp
+}
+
 /// The routes of the public port.
 pub fn public_router(app: App) -> Router {
     Router::new()
         .route("/usage/{ctx}", get(usage))
+        .route("/conversation-meta", get(get_metas))
         .route("/conversation-meta/{ctx}", get(get_meta).put(put_meta))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(app)

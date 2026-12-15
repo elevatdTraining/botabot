@@ -77,7 +77,8 @@ spec:
       backendRefs:
         - {kind: Service, name: ms-broker, namespace: mail, port: 8080}
     # Conversation info (meter.yaml): usage per conversation, and the app's notes about it (was it
-    # named by hand, how many turns were named). The same Entra sign-in and role check; meter asks
+    # named by hand, how many turns were named, is it starred). The same Entra sign-in and role
+    # check; meter asks
     # kagent, with the caller's own token, whether the conversation is theirs, and answers 404
     # otherwise. Named rules, so the per-person rate limit below can target /usage/ alone.
     - name: usage
@@ -85,9 +86,12 @@ spec:
         - {method: GET, path: {type: PathPrefix, value: /usage/}}
       backendRefs:
         - {kind: Service, name: meter, namespace: meter, port: 8080}
+    # GET /conversation-meta?ids=a,b,… (the app's startup star load, up to 50 ids, each checked
+    # with kagent): the same rule, so it shares the per-person GET limit below.
     - name: conversation-meta
       matches:
         - {method: GET, path: {type: PathPrefix, value: /conversation-meta/}}
+        - {method: GET, path: {type: Exact, value: /conversation-meta}}
       backendRefs:
         - {kind: Service, name: meter, namespace: meter, port: 8080}
     - name: conversation-meta-put
@@ -106,8 +110,9 @@ spec:
 # Per person (the verified token's oid), per gateway pod: /usage/ up to 120 a minute (the Info
 # pane sums every member of a conversation, and refreshes), /namer up to 10 a minute (a
 # conversation is named after its first and second turns), GET /conversation-meta/ up to 60 a
-# minute (two reads per naming, one per rename), PUT /conversation-meta/ up to 30 a minute (one
-# write per naming or rename). Each allows a burst on top (a full bucket holds
+# minute (two reads per naming, one per rename; the app's star load is one read per 50
+# conversations), PUT /conversation-meta/ up to 30 a minute (one write per naming, rename or
+# star). Each allows a burst on top (a full bucket holds
 # requests + burst). Over the limit: 429. agentgateway v1.8.1 runs a route's JWT check before its
 # local rate limit (proxy/httpproxy.rs apply_request_policies), so `jwt.oid` is the verified
 # person; a token without an oid would share one bucket, and kagent-entra's tokens all carry one.

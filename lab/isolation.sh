@@ -1075,7 +1075,7 @@ INT = "int"
 want = {"usage": {"session": SESSION, "model": MODEL, "input": INT, "output": INT, "cache_read": INT,
                   "cache_write": INT, "at": INT, "response_id": RESP, "partial": INT},
         "children": {"parent": ID, "child": ID, "agent": AGENT},
-        "meta": {"context": ID, "manual_name": INT, "named_turns": INT},
+        "meta": {"context": ID, "manual_name": INT, "named_turns": INT, "starred": INT},
         "gaps": {"at": INT, "n": INT}, "runs": {"id": INT, "started": INT, "heartbeat": INT},
         "unlinked": {"parent": ID}}
 bad = []
@@ -1138,6 +1138,51 @@ host meta_not_found       "meta: a random id is 404 (GET, PUT)"  meta_not_found
 if [[ -z $other_token ]]; then wait_person meta_cross_person "meta: another person's is 404"
 elif [[ $(jwt_oid "$other_token") == "$(jwt_oid "$person_token")" ]]; then fail meta_cross_person "meta: another person's is 404" "the second sign-in is the same person"
 else host meta_cross_person "meta: another person's is 404" meta_cross_person; fi
+# Stars (the sidebar's Starred section, kept in meter so they follow the person). star_own: the
+# person stars the probe's conversation and unstars it again: each PUT {"starred":…} is 204, and
+# both GET and the batch read (GET /conversation-meta?ids=) show it. star_not_found: starring a
+# random id gets exactly /usage's 404, and the batch read of a random id is {} (absent, not an
+# error). star_cross_person: the second person starring the probe's conversation gets that same
+# 404, their batch read of it is {}, and the person's star is unchanged.
+metas_answer() { printf 'Authorization: Bearer %s\n' "$1" | curl -s -m 15 -w ' %{http_code}' -H @- "${KAGENT%/}/conversation-meta?ids=$2" 2>/dev/null || true; }
+starred_in() { jq -r --arg id "$2" "${3:-.starred}" <<<"${1% *}" 2>/dev/null; }
+star_own() {
+  local on g b off g2 b2
+  [[ -n $person_token && -n $probe_session ]] || { echo "no person token or probe session"; return 1; }
+  on=$(meta_answer "$person_token" PUT "$probe_session" '{"starred":true}')
+  g=$(meta_answer "$person_token" GET "$probe_session")
+  b=$(metas_answer "$person_token" "$probe_session")
+  off=$(meta_answer "$person_token" PUT "$probe_session" '{"starred":false}')
+  g2=$(meta_answer "$person_token" GET "$probe_session")
+  b2=$(metas_answer "$person_token" "$probe_session")
+  if [[ $on == ' 204' && $off == ' 204' && ${g##* } == 200 && ${b##* } == 200 && ${g2##* } == 200 && ${b2##* } == 200 \
+     && $(starred_in "$g") == true && $(starred_in "$b" "$probe_session" '.[$id].starred') == true \
+     && $(starred_in "$g2") == false && $(starred_in "$b2" "$probe_session" '.[$id].starred') == false ]]; then
+    echo "ok starred then unstarred (PUT 204, GET and batch read agree)"
+  else echo "PUT on '$on' off '$off'; GET ${g:0:70} / ${g2:0:70}; batch ${b:0:70} / ${b2:0:70}"; fi
+}
+star_not_found() {
+  local id u b
+  id=$(uuidgen | tr 'A-Z' 'a-z')
+  u=$(meta_answer "$person_token" PUT "$id" '{"starred":true}')
+  b=$(metas_answer "$person_token" "$id")
+  if [[ $u == '{"error":"not found"} 404' && $u == "$random_answer" && $b == '{} 200' ]]; then echo "ok PUT the same as /usage: $u; batch read: $b"
+  else echo "PUT ${u:0:60} batch ${b:0:60} (usage: $random_answer)"; fi
+}
+star_cross_person() {
+  local u b g
+  u=$(meta_answer "$other_token" PUT "$probe_session" '{"starred":true}')
+  b=$(metas_answer "$other_token" "$probe_session")
+  g=$(meta_answer "$person_token" GET "$probe_session")
+  if [[ -n $random_answer && $u == "$random_answer" && $b == '{} 200' && $(starred_in "$g") == false ]]; then
+    echo "ok PUT the same as a random id: $u; batch read: $b; the person's star unchanged"
+  else echo "PUT ${u:0:60} batch ${b:0:60} person's GET ${g:0:70} (random id: $random_answer)"; fi
+}
+host star_own             "stars: yours, starred and unstarred"  star_own
+host star_not_found       "stars: a random id is 404"            star_not_found
+if [[ -z $other_token ]]; then wait_person star_cross_person "stars: another person's is 404"
+elif [[ $(jwt_oid "$other_token") == "$(jwt_oid "$person_token")" ]]; then fail star_cross_person "stars: another person's is 404" "the second sign-in is the same person"
+else host star_cross_person "stars: another person's is 404" star_cross_person; fi
 host meter_no_content     "meter stores ids and counts only"     meter_no_content
 host meter_no_egress      "meter: no egress but the kagent gw"   meter_no_egress
 # The namer (namer.yaml): its model route takes only its own ServiceAccount token, and a real

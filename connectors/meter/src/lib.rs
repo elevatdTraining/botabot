@@ -157,13 +157,36 @@ pub struct Summary {
     pub recorded: bool,
 }
 
-/// Per-conversation naming state, kept on the conversation's lead context.
+/// Per-conversation state the app keeps, on the conversation's lead context: naming, and the
+/// person's star. Flags and counts only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Meta {
     /// The person named the conversation: never name it automatically again.
     pub manual_name: bool,
     /// The last turn after which the namer named it (0: never).
     pub named_turns: u8,
+    /// The person starred it: it sits in the sidebar's Starred section, on every device.
+    #[serde(default)]
+    pub starred: bool,
+}
+
+/// A `PUT /conversation-meta/{ctx}` body: the fields it names are set, the rest are kept (so a
+/// naming write never clears a star, and a star never touches naming). Unknown fields are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_name: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_turns: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starred: Option<bool>,
+}
+
+impl From<Meta> for MetaUpdate {
+    fn from(m: Meta) -> MetaUpdate {
+        MetaUpdate { manual_name: Some(m.manual_name), named_turns: Some(m.named_turns), starred: Some(m.starred) }
+    }
 }
 
 /// Whether the namer should (re)name a conversation after `turns_done` finished turns: only after
@@ -189,12 +212,12 @@ mod tests {
     fn should_name_turns_one_and_two_only() {
         let fresh = Meta::default();
         assert!(should_name(&fresh, 1));
-        assert!(should_name(&Meta { manual_name: false, named_turns: 1 }, 2));
-        assert!(!should_name(&Meta { manual_name: false, named_turns: 2 }, 3));
+        assert!(should_name(&Meta { manual_name: false, named_turns: 1, starred: false }, 2));
+        assert!(!should_name(&Meta { manual_name: false, named_turns: 2, starred: false }, 3));
         assert!(!should_name(&fresh, 3));
         assert!(!should_name(&fresh, 0));
-        assert!(!should_name(&Meta { manual_name: false, named_turns: 1 }, 1));
-        assert!(!should_name(&Meta { manual_name: true, named_turns: 0 }, 1));
+        assert!(!should_name(&Meta { manual_name: false, named_turns: 1, starred: false }, 1));
+        assert!(!should_name(&Meta { manual_name: true, named_turns: 0, starred: false }, 1));
     }
 
     #[test]
@@ -244,7 +267,26 @@ mod tests {
 
     #[test]
     fn meta_json_shape_is_stable() {
-        let m = Meta { manual_name: true, named_turns: 2 };
-        assert_eq!(serde_json::to_value(m).unwrap(), serde_json::json!({"manual_name": true, "named_turns": 2}));
+        let m = Meta { manual_name: true, named_turns: 2, starred: true };
+        assert_eq!(
+            serde_json::to_value(m).unwrap(),
+            serde_json::json!({"manual_name": true, "named_turns": 2, "starred": true})
+        );
+    }
+
+    #[test]
+    fn meta_update_takes_any_subset_and_nothing_else() {
+        let u: MetaUpdate = serde_json::from_value(serde_json::json!({"starred": true})).unwrap();
+        assert_eq!(u, MetaUpdate { starred: Some(true), ..MetaUpdate::default() });
+        let u: MetaUpdate = serde_json::from_value(serde_json::json!({"manual_name": true, "named_turns": 2})).unwrap();
+        assert_eq!(u, MetaUpdate { manual_name: Some(true), named_turns: Some(2), starred: None });
+        // A misspelt field is refused rather than silently doing nothing.
+        assert!(serde_json::from_value::<MetaUpdate>(serde_json::json!({"stared": true})).is_err());
+        assert!(serde_json::from_value::<MetaUpdate>(serde_json::json!({"starred": "yes"})).is_err());
+        let full = Meta { manual_name: true, named_turns: 1, starred: false };
+        assert_eq!(
+            MetaUpdate::from(full),
+            MetaUpdate { manual_name: Some(true), named_turns: Some(1), starred: Some(false) }
+        );
     }
 }

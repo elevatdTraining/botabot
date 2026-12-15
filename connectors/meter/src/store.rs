@@ -1,4 +1,5 @@
-//! SQLite storage for usage records, child links, naming state and the windows in which records
+//! SQLite storage for usage records, child links, per-conversation state (naming, the person's
+//! star) and the windows in which records
 //! may have been lost. Attribution happens on read: a child's records roll into its parent from
 //! the moment the link is stored, whichever arrived first.
 //!
@@ -6,7 +7,7 @@
 //! value is checked against an id charset and [`crate::MAX_NAME_LEN`] before it is stored):
 //! - `usage(session, model, input, output, cache_read, cache_write, at, response_id, partial)`
 //! - `children(parent, child, agent)`: one parent per child (the first link wins), no cycles
-//! - `meta(context, manual_name, named_turns)`
+//! - `meta(context, manual_name, named_turns, starred)` (`starred` since schema 2)
 //! - `gaps(at, n)`: `n` records known lost around `at`
 //! - `unlinked(parent)`: a child of `parent` whose link delegate-mcp couldn't report, so its
 //!   usage is missing from `parent`'s total (the summary is `partial`)
@@ -24,12 +25,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    ChildLine, Meta, ModelLine, Prices, Summary, UsageRecord, is_agent_name, is_id, is_model_name, is_response_id,
-    naming_session,
+    ChildLine, Meta, MetaUpdate, ModelLine, Prices, Summary, UsageRecord, is_agent_name, is_id, is_model_name,
+    is_response_id, naming_session,
 };
 
-/// The schema this build writes and reads (SQLite `user_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+/// The schema this build writes and reads (SQLite `user_version`). 2: `meta.starred`.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Each token count is clamped to this at record time (about 1.1e12), so sums over billions of
 /// records can't overflow SQLite's 64-bit integers.
@@ -89,6 +90,16 @@ fn count(v: u64) -> i64 {
     v.min(MAX_COUNT) as i64
 }
 
+/// Brings an older schema (or the version-1 tables `SCHEMA` just created) up to
+/// [`SCHEMA_VERSION`]. Each step checks the table itself, so it is safe to run on any version.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_starred = conn.prepare("SELECT 1 FROM pragma_table_info('meta') WHERE name = 'starred'")?.exists([])?;
+    if !has_starred {
+        conn.execute_batch("ALTER TABLE meta ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
 /// A conversation context: lowercased, and a plain id.
 fn context_id(context: &str) -> Result<String> {
     let c = context.to_lowercase();
@@ -120,6 +131,7 @@ impl Store {
             }
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.execute_batch(SCHEMA)?;
+            migrate(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
         };
@@ -331,29 +343,44 @@ impl Store {
         Ok(Summary { models, children, naming, total_cost_usd, gaps, partial, unpriced, recorded })
     }
 
-    /// The naming state of `context` (default when none is stored).
+    /// The state of `context` (default when none is stored).
     pub fn meta(&self, context: &str) -> Result<Meta> {
         let ctx = context_id(context)?;
-        let m = self
-            .conn()?
-            .query_row("SELECT manual_name, named_turns FROM meta WHERE context = ?1", [ctx], |r| {
-                Ok(Meta { manual_name: r.get(0)?, named_turns: r.get(1)? })
-            })
-            .optional()?;
-        Ok(m.unwrap_or_default())
+        read_meta(&*self.conn()?, &ctx)
     }
 
-    /// Replaces the naming state of `context`.
-    pub fn set_meta(&self, context: &str, m: &Meta) -> Result<()> {
+    /// The state of each of `contexts`, in order (default when none is stored). Fails on any
+    /// context that isn't an id.
+    pub fn metas(&self, contexts: &[String]) -> Result<Vec<(String, Meta)>> {
+        let ids = contexts.iter().map(|c| context_id(c)).collect::<Result<Vec<_>>>()?;
+        let conn = self.conn()?;
+        ids.into_iter().map(|c| Ok((c.clone(), read_meta(&conn, &c)?))).collect()
+    }
+
+    /// Sets the fields `u` names on `context`'s state, keeping the others (defaults for a
+    /// conversation with none stored). One statement, so concurrent writes of different fields
+    /// can't undo each other.
+    pub fn update_meta(&self, context: &str, u: &MetaUpdate) -> Result<()> {
         let ctx = context_id(context)?;
         self.conn()?.execute(
-            "INSERT INTO meta (context, manual_name, named_turns) VALUES (?1, ?2, ?3)
-             ON CONFLICT(context) DO UPDATE SET manual_name = excluded.manual_name,
-                                                named_turns = excluded.named_turns",
-            params![ctx, m.manual_name, m.named_turns],
+            "INSERT INTO meta (context, manual_name, named_turns, starred)
+                 VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 0), COALESCE(?4, 0))
+             ON CONFLICT(context) DO UPDATE SET manual_name = COALESCE(?2, manual_name),
+                                                named_turns = COALESCE(?3, named_turns),
+                                                starred = COALESCE(?4, starred)",
+            params![ctx, u.manual_name, u.named_turns, u.starred],
         )?;
         Ok(())
     }
+}
+
+fn read_meta(conn: &Connection, ctx: &str) -> Result<Meta> {
+    let m = conn
+        .query_row("SELECT manual_name, named_turns, starred FROM meta WHERE context = ?1", [ctx], |r| {
+            Ok(Meta { manual_name: r.get(0)?, named_turns: r.get(1)?, starred: r.get(2)? })
+        })
+        .optional()?;
+    Ok(m.unwrap_or_default())
 }
 
 /// `ctx`'s descendants `(context, agent)` in link order.
@@ -421,7 +448,7 @@ fn merge(lines: Vec<ModelLine>) -> Option<ModelLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Meta, Prices, UsageRecord};
+    use crate::{Meta, MetaUpdate, Prices, UsageRecord};
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -610,12 +637,69 @@ mod tests {
     fn meta_roundtrip() {
         let (_d, s) = store();
         assert_eq!(s.meta("abc").unwrap(), Meta::default());
-        let m = Meta { manual_name: true, named_turns: 2 };
-        s.set_meta("ABC", &m).unwrap();
+        let m = Meta { manual_name: true, named_turns: 2, starred: true };
+        s.update_meta("ABC", &m.into()).unwrap();
         assert_eq!(s.meta("abc").unwrap(), m);
-        let m2 = Meta { manual_name: false, named_turns: 1 };
-        s.set_meta("abc", &m2).unwrap();
+        let m2 = Meta { manual_name: false, named_turns: 1, starred: false };
+        s.update_meta("abc", &m2.into()).unwrap();
         assert_eq!(s.meta("abc").unwrap(), m2);
+    }
+
+    #[test]
+    fn meta_updates_leave_fields_they_omit() {
+        let (_d, s) = store();
+        let star = |on| MetaUpdate { starred: Some(on), ..MetaUpdate::default() };
+        // Starring a conversation meter has no notes on yet.
+        s.update_meta("abc", &star(true)).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { starred: true, ..Meta::default() });
+        // A naming write (no `starred`) keeps the star.
+        s.update_meta("abc", &MetaUpdate { manual_name: Some(true), named_turns: Some(2), starred: None }).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: true });
+        // Unstarring keeps the naming state.
+        s.update_meta("abc", &star(false)).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: false });
+        // An empty update changes nothing.
+        s.update_meta("abc", &MetaUpdate::default()).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: false });
+    }
+
+    #[test]
+    fn metas_reads_several() {
+        let (_d, s) = store();
+        s.update_meta("a", &MetaUpdate { starred: Some(true), ..MetaUpdate::default() }).unwrap();
+        let got = s.metas(&["a".into(), "b".into()]).unwrap();
+        assert_eq!(got, vec![("a".into(), Meta { starred: true, ..Meta::default() }), ("b".into(), Meta::default())]);
+        assert!(s.metas(&["not an id".into()]).is_err());
+    }
+
+    #[test]
+    fn a_version_1_database_is_migrated_unstarred() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meter.db");
+        {
+            // meter 0.1.2's meta table, with a conversation named by hand.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (context TEXT NOT NULL PRIMARY KEY, manual_name INTEGER NOT NULL,
+                                    named_turns INTEGER NOT NULL);
+                 INSERT INTO meta VALUES ('abc', 1, 2);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: false });
+        s.update_meta("abc", &MetaUpdate { starred: Some(true), ..MetaUpdate::default() }).unwrap();
+        assert_eq!(s.meta("abc").unwrap(), Meta { manual_name: true, named_turns: 2, starred: true });
+        drop(s);
+        // Opening it again doesn't migrate twice.
+        let s = Store::open(&path).unwrap();
+        assert!(s.meta("abc").unwrap().starred);
+        drop(s);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 2);
     }
 
     #[test]
@@ -755,7 +839,7 @@ mod tests {
         s.link_child("abc", "def", "kagent/coder").unwrap();
         // Contexts too.
         assert!(s.summary(prose, &prices()).is_err());
-        assert!(s.set_meta(prose, &Meta::default()).is_err());
+        assert!(s.update_meta(prose, &MetaUpdate::default()).is_err());
         assert!(s.meta("naming:abc").is_err());
     }
 

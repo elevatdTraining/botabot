@@ -228,7 +228,7 @@ async fn meta_put_then_get() {
     let r = rig().await;
     let url = format!("{}/conversation-meta/{CTX}", r.public);
     let (status, body) = get(&url, Some(OWNER)).await;
-    assert_eq!((status, body), (200, json!({"manual_name": false, "named_turns": 0})));
+    assert_eq!((status, body), (200, json!({"manual_name": false, "named_turns": 0, "starred": false})));
     let put = reqwest::Client::new()
         .put(&url)
         .header("authorization", OWNER)
@@ -238,8 +238,8 @@ async fn meta_put_then_get() {
         .unwrap();
     assert_eq!(put.status().as_u16(), 204);
     let (status, body) = get(&url, Some(OWNER)).await;
-    assert_eq!((status, body), (200, json!({"manual_name": true, "named_turns": 1})));
-    assert_eq!(r.store.meta(CTX).unwrap(), Meta { manual_name: true, named_turns: 1 });
+    assert_eq!((status, body), (200, json!({"manual_name": true, "named_turns": 1, "starred": false})));
+    assert_eq!(r.store.meta(CTX).unwrap(), Meta { manual_name: true, named_turns: 1, starred: false });
     // A body that isn't a Meta.
     let bad = reqwest::Client::new()
         .put(&url)
@@ -258,7 +258,93 @@ async fn meta_put_then_get() {
         .await
         .unwrap();
     assert_eq!(other.status().as_u16(), 404);
-    assert_eq!(r.store.meta(CTX).unwrap(), Meta { manual_name: true, named_turns: 1 });
+    assert_eq!(r.store.meta(CTX).unwrap(), Meta { manual_name: true, named_turns: 1, starred: false });
+}
+
+async fn put(url: &str, auth: &str, body: Value) -> (u16, Value) {
+    let r = reqwest::Client::new().put(url).header("authorization", auth).json(&body).send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn starred_round_trips_and_naming_writes_keep_it() {
+    let r = rig().await;
+    let url = format!("{}/conversation-meta/{CTX}", r.public);
+    assert_eq!(put(&url, OWNER, json!({"starred": true})).await.0, 204);
+    let (status, body) = get(&url, Some(OWNER)).await;
+    assert_eq!((status, body), (200, json!({"manual_name": false, "named_turns": 0, "starred": true})));
+    // A naming write from an app that doesn't know about stars leaves the star alone.
+    assert_eq!(put(&url, OWNER, json!({"manual_name": true, "named_turns": 2})).await.0, 204);
+    let (_, body) = get(&url, Some(OWNER)).await;
+    assert_eq!(body, json!({"manual_name": true, "named_turns": 2, "starred": true}));
+    // Unstarring leaves the naming state alone.
+    assert_eq!(put(&url, OWNER, json!({"starred": false})).await.0, 204);
+    let (_, body) = get(&url, Some(OWNER)).await;
+    assert_eq!(body, json!({"manual_name": true, "named_turns": 2, "starred": false}));
+    // A misspelt field is a 400, not a silent no-op.
+    assert_eq!(put(&url, OWNER, json!({"stared": true})).await.0, 400);
+}
+
+#[tokio::test]
+async fn starring_what_is_not_yours_is_not_found() {
+    let r = rig().await;
+    let not_found = (404, json!({"error": "not found"}));
+    let random = "01a2dddd-0000-7000-8000-00000000dddd";
+    assert_eq!(
+        put(&format!("{}/conversation-meta/{random}", r.public), OWNER, json!({"starred": true})).await,
+        not_found
+    );
+    let url = format!("{}/conversation-meta/{CTX}", r.public);
+    assert_eq!(put(&url, "Bearer someone-else", json!({"starred": true})).await, not_found);
+    assert_eq!(
+        put(&format!("{}/conversation-meta/not%20an%20id", r.public), OWNER, json!({"starred": true})).await,
+        not_found
+    );
+    assert_eq!(r.store.meta(CTX).unwrap(), Meta::default());
+    assert_eq!(r.store.meta(random).unwrap(), Meta::default());
+}
+
+#[tokio::test]
+async fn several_metas_at_once_only_the_callers() {
+    let r = rig().await;
+    let other = "01a2cccc-0000-7000-8000-000000000003";
+    r.store.update_meta(CTX, &meter::MetaUpdate { starred: Some(true), ..Default::default() }).unwrap();
+    r.store.update_meta(other, &meter::MetaUpdate { starred: Some(true), ..Default::default() }).unwrap();
+    let base = format!("{}/conversation-meta", r.public);
+    // Owned ids (any case) come back; someone else's, unknown ones and non-ids are simply absent,
+    // as if they didn't exist.
+    let ids = format!("{},{CHILD},{other},not%20an%20id,{CTX}", CTX.to_uppercase());
+    let (status, body) = get(&format!("{base}?ids={ids}"), Some(OWNER)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            CTX: {"manual_name": false, "named_turns": 0, "starred": true},
+            CHILD: {"manual_name": false, "named_turns": 0, "starred": false}
+        })
+    );
+    // Commas sent encoded are the same.
+    let (_, encoded) = get(&format!("{base}?ids={CTX}%2C{CHILD}"), Some(OWNER)).await;
+    assert_eq!(encoded, body);
+    // Someone else sees nothing of the owner's.
+    let (status, body) = get(&format!("{base}?ids={CTX},{CHILD}"), Some("Bearer someone-else")).await;
+    assert_eq!((status, body), (200, json!({})));
+    // No ids, no answer to work out.
+    let (status, body) = get(&format!("{base}?ids="), Some(OWNER)).await;
+    assert_eq!((status, body), (200, json!({})));
+    let (status, _) = get(&base, Some(OWNER)).await;
+    assert_eq!(status, 400);
+    // Too many ids at once.
+    let many: Vec<String> =
+        (0..=meter::http::MAX_META_IDS).map(|i| format!("01a2eeee-0000-7000-8000-{i:012}")).collect();
+    let (status, _) = get(&format!("{base}?ids={}", many.join(",")), Some(OWNER)).await;
+    assert_eq!(status, 400);
+    // No token, no kagent call.
+    let calls = r.kagent.seen_auth.lock().unwrap().len();
+    let (status, _) = get(&format!("{base}?ids={CTX}"), None).await;
+    assert_eq!(status, 401);
+    assert_eq!(r.kagent.seen_auth.lock().unwrap().len(), calls);
 }
 
 #[tokio::test]
