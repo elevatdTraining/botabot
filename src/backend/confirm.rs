@@ -31,6 +31,9 @@ pub struct Pending {
     pub full: String,
     /// The broker cut `full` (a held step's call too long to show).
     pub full_cut: bool,
+    /// The broker says this call can only be denied, and why (hidden characters); empty when it
+    /// may be allowed.
+    pub refused: String,
 }
 
 /// Unicode General_Category Cf (format): bidi embeddings, overrides and isolates, zero-width
@@ -42,6 +45,22 @@ fn is_format(c: char) -> bool {
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
         | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
         | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// One line of a call, exactly, but with every character that would be invisible or look like a
+/// space shown by name: a tab as `⟨tab⟩`, control, format and non-space whitespace as `⟨U+XXXX⟩`.
+fn exact(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c == '\t' {
+            out.push_str("⟨tab⟩");
+        } else if c.is_control() || is_format(c) || (c.is_whitespace() && c != ' ') {
+            out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Whitespace and control characters as single spaces, format characters dropped.
@@ -114,21 +133,37 @@ impl Card {
         lines
     }
 
-    /// "Show full": every call in full, numbered on a batch, sanitised like the rest and wrapped at
-    /// WRAP characters. The broker bounds each call (a batch call it can't show whole is refused);
-    /// a held step's call it had to cut ends with FULL_CUT.
+    /// "Show full": every call exactly as it will be sent, numbered on a batch: its line breaks
+    /// start new lines, runs of spaces stay, and tabs, control, format and other odd whitespace
+    /// characters are shown as `⟨tab⟩` or `⟨U+XXXX⟩`, so nothing in it is invisible. Wrapped at WRAP
+    /// characters. The broker bounds each call (a batch call it can't show whole is refused); a
+    /// held step's call it had to cut ends with FULL_CUT, and can't be allowed.
     pub fn full_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (n, e) in self.entries.iter().enumerate() {
-            let text = words(if e.full.is_empty() { &e.summary } else { &e.full });
-            let text = if self.batch.is_some() { format!("{}. {text}", n + 1) } else { text };
-            let chars: Vec<char> = text.chars().collect();
-            out.extend(chars.chunks(WRAP).map(|c| c.iter().collect::<String>()));
+            let raw = if e.full.is_empty() { &e.summary } else { &e.full };
+            let text = if self.batch.is_some() { format!("{}. {raw}", n + 1) } else { raw.clone() };
+            for line in text.split('\n') {
+                let chars: Vec<char> = exact(line).chars().collect();
+                if chars.is_empty() {
+                    out.push(String::new());
+                }
+                out.extend(chars.chunks(WRAP).map(|c| c.iter().collect::<String>()));
+            }
             if e.full_cut {
                 out.push(FULL_CUT.to_owned());
             }
         }
         out
+    }
+
+    /// Why this card can only be denied: the broker said so, or a held call was cut (Allow would
+    /// cover what the person never saw). `None`: it may be allowed.
+    pub fn refused(&self) -> Option<String> {
+        if let Some(e) = self.entries.iter().find(|e| !e.refused.is_empty()) {
+            return Some(e.refused.clone());
+        }
+        self.entries.iter().any(|e| e.full_cut).then(|| TOO_LONG.to_owned())
     }
 
     /// The assistant's request_approval call is waiting on this card.
@@ -193,6 +228,8 @@ pub const MAX_LINES: usize = 10;
 pub const WRAP: usize = 100;
 /// After a call the broker had to cut.
 pub const FULL_CUT: &str = "(the rest of this call is too long to show)";
+/// Why a held call the broker had to cut can only be denied.
+pub const TOO_LONG: &str = "too long to show in full, so it can't be allowed";
 
 /// The message sent to the session after Allow, so the agent goes on.
 pub const CONFIRMED: &str = "Confirmed: go ahead";
@@ -241,6 +278,7 @@ pub fn parse_pending(v: &Value) -> Vec<Pending> {
                 waiting,
                 full: s("full"),
                 full_cut: p.get("full_cut").and_then(Value::as_bool).unwrap_or(false),
+                refused: s("refused"),
             })
         })
         .collect()
@@ -273,6 +311,9 @@ pub fn pending(kagent_url: &str) -> anyhow::Result<Vec<Pending>> {
 /// Allow or deny one card: a held step, or every call of a batch. True when the assistant's
 /// request_approval call was waiting and got the answer (the broker says so for batches).
 pub fn answer(kagent_url: &str, card: &Card, allow: bool) -> anyhow::Result<bool> {
+    if allow && let Some(why) = card.refused() {
+        return Err(anyhow!("{why}"));
+    }
     let url = format!("{}/link/taint/confirm", base_url(kagent_url));
     let body = match &card.batch {
         Some(b) => answer_batch_body(b, allow),
@@ -507,6 +548,47 @@ mod tests {
         assert_eq!(card.full_lines().last().map(String::as_str), Some(FULL_CUT));
         let parsed = parse_pending(&json!([{"id": "c", "session": "a", "tool": "t", "summary": "s", "full": "ff", "full_cut": true}]));
         assert_eq!((parsed[0].full.as_str(), parsed[0].full_cut), ("ff", true));
+    }
+
+    #[test]
+    fn show_full_is_exact_with_visible_escapes() {
+        // Line breaks start new lines, runs of spaces stay, and anything invisible or look-alike
+        // is shown as ⟨U+…⟩: nothing in the call is hidden from the person.
+        let mut p = entry("c1", "a", "");
+        p.full = "title: Fix\nf -> main\n\nkeep   three\tspaces\u{00A0}nbsp\u{200B}zw\u{E0041}tag\u{7}bell".into();
+        let card = Card { batch: None, session: "a".into(), entries: vec![p] };
+        let lines = card.full_lines();
+        assert_eq!(
+            lines,
+            vec![
+                "title: Fix".to_owned(),
+                "f -> main".to_owned(),
+                String::new(),
+                "keep   three⟨tab⟩spaces⟨U+00A0⟩nbsp⟨U+200B⟩zw⟨U+E0041⟩tag⟨U+0007⟩bell".to_owned(),
+            ]
+        );
+        // Long lines still wrap.
+        let mut q = entry("c2", "a", "");
+        q.full = "y".repeat(WRAP * 2 + 1);
+        let card = Card { batch: None, session: "a".into(), entries: vec![q] };
+        assert_eq!(card.full_lines().iter().map(|l| l.chars().count()).collect::<Vec<_>>(), vec![WRAP, WRAP, 1]);
+    }
+
+    #[test]
+    fn a_call_that_cannot_be_allowed_offers_only_deny() {
+        // The broker says why (hidden characters), or the held call was cut: no Allow.
+        let parsed = parse_pending(&json!([
+            {"id": "c1", "session": "a", "tool": "t", "summary": "s", "refused": "it has hidden characters (shown as ⟨U+…⟩), so it can't be allowed"},
+            {"id": "c2", "session": "b", "tool": "t", "summary": "s", "full": "x", "full_cut": true},
+            {"id": "c3", "session": "c", "tool": "t", "summary": "s", "full": "x"},
+        ]));
+        let card = |i: usize| Card { batch: None, session: parsed[i].session.clone(), entries: vec![parsed[i].clone()] };
+        assert_eq!(card(0).refused().as_deref(), Some("it has hidden characters (shown as ⟨U+…⟩), so it can't be allowed"));
+        assert_eq!(card(1).refused().as_deref(), Some("too long to show in full, so it can't be allowed"));
+        assert_eq!(card(2).refused(), None);
+        // And answering Allow is refused before anything is sent.
+        let e = answer("http://127.0.0.1:9", &card(0), true).unwrap_err();
+        assert!(format!("{e:#}").contains("can't be allowed"), "{e:#}");
     }
 
     #[test]

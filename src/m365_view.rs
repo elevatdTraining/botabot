@@ -61,6 +61,30 @@ pub struct Confirmations {
     generation: u64,
 }
 
+impl Confirmations {
+    /// Forgets everything (sign-out, or another person signing in), and starts a new generation.
+    pub(super) fn reset(&mut self) {
+        let generation = self.generation + 1;
+        *self = Confirmations { generation, ..Default::default() };
+    }
+
+    /// An answer to `card`, sent while `generation` was signed in, came back. True: tell the
+    /// session that asked "Confirmed: go ahead". An answer that lands after a sign-out (a new
+    /// generation) changes nothing and nudges nobody: the session is the previous person's.
+    fn settle(&mut self, generation: u64, card: &Card, allow: bool, delivered: bool, running: bool) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let ids: Vec<String> = card.ids().into_iter().map(str::to_owned).collect();
+        self.answered.extend(ids.iter().cloned());
+        self.pending.retain(|q| !ids.contains(&q.id));
+        // Once for the whole batch, after its last card is answered, and not into a turn that's
+        // still running. A request_approval call that was waiting got the answer itself: nothing.
+        let others = confirm::cards(&self.pending).iter().filter(|c| c.session == card.session).count();
+        self.nudges.answered(&card.session, allow, others, running, delivered)
+    }
+}
+
 impl Fleet {
     fn m365_url(&self, cx: &gpui::App) -> String {
         self.form.kagent_url.read(cx).value().trim().to_owned()
@@ -260,8 +284,7 @@ impl Fleet {
 
     /// Forgets confirmations (on sign-out, or when a different person signs in).
     pub(super) fn clear_confirmations(&mut self) {
-        let generation = self.confirm.generation + 1;
-        self.confirm = Confirmations { generation, ..Default::default() };
+        self.confirm.reset();
     }
 
     fn answer_confirmation(&mut self, card: Card, allow: bool, cx: &mut Context<Self>) {
@@ -271,23 +294,22 @@ impl Fleet {
         }
         self.confirm.error = None;
         let url = self.m365_url(cx);
+        let generation = self.confirm.generation;
         cx.spawn(async move |this, cx| {
             let sent = card.clone();
             let result = cx.background_executor().spawn(async move { confirm::answer(&url, &sent, allow) }).await;
             let _ = this.update(cx, |this, cx| {
+                if this.confirm.generation != generation {
+                    // Signed out while it was on its way: nothing here is that person's any more.
+                    return;
+                }
                 this.confirm.answering.remove(&key);
                 match result {
                     Ok(delivered) => {
-                        let ids: Vec<String> = card.ids().into_iter().map(str::to_owned).collect();
-                        this.confirm.answered.extend(ids.iter().cloned());
-                        this.confirm.pending.retain(|q| !ids.contains(&q.id));
-                        // Tell the agent that asked, so it goes on: once for the whole batch, after
-                        // its last card is answered, and not into a turn that's still running. A
-                        // request_approval call that was waiting got the answer itself: nothing.
-                        let others = confirm::cards(&this.confirm.pending).iter().filter(|c| c.session == card.session).count();
+                        // Tell the agent that asked, so it goes on (see Confirmations::settle).
                         let asker = this.session_for_context(&card.session, cx);
                         let running = asker.as_ref().is_some_and(|s| s.read(cx).status == Turn::Working);
-                        if this.confirm.nudges.answered(&card.session, allow, others, running, delivered)
+                        if this.confirm.settle(generation, &card, allow, delivered, running)
                             && let Some(s) = asker
                         {
                             s.update(cx, |s, cx| s.send_auto(CONFIRMED.to_owned(), cx));
@@ -314,6 +336,7 @@ impl Fleet {
         let expanded = self.confirm.expanded.contains(&key);
         let toggle = key.clone();
         let full = expanded.then(|| card.full_lines());
+        let refused = card.refused();
         let (allow, deny) = (card.clone(), card.clone());
         Some(
             div()
@@ -330,6 +353,11 @@ impl Fleet {
                 .text_sm()
                 .child(div().child(card.title()))
                 .children(card.lines().into_iter().map(|l| div().pl_3().text_xs().text_color(theme::text_muted()).child(l)))
+                // The broker won't take an Allow for this one (hidden characters, or too long to
+                // show whole): say why, and offer only Deny.
+                .when_some(refused.clone(), |d, why| {
+                    d.child(div().text_xs().text_color(theme::red()).child(format!("Can't be allowed: {why}. Deny it; the assistant can ask again without that.")))
+                })
                 // Exactly what Allow lets through, every character of it (sanitised, wrapped).
                 .when_some(full, |d, lines| {
                     d.child(
@@ -349,9 +377,11 @@ impl Fleet {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(button(SharedString::from(format!("confirm-allow-{key}")), "Allow", Kind::Primary).on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| this.answer_confirmation(allow.clone(), true, cx),
-                        )))
+                        .when(refused.is_none(), |d| {
+                            d.child(button(SharedString::from(format!("confirm-allow-{key}")), "Allow", Kind::Primary).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.answer_confirmation(allow.clone(), true, cx),
+                            )))
+                        })
                         .child(button(SharedString::from(format!("confirm-deny-{key}")), "Deny", Kind::Danger).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.answer_confirmation(deny.clone(), false, cx),
                         )))
@@ -371,5 +401,36 @@ impl Fleet {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(id: &str, session: &str) -> Card {
+        Card {
+            batch: None,
+            session: session.into(),
+            entries: vec![Pending { id: id.into(), session: session.into(), tool: "t".into(), ..Default::default() }],
+        }
+    }
+
+    #[test]
+    fn an_answer_that_lands_after_sign_out_nudges_nobody() {
+        let mut c = Confirmations::default();
+        let asked = card("c1", "s");
+        c.pending = asked.entries.clone();
+        let before = c.generation;
+        // Signed out (and someone else signed in) while the answer was on its way.
+        c.reset();
+        c.pending = vec![card("c9", "s").entries[0].clone()];
+        assert!(!c.settle(before, &asked, true, false, false), "nudged the previous person's session");
+        assert!(c.answered.is_empty() && c.pending.len() == 1, "touched the new sign-in's state");
+        // For the current sign-in, it settles and nudges as before.
+        let now = c.generation;
+        let mine = card("c9", "s");
+        assert!(c.settle(now, &mine, true, false, false));
+        assert!(c.answered.contains("c9") && c.pending.is_empty());
     }
 }
