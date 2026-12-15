@@ -24,6 +24,11 @@
 //! Child conversations are remembered per (person, caller, parent session, target), in memory and,
 //! with `CHILDREN_STORE=kubernetes`, in ConfigMaps ([`children`]), so a restart continues them.
 //!
+//! Each new child conversation is reported to meter (`POST {METER_URL}/internal/child`, once, when
+//! its id is first known: right after it is made and marked for a tainted parent, else at the first
+//! stream event naming it), so its usage rolls up into the asking conversation. The report runs
+//! beside the ask, with a short timeout: it never holds up, reorders or fails it.
+//!
 //! A second tool, `request_approval` (D2), lets the assistant ask the person up front: it posts
 //! the outbound calls it plans to the broker (`POST /approval`), which holds them as one card in
 //! a session that has read mail (or answers `not_needed`), then waits on the answer
@@ -35,8 +40,8 @@
 //! answer says it needed input, with its question and choices as plain text ([`needs_input_text`],
 //! then [`scrub`]), so the asking agent can put it to the person.
 //!
-//! Logs name the caller, target, session id, context id, outcome and lengths; never the token,
-//! the task, the answer, or a planned call's arguments.
+//! Logs name the caller, target, session id, context id, outcome and lengths; never a token
+//! (the person's or meter's), the task, the answer, or a planned call's arguments.
 
 pub mod children;
 pub mod mcp;
@@ -90,6 +95,8 @@ const CHOICE_CHARS: usize = 120;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one of kagent's session tools (create, get, delete) may take.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one child-link report to meter may take (it runs beside the ask, never in its way).
+const METER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Unicode format characters (General_Category Cf): invisible, so text could read as something it
 /// isn't. The app's confirmation cards drop the same set (src/backend/confirm.rs).
@@ -286,6 +293,26 @@ pub struct Config {
     /// mail (`ANSWER_LIMITS`); every other target, and all of them after mail, get
     /// [`Limits::STRICT`].
     pub limits: BTreeMap<String, Limits>,
+    /// Where new child conversations are reported (`METER_URL`, `METER_CHILD_TOKEN`); `None`: not
+    /// reported.
+    pub meter: Option<Meter>,
+}
+
+/// meter's internal API: `POST {url}/internal/child` with `Authorization: Bearer {child_token}`.
+#[derive(Clone, Debug)]
+pub struct Meter {
+    /// Base URL, no trailing slash (`http://meter.meter.svc:9102`).
+    pub url: String,
+    pub child_token: Secret,
+}
+
+/// `http(s)://host[:port][/path]`, no query; without a trailing slash.
+fn checked_url(k: &str, v: &str) -> anyhow::Result<String> {
+    let u = reqwest::Url::parse(v).with_context(|| k.to_string())?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() || u.query().is_some() {
+        bail!("{k} must be http(s)://host[:port][/path]");
+    }
+    Ok(v.trim_end_matches('/').to_string())
 }
 
 impl Config {
@@ -343,18 +370,12 @@ impl Config {
     /// From `DELEGATE_TARGETS`, `TAINTING_TARGETS` (default `kagent/mail`), `ANSWER_LIMITS` (default
     /// none), `KAGENT_URL`,
     /// `BROKER_TAINT_URL`, `DELEGATE_TIMEOUT_SECS` (default 300), `APPROVAL_FROM` (default
-    /// `kagent/assistant`) and `APPROVAL_WAIT_SECS` (default 120, at most 120).
+    /// `kagent/assistant`) and `APPROVAL_WAIT_SECS` (default 120, at most 120); `METER_URL` and
+    /// `METER_CHILD_TOKEN` ([`Config::meter_from`]).
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let required = |k: &str| var(k).ok_or_else(|| anyhow!("{k} is not set"));
-        let url = |k: &str| -> anyhow::Result<String> {
-            let v = required(k)?;
-            let u = reqwest::Url::parse(&v).with_context(|| k.to_string())?;
-            if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() || u.query().is_some() {
-                bail!("{k} must be http(s)://host[:port][/path]");
-            }
-            Ok(v.trim_end_matches('/').to_string())
-        };
+        let url = |k: &str| -> anyhow::Result<String> { checked_url(k, &required(k)?) };
         let tainting = var("TAINTING_TARGETS").unwrap_or_else(|| DEFAULT_TAINTING.into());
         let tainting =
             tainting.split(',').map(str::trim).filter(|t| !t.is_empty()).map(agent_ref).collect::<Result<_, _>>()?;
@@ -388,7 +409,20 @@ impl Config {
             approval_from,
             approval_wait: Duration::from_secs(approval_wait),
             limits: Config::parse_limits(&var("ANSWER_LIMITS").unwrap_or_default()).context("ANSWER_LIMITS")?,
+            meter: Config::meter_from(var("METER_URL"), std::env::var("METER_CHILD_TOKEN").ok())?,
         })
+    }
+
+    /// Child-link reporting from `METER_URL` and `METER_CHILD_TOKEN`: off (`None`) without a URL;
+    /// a URL needs a non-blank token (the error names the variable, never the value).
+    pub fn meter_from(url: Option<String>, token: Option<String>) -> anyhow::Result<Option<Meter>> {
+        let Some(url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else { return Ok(None) };
+        let url = checked_url("METER_URL", &url)?;
+        let child_token = Secret::new(token.unwrap_or_default());
+        if child_token.is_empty() {
+            bail!("METER_URL is set but METER_CHILD_TOKEN is not");
+        }
+        Ok(Some(Meter { url, child_token }))
     }
 }
 
@@ -1022,7 +1056,7 @@ impl Delegate {
         let started = Instant::now();
         let mut known = self.known(&key).await;
         let mut context = self.child_context(c, &key, &mut known, parent_tainted).await?;
-        let mut turn = self.turn(target, &c.token, &args.task, context.clone()).await;
+        let mut turn = self.turn(c, target, &args.task, context.clone()).await;
         // kagent refused the remembered child context before the turn started (it may have been
         // deleted): forget it and try once in a new context (made and marked first, as above).
         if known.is_some() && !turn.progressed && matches!(turn.end, TurnEnd::Broken(_)) {
@@ -1035,7 +1069,7 @@ impl Delegate {
             self.remember(&key, None).await;
             known = None;
             context = self.child_context(c, &key, &mut known, parent_tainted).await?;
-            turn = self.turn(target, &c.token, &args.task, context.clone()).await;
+            turn = self.turn(c, target, &args.task, context.clone()).await;
         }
         let context_id = turn.context_id.clone();
         let log_end = |outcome: &str, answer_chars: usize| {
@@ -1174,7 +1208,50 @@ impl Delegate {
             self.delete_child(&c.token, &ctx).await;
             return Err(unmarked(None));
         }
+        // Its id is known before anything runs in it: report it now (off the request path).
+        self.report_child(c, &ctx, target);
         Ok(Some(ctx))
+    }
+
+    /// Tells meter that `child` (a conversation with `agent`) was started by the caller's session,
+    /// so its usage rolls up there: `POST {METER_URL}/internal/child`, with meter's token and the
+    /// person's own `Authorization` (`x-person-authorization`; meter checks with kagent that both
+    /// conversations are theirs). Runs on its own task, at most [`METER_TIMEOUT`], and only logs
+    /// how it went (ids only): it never holds up, reorders or fails the ask. No retry: meter
+    /// attributes a missing link's usage to the parent's own total, and a link is idempotent.
+    fn report_child(&self, c: &Caller, child: &str, agent: &str) {
+        let Some(meter) = self.config.meter.clone() else { return };
+        let ids = format!("parent={} child={} agent={}", log_field(&c.session), log_field(child), log_field(agent));
+        let (Some(auth), Some(person)) =
+            (meter.child_token.header_value(Some("Bearer")), c.token.header_value(Some("Bearer")))
+        else {
+            log::warn!("meter child-link failed {ids} why=token-not-a-header-value");
+            return;
+        };
+        let req = self
+            .client
+            .post(format!("{}/internal/child", meter.url))
+            .timeout(METER_TIMEOUT)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header("x-person-authorization", person)
+            .json(&json!({"parent": c.session, "child": child, "agent": agent}));
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let sent = req.send().await;
+            let status =
+                sent.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
+            log::info!(
+                "upstream connector=delegate-mcp method=POST path=/internal/child status={status} latency_ms={}",
+                started.elapsed().as_millis()
+            );
+            match sent.map(|r| r.status()) {
+                Ok(s) if s.is_success() => log::info!("meter child-link {ids}"),
+                // Not the person's (403), or would make a loop (409): the link is wrong, not missing.
+                // Bad request (400) or meter's token refused (401): a retry would fail the same way.
+                Ok(s) => log::warn!("meter child-link failed {ids} status={}", s.as_u16()),
+                Err(_) => log::warn!("meter child-link failed {ids} status=unreachable"),
+            }
+        });
     }
 
     /// One of kagent's MCP tools (`{kagent_url}/mcp`, stateless), with the person's token: its
@@ -1262,7 +1339,8 @@ impl Delegate {
 
     /// Sends `task` to `target` (in `context`, if given) and reads its stream to a final state or
     /// the timeout.
-    async fn turn(&self, target: &str, token: &Secret, task: &str, context: Option<String>) -> TurnOutcome {
+    /// A new child (no `context`) is reported to meter as soon as the stream names it.
+    async fn turn(&self, c: &Caller, target: &str, task: &str, context: Option<String>) -> TurnOutcome {
         let mut message =
             json!({"role": "ROLE_USER", "messageId": uuid::Uuid::new_v4().to_string(), "parts": [{"text": task}]});
         if let Some(ctx) = &context {
@@ -1271,7 +1349,7 @@ impl Delegate {
         let body = json!({"jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": "SendStreamingMessage",
             "params": {"message": message}});
         let mut turn = Turn { context_id: context, ..Turn::default() };
-        let read = tokio::time::timeout(self.config.timeout, self.stream(target, token, &body, &mut turn)).await;
+        let read = tokio::time::timeout(self.config.timeout, self.stream(c, target, &body, &mut turn)).await;
         let end = match read {
             Ok(r) => turn.end(r, false),
             Err(_) => turn.end(Ok(()), true),
@@ -1279,9 +1357,17 @@ impl Delegate {
         TurnOutcome { end, context_id: turn.context_id, progressed: turn.events > 0 }
     }
 
-    async fn stream(&self, target: &str, token: &Secret, body: &Value, turn: &mut Turn) -> Result<(), String> {
+    async fn stream(&self, c: &Caller, target: &str, body: &Value, turn: &mut Turn) -> Result<(), String> {
         let url = format!("{}/agents/{target}", self.config.kagent_url);
-        let auth = token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
+        // A child started by this send (none given) is reported once, at the first event naming it.
+        let mut reported = turn.context_id.is_some();
+        let mut on_event = |turn: &Turn| {
+            if !reported && let Some(ctx) = &turn.context_id {
+                reported = true;
+                self.report_child(c, ctx, target);
+            }
+        };
+        let auth = c.token.header_value(Some("Bearer")).ok_or("the person's token is not a valid header value")?;
         let started = Instant::now();
         let sent = self
             .client
@@ -1329,6 +1415,7 @@ impl Delegate {
                     data.push_str(rest.trim_start());
                 } else if line.is_empty() && !data.is_empty() {
                     Self::event(turn, &std::mem::take(&mut data))?;
+                    on_event(turn);
                     // kagent may keep the stream open after the final state: stop here.
                     if turn.finished() {
                         return Ok(());
@@ -1343,9 +1430,11 @@ impl Delegate {
             }
             if !data.is_empty() {
                 Self::event(turn, &data)?;
+                on_event(turn);
             }
         } else {
             Self::event(turn, &String::from_utf8_lossy(&buf))?;
+            on_event(turn);
         }
         Ok(())
     }

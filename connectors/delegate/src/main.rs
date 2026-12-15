@@ -6,8 +6,10 @@
 //! Config: `DELEGATE_TARGETS` (`caller=target[,target];...`), `TAINTING_TARGETS` (default
 //! `kagent/mail`), `KAGENT_URL`, `BROKER_TAINT_URL`, `DELEGATE_TIMEOUT_SECS` (default 300), `APPROVAL_FROM`
 //! (default `kagent/assistant`), `APPROVAL_WAIT_SECS` (default 120), `ANSWER_LIMITS`
-//! (`target=chars[,keep-links];...`, default none: every answer strict), and `CHILDREN_STORE`
-//! (`kubernetes`: keep child conversations in ConfigMaps of the pod's namespace; unset: memory).
+//! (`target=chars[,keep-links];...`, default none: every answer strict), `CHILDREN_STORE`
+//! (`kubernetes`: keep child conversations in ConfigMaps of the pod's namespace; unset: memory),
+//! and `METER_URL` with `METER_CHILD_TOKEN` (meter's internal API, where each new child
+//! conversation is reported; unset `METER_URL`: not reported).
 
 use delegate_mcp::mcp::DelegateServer;
 use delegate_mcp::{Config, Delegate};
@@ -26,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         config.approval_from,
         config.approval_wait.as_secs()
     );
+    match &config.meter {
+        Some(m) => log::info!("delegate-mcp: new child conversations reported to {}", m.url),
+        None => log::info!("delegate-mcp: METER_URL not set: child conversations aren't reported to meter"),
+    }
     let mut delegate = Delegate::new(config)?;
     if std::env::var("CHILDREN_STORE").is_ok_and(|v| v.trim() == "kubernetes") {
         delegate = delegate.with_store(delegate_mcp::children::KubeChildren::in_cluster()?);

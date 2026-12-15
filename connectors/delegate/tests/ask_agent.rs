@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use connector_core::mcp::router;
 use delegate_mcp::mcp::DelegateServer;
-use delegate_mcp::{Config, Delegate, NOTE};
+use delegate_mcp::{Config, Delegate, Meter, NOTE};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -277,11 +277,47 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
     (format!("http://{addr}"), broker)
 }
 
+/// The fake meter's internal API: `POST /internal/child` records (Authorization,
+/// x-person-authorization, body) and answers `status`; with `hang`, it never answers.
+#[derive(Clone)]
+struct FakeMeter {
+    seen: Arc<Mutex<Vec<(String, String, Value)>>>,
+    status: Arc<Mutex<StatusCode>>,
+    hang: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const METER_TOKEN: &str = "meter-child-secret";
+
+async fn fake_meter() -> (String, FakeMeter) {
+    let meter =
+        FakeMeter { seen: Arc::default(), status: Arc::new(Mutex::new(StatusCode::NO_CONTENT)), hang: Arc::default() };
+    async fn handle(State(m): State<FakeMeter>, req: Request) -> Response {
+        let (path, auth, person) = {
+            let header = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            (req.uri().path().to_string(), header("authorization"), header("x-person-authorization"))
+        };
+        let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(path, "/internal/child");
+        m.seen.lock().unwrap().push((auth, person, serde_json::from_slice(&bytes).unwrap_or(Value::Null)));
+        if m.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        let status = *m.status.lock().unwrap();
+        status.into_response()
+    }
+    let app = axum::Router::new().fallback(handle).with_state(meter.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), meter)
+}
+
 struct Env {
     url: String,
     kagent: Kagent,
     broker: Broker,
     config: Config,
+    meter: FakeMeter,
 }
 
 impl Env {
@@ -301,6 +337,7 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
     let (broker_url, broker) = fake_broker(broker_status).await;
     let kagent = Kagent { tainted: broker.tainted.clone(), ..Kagent::default() };
     let kagent_url = fake_kagent(kagent.clone()).await;
+    let (meter_url, meter) = fake_meter().await;
     let config = Config {
         targets: Config::parse_targets(
             "kagent/assistant=kagent/mail,kagent/coder;kagent/probe=kagent/mail,kagent/coder",
@@ -313,16 +350,17 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
         approval_from: BTreeSet::from(["kagent/assistant".to_string()]),
         approval_wait: Duration::from_secs(120),
         limits: Config::parse_limits("kagent/coder=12000,keep-links").unwrap(),
+        meter: Config::meter_from(Some(meter_url), Some(METER_TOKEN.into())).unwrap(),
     };
-    serve(Delegate::new(config.clone()).unwrap(), config, kagent, broker).await
+    serve(Delegate::new(config.clone()).unwrap(), config, kagent, broker, meter).await
 }
 
-async fn serve(delegate: Delegate, config: Config, kagent: Kagent, broker: Broker) -> Env {
+async fn serve(delegate: Delegate, config: Config, kagent: Kagent, broker: Broker, meter: FakeMeter) -> Env {
     let app = router(DelegateServer::new(delegate), CancellationToken::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Env { url: format!("http://{addr}/mcp"), kagent, broker, config }
+    Env { url: format!("http://{addr}/mcp"), kagent, broker, config, meter }
 }
 
 async fn env() -> Env {
@@ -1106,6 +1144,7 @@ async fn child_conversation_survives_a_restart() {
         e.config.clone(),
         e.kagent.clone(),
         e.broker.clone(),
+        e.meter.clone(),
     )
     .await;
     e.script(&[Reply::Complete("ctx-c", "made it"), Reply::Complete("ctx-unused", "again")]);
@@ -1123,6 +1162,7 @@ async fn child_conversation_survives_a_restart() {
         e.config.clone(),
         e.kagent.clone(),
         e.broker.clone(),
+        e.meter.clone(),
     )
     .await;
     let v = ask(&second.url, ASSISTANT, "kagent/coder", "again").await;
@@ -1172,7 +1212,7 @@ async fn children_store_errors_fail_open() {
     let d = Delegate::new(e.config.clone())
         .unwrap()
         .with_store(KubeChildren::new(&api, "delegate", &token_file(), None).unwrap());
-    let env2 = serve(d, e.config.clone(), e.kagent.clone(), e.broker.clone()).await;
+    let env2 = serve(d, e.config.clone(), e.kagent.clone(), e.broker.clone(), e.meter.clone()).await;
     e.script(&[Reply::Complete("ctx-c", "fine")]);
     assert_eq!(ask(&env2.url, ASSISTANT, "kagent/coder", "write").await["answer"], "fine");
     assert!(log_lines().iter().any(|l| l.contains("children store")));
@@ -1187,4 +1227,153 @@ fn config_parses_limits() {
     for bad in ["kagent/coder", "kagent/coder=0", "kagent/coder=40000", "kagent/coder=10,links", "x=10"] {
         assert!(Config::parse_limits(bad).is_err(), "{bad:?}");
     }
+}
+
+// --- Child links reported to meter ---
+
+impl Env {
+    fn links(&self) -> Vec<Value> {
+        self.meter.seen.lock().unwrap().iter().map(|(_, _, b)| b.clone()).collect()
+    }
+    /// Waits (at most 5 s) for `n` reports, then a little longer to see that no more come.
+    async fn wait_links(&self, n: usize) -> Vec<Value> {
+        for _ in 0..100 {
+            if self.links().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.links()
+    }
+}
+
+fn link(parent: &str, child: &str, agent: &str) -> Value {
+    json!({"parent": parent, "child": child, "agent": agent})
+}
+
+/// Each new child is reported once, as the person, with meter's token; a reused child isn't.
+#[tokio::test]
+async fn reports_new_child() {
+    let e = env().await;
+    // Untainted: kagent names the child in the stream.
+    e.script(&[Reply::Complete("ctx-r1", "one"), Reply::Complete("ctx-unused", "two")]);
+    ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
+    assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-r1", "kagent/mail")]);
+    let (auth, person, _) = e.meter.seen.lock().unwrap()[0].clone();
+    assert_eq!(auth, format!("Bearer {METER_TOKEN}"));
+    assert_eq!(person, "Bearer tok-person-secret", "the person's own Authorization, as sent to kagent");
+    ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
+    assert_eq!(e.wait_links(2).await.len(), 1, "a reused child isn't reported again");
+    // Tainted parent: the coder's child is made up front and reported, once.
+    e.script(&[Reply::Long("ctx-unused", long_answer()), Reply::Complete("ctx-unused", "again")]);
+    ask(&e.url, ASSISTANT, "kagent/coder", "write it").await;
+    assert_eq!(e.wait_links(2).await[1], link("sess-1", "made-1", "kagent/coder"));
+    ask(&e.url, ASSISTANT, "kagent/coder", "again").await;
+    assert_eq!(e.wait_links(3).await.len(), 2, "the remembered coder child isn't reported again");
+    // A stale child: the fresh one is reported.
+    let other = Who { session: Some("sess-r2"), ..ASSISTANT };
+    e.script(&[Reply::Complete("ctx-r2", "one"), Reply::NotFound, Reply::Complete("ctx-r3", "two")]);
+    ask(&e.url, other, "kagent/coder", "one").await;
+    ask(&e.url, other, "kagent/coder", "two").await;
+    let links = e.wait_links(4).await;
+    assert_eq!(links[2..], [link("sess-r2", "ctx-r2", "kagent/coder"), link("sess-r2", "ctx-r3", "kagent/coder")]);
+}
+
+/// An untainted child is reported when its id first shows in the stream, while its turn runs.
+#[tokio::test]
+async fn reports_untainted_child_mid_turn() {
+    let e = env_with(StatusCode::NO_CONTENT, Duration::from_secs(30)).await;
+    e.script(&[Reply::Hang("ctx-mid")]);
+    let url = e.url.clone();
+    let pending = tokio::spawn(async move { ask(&url, ASSISTANT, "kagent/coder", "slow").await });
+    assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-mid", "kagent/coder")]);
+    assert!(!pending.is_finished(), "reported before the turn ended");
+    pending.abort();
+}
+
+/// meter refusing, hanging or gone never fails or holds up an ask.
+#[tokio::test]
+async fn meter_down_does_not_fail_ask() {
+    for status in [
+        StatusCode::FORBIDDEN,
+        StatusCode::CONFLICT,
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let e = env().await;
+        *e.meter.status.lock().unwrap() = status;
+        e.script(&[Reply::Complete("ctx-refused", "fine")]);
+        assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
+        assert_eq!(e.wait_links(1).await.len(), 1, "no retry after {status}");
+    }
+    assert!(log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-refused")));
+    // meter never answers: the ask doesn't wait on it.
+    let e = env().await;
+    e.meter.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.taint_session("sess-1");
+    e.script(&[Reply::Complete("ctx-unused", "fine")]);
+    let started = std::time::Instant::now();
+    assert_eq!(ask(&e.url, ASSISTANT, "kagent/coder", "hi").await["answer"], "fine");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(e.seen()[0].tainted, "still made, marked, then sent");
+    // meter unreachable.
+    let mut config = e.config.clone();
+    config.meter = Config::meter_from(Some("http://127.0.0.1:1".into()), Some(METER_TOKEN.into())).unwrap();
+    let down =
+        serve(Delegate::new(config.clone()).unwrap(), config, e.kagent.clone(), e.broker.clone(), e.meter.clone())
+            .await;
+    e.script(&[Reply::Complete("ctx-down", "fine")]);
+    let who = Who { session: Some("sess-down"), ..ASSISTANT };
+    assert_eq!(ask(&down.url, who, "kagent/mail", "hi").await["answer"], "fine");
+    for _ in 0..60 {
+        if log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-down")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-down")));
+    // No meter configured: nothing reported, asks work.
+    let e = env().await;
+    let mut config = e.config.clone();
+    config.meter = None;
+    let off =
+        serve(Delegate::new(config.clone()).unwrap(), config, e.kagent.clone(), e.broker.clone(), e.meter.clone())
+            .await;
+    e.script(&[Reply::Complete("ctx-off", "fine")]);
+    assert_eq!(ask(&off.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
+    assert!(e.wait_links(1).await.is_empty());
+}
+
+/// Neither meter's token nor the person's reaches the log, whatever meter answers.
+#[tokio::test]
+async fn token_never_logged() {
+    for status in [StatusCode::NO_CONTENT, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let e = env().await;
+        *e.meter.status.lock().unwrap() = status;
+        e.script(&[Reply::Complete("ctx-tok", "fine")]);
+        ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
+        e.wait_links(1).await;
+    }
+    let lines = log_lines();
+    assert!(lines.iter().any(|l| l.contains("/internal/child") || l.contains("meter child-link")), "{lines:?}");
+    for marker in [METER_TOKEN, "tok-person-secret"] {
+        let leaked: Vec<&String> = lines.iter().filter(|l| l.contains(marker)).collect();
+        assert!(leaked.is_empty(), "{marker} reached the log: {leaked:?}");
+    }
+}
+
+#[test]
+fn config_meter() {
+    assert!(Config::meter_from(None, None).unwrap().is_none(), "off when METER_URL is unset");
+    assert!(Config::meter_from(None, Some("t".into())).unwrap().is_none());
+    let m: Meter =
+        Config::meter_from(Some("http://meter.meter:9102/".into()), Some(" tok-meter-x \n".into())).unwrap().unwrap();
+    assert_eq!(m.url, "http://meter.meter:9102");
+    assert_eq!(m.child_token.expose_secret(), "tok-meter-x");
+    assert!(!format!("{m:?}").contains("tok-meter-x"), "{m:?}");
+    assert!(Config::meter_from(Some("http://meter.meter:9102".into()), None).is_err(), "a URL needs the token");
+    assert!(Config::meter_from(Some("ftp://meter".into()), Some("t".into())).is_err());
+    assert!(Config::meter_from(Some("http://m?x=1".into()), Some("t".into())).is_err());
 }
