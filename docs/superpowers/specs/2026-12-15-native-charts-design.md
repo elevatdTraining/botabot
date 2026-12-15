@@ -44,3 +44,17 @@ Caps: ≤8 series, ≤2,000 points in total, every number finite, dates ISO `YYY
 ## Left to the builder
 
 Colours (theme palette, readable in light and dark), axis tick density, date formatting, exact tooltip layout, chart height (≈240–320 px), whether the tool lives in charts-mcp or as a module of an existing server if that's clearly simpler (it must still have no egress).
+
+## Addendum (2026-12-15): chart references from the coder
+
+**Intent.** Delegated answers are text, capped at 6,000 characters in tainted conversations and passed through the models. Large chart data shouldn't travel that way. kagent already stores every tool call with its full arguments in the conversation's history (owner-only, Postgres), so a chart the coder made can be referenced instead of copied (the person chose this).
+
+**Design.**
+- The coder gets `show_chart` (allow-list and CHARTS_FROM gain kagent/coder; no new origin, the coder already reaches the tools gateway). Its instructions: when asked for a chart or chart data, call `show_chart` itself with the full data and say in its answer that it made a chart.
+- delegate-mcp, after a child's turn, reads that turn's `show_chart` calls from the child's stored task (artifact parts, `function_call`, name suffix `show_chart`) and appends one structured line per chart to its answer: `chart: {"conversation":"<child ctx>","call":"<call id>"}`. The ids come from kagent, never from the model. At most 8 per answer.
+- `show_chart` accepts either a full chart or `{"ref":{"conversation":…,"call":…}}`; the server validates the ref's shape only (ids ≤64, `[A-Za-z0-9_-]`).
+- The assistant calls `show_chart` with the ref (instructions: when a delegated answer carries `chart:` lines, show each with its ref, don't retype the numbers).
+- The app resolves a ref only when the conversation is one of this conversation's own children (meter's child links, or the read-only child views it already knows), loads it with the person's own token, finds the call by id with the `show_chart` suffix, validates it with chart_spec and draws it. Anything else: "This chart couldn't be loaded". Cached per (conversation, call).
+- Tool description adds: x values are drawn evenly spaced; series in one line/area chart should share x values (only shared ones are drawn).
+
+**Isolation.** No agent gains an origin. The "another agent is refused" check must still prove a broker refusal for an agent not on CHARTS_FROM without widening anyone. A ref to someone else's conversation, or a non-child, never draws.

@@ -68,3 +68,12 @@
 **Files:** `README.md` (features), `docs/wiki/Architecture.md` (+charts-mcp; regenerate PDF as before, /Title "Architecture"), `connectors/charts/README.md`.
 
 - [ ] Update; commit.
+
+### Task 2b: Chart references from the coder
+
+**Files:** `connectors/chart-spec` (ref variant + id validation), `connectors/charts` (tool accepts ref; description per spec addendum), `connectors/delegate` (append `chart:` lines from the child's stored show_chart calls), `lab/cluster/coder.yaml` + coder harness allow-list + `charts.yaml` CHARTS_FROM, `lab/cluster/assistant.yaml` instructions, `src/chart_view.rs` + `src/backend/kagent.rs` (resolve refs), `lab/isolation.sh`, `docs/wiki/Isolation.md`.
+
+- [ ] Tests first: ref shape validation; delegate-mcp extracts only this turn's show_chart calls (name suffix, function_call part), caps 8, ids from kagent; app resolves a child ref, refuses a non-child or unknown call ("This chart couldn't be loaded"), validates resolved args.
+- [ ] Bump images (charts-mcp 0.2.0, delegate-mcp 0.8.0, harness digests as needed); build on the VM from `git archive HEAD`; `kubectl diff` first.
+- [ ] Isolation: `coder_chart_ref` (live: ask the assistant to have the coder chart 6 tickers over a year rebased to 100; the assistant's show_chart carries a ref; the ref resolves to a valid chart in the coder's history); refusal check still a broker 403 for a non-listed agent with no widened origins; existing checks pass.
+- [ ] `MAIL_REQUIRE_LINK=1 lab/isolation.sh` passes; commit.
