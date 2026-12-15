@@ -31,7 +31,7 @@ pub fn should_name(meta: &Meta, turns_done: u32) -> bool {
 
 /// A name nobody chose: the new-conversation placeholder, the form's `session-N`, kagent's
 /// `Session <id>`, a word like "new" or "test", or the conversation's agents' names (`assistant`,
-/// `assistant + coder`, or as the app shows them, `Assistant + Coder`). "Name these for me"
+/// `assistant + forge`, or as the app shows them, `Assistant + Forge`). "Name these for me"
 /// offers to replace these.
 pub fn is_placeholder(name: &str, agents: &[String]) -> bool {
     let n = name.trim().to_lowercase();
@@ -374,8 +374,8 @@ pub(crate) mod tests {
 
     #[test]
     fn placeholder_names_detected() {
-        let agents = msgs(&["kagent/assistant", "kagent/coder"]);
-        for name in ["New conversation", "new", "tester", "Test", "session-3", "Session 1a2b3c4d", "assistant", "coder", "assistant + coder", "kagent/assistant", "  "] {
+        let agents = msgs(&["kagent/assistant", "kagent/forge"]);
+        for name in ["New conversation", "new", "tester", "Test", "session-3", "Session 1a2b3c4d", "assistant", "forge", "assistant + forge", "kagent/assistant", "  "] {
             assert!(is_placeholder(name, &agents), "{name:?} is a placeholder");
         }
         for name in ["Trip to Lisbon", "botabot", "foo", "assistant + mail", "session-x", "New conversation about taxes"] {
@@ -384,12 +384,12 @@ pub(crate) mod tests {
         assert!(!is_placeholder("botabot", &[]));
     }
 
-    /// Titles the app makes from agents' human names ("Assistant + Coder", "K8s helper") are
+    /// Titles the app makes from agents' human names ("Assistant + Forge", "K8s helper") are
     /// placeholders too, like the raw ones.
     #[test]
     fn human_agent_titles_are_placeholders() {
-        let agents = msgs(&["kagent/assistant", "kagent/coder"]);
-        assert!(is_placeholder("Assistant + Coder", &agents));
+        let agents = msgs(&["kagent/assistant", "kagent/forge"]);
+        assert!(is_placeholder("Assistant + Forge", &agents));
         assert!(is_placeholder("K8s helper", &msgs(&["kagent/k8s-helper"])));
         assert!(is_placeholder("Delegate probe + Assistant", &msgs(&["kagent/delegate-probe", "kagent/assistant"])));
         assert!(!is_placeholder("K8s helper notes", &msgs(&["kagent/k8s-helper"])));

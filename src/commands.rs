@@ -4,7 +4,7 @@
 //! or replaces commands per agent:
 //!
 //! ```json
-//! { "kagent/coder": [ { "name": "review", "usage": "<pr url>",
+//! { "kagent/forge": [ { "name": "review", "usage": "<pr url>",
 //!     "description": "Review a pull request",
 //!     "prompt": "Review {args}: correctness first, then tests." } ] }
 //! ```
@@ -50,7 +50,7 @@ pub fn for_agent(agent: &str) -> Vec<Command> {
 
 fn defaults(agent: &str) -> Vec<Command> {
     match agent.rsplit('/').next().unwrap_or(agent) {
-        "coder" => vec![
+        "forge" => vec![
             Command::new(
                 "clone",
                 "<org>/<repo>",
@@ -147,7 +147,7 @@ pub struct Hint {
 /// `available` agents:
 /// - `@`, `@co`: agents to talk to; ones not in the conversation yet are added when picked.
 /// - `/add `, `/add k8`: agents to bring in.
-/// - `/`, `/cl`, `@coder /`: commands.
+/// - `/`, `/cl`, `@forge /`: commands.
 pub fn hints(line: &str, members: &[String], available: &[String]) -> Vec<Hint> {
     let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
     let line = line.trim_start();
@@ -236,9 +236,9 @@ mod tests {
 
     #[test]
     fn parses_mentions_and_commands() {
-        let m = vec!["kagent/coder".to_owned(), "kagent/k8s-helper".to_owned()];
+        let m = vec!["kagent/forge".to_owned(), "kagent/k8s-helper".to_owned()];
         assert_eq!(parse("hello", &m, 1), Parsed::Send { to: None, text: "hello".into() });
-        assert_eq!(parse("@coder fix it", &m, 1), Parsed::Send { to: Some(0), text: "fix it".into() });
+        assert_eq!(parse("@forge fix it", &m, 1), Parsed::Send { to: Some(0), text: "fix it".into() });
         assert_eq!(parse("@nobody hi", &m, 0), Parsed::Send { to: None, text: "@nobody hi".into() });
         // A command goes to the member that has it, even if another is current.
         match parse("/clone elevatdTraining/adaptabot", &m, 1) {
@@ -247,21 +247,21 @@ mod tests {
         }
         assert_eq!(parse("/add kagent/k8s-helper", &m, 0), Parsed::Add("kagent/k8s-helper".into()));
         assert_eq!(parse("/nope", &m, 0), Parsed::Unknown("nope".into()));
-        assert_eq!(parse("@coder /schedule check CI", &m, 1), Parsed::Schedule { to: Some(0), prompt: "check CI".into() });
+        assert_eq!(parse("@forge /schedule check CI", &m, 1), Parsed::Schedule { to: Some(0), prompt: "check CI".into() });
         let none: [String; 0] = [];
         let h = hints("/", &m, &none);
-        assert!(h.iter().any(|h| h.usage == "/clone <org>/<repo>" && h.agent.as_deref() == Some("coder")));
+        assert!(h.iter().any(|h| h.usage == "/clone <org>/<repo>" && h.agent.as_deref() == Some("forge")));
         assert!(h.iter().any(|h| h.usage.starts_with("/kubectx")));
-        assert_eq!(hints("@coder /k", &m, &none).len(), 0);
+        assert_eq!(hints("@forge /k", &m, &none).len(), 0);
         assert_eq!(hints("/clone x", &m, &none).len(), 0);
 
         // Agents: members to talk to, others to bring in.
-        let all = vec!["kagent/coder".to_owned(), "kagent/k8s-helper".to_owned(), "kagent/whoami".to_owned()];
-        let one = vec!["kagent/coder".to_owned()];
+        let all = vec!["kagent/forge".to_owned(), "kagent/k8s-helper".to_owned(), "kagent/whoami".to_owned()];
+        let one = vec!["kagent/forge".to_owned()];
         let at: Vec<String> = hints("@", &one, &all).into_iter().map(|h| h.insert).collect();
-        assert_eq!(at, ["@coder ", "/add kagent/k8s-helper", "/add kagent/whoami"]);
+        assert_eq!(at, ["@forge ", "/add kagent/k8s-helper", "/add kagent/whoami"]);
         assert_eq!(hints("@K8", &one, &all)[0].insert, "/add kagent/k8s-helper");
-        assert!(hints("@coder hi", &one, &all).is_empty());
+        assert!(hints("@forge hi", &one, &all).is_empty());
         let add: Vec<String> = hints("/add who", &one, &all).into_iter().map(|h| h.insert).collect();
         assert_eq!(add, ["/add kagent/whoami"]);
         assert_eq!(hints("/add ", &one, &all).len(), 2);

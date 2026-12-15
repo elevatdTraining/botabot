@@ -657,13 +657,13 @@ mod tests {
         let child = ChildUsage { agent: "kagent/mail".into(), context: "c-1".into(), models: vec![line("claude-sonnet-5-5", 100, 10, 0.25, true)] };
         let a = Usage { children: vec![child.clone()], naming: Some(line("claude-haiku-4-5", 50, 5, 0.01, true)), ..summary(vec![line("claude-sonnet-5-5", 1000, 100, 1.0, true)]) };
         let b = Usage { children: vec![child], ..summary(vec![line("claude-sonnet-5-5", 1000, 100, 0.5, true)]) };
-        let parts = [("kagent/assistant".to_owned(), "x".to_owned(), Got::Some(a)), ("kagent/coder".to_owned(), "y".to_owned(), Got::Some(b))];
+        let parts = [("kagent/assistant".to_owned(), "x".to_owned(), Got::Some(a)), ("kagent/forge".to_owned(), "y".to_owned(), Got::Some(b))];
         let UsageState::Recorded(t) = combine_usage(&parts) else { panic!() };
         assert!((t.total - 1.76).abs() < 1e-9);
         assert_eq!(t.models.len(), 2);
         assert_eq!(t.models[0].input, 2100);
         let labels: Vec<&str> = t.agents.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(labels, ["Assistant", "Mail (asked by another agent)", "Naming the conversation", "Coder"]);
+        assert_eq!(labels, ["Assistant", "Mail (asked by another agent)", "Naming the conversation", "Forge"]);
         assert_eq!(usage_children(&parts), ["c-1"]);
         assert_eq!(usage_text(&UsageState::Recorded(t)).by_agent.len(), 4);
     }
@@ -702,22 +702,22 @@ mod tests {
         assert_eq!(f.delegated, [("kagent/mail".to_owned(), 3)]);
         assert!(f.read_mail);
         assert_eq!(f.accounts, ["Microsoft 365", "Linear"]);
-        assert_eq!(agent_lines(&["kagent/assistant".into()], &f.delegated, &["kagent/mail".into(), "kagent/coder".into()]), ["Assistant", "Mail (asked 3 times)", "Coder"]);
+        assert_eq!(agent_lines(&["kagent/assistant".into()], &f.delegated, &["kagent/mail".into(), "kagent/forge".into()]), ["Assistant", "Mail (asked 3 times)", "Forge"]);
     }
 
     #[test]
     fn accounts_from_history() {
         let steps = [
-            crate::session::tool_entry("1".into(), "ask_agent", &json!({"agent": "kagent/coder", "task": "x"})),
+            crate::session::tool_entry("1".into(), "ask_agent", &json!({"agent": "kagent/forge", "task": "x"})),
             crate::session::tool_entry("2".into(), "list_messages", &json!({})),
             crate::session::tool_entry("3".into(), "Read", &json!({"file_path": "a"})),
         ];
         let f = facts(steps.iter().filter_map(|e| if let Entry::Tool { step, .. } = e { Some(step) } else { None }));
-        // Handing work to the coder isn't using GitHub.
+        // Handing work to Forge isn't using GitHub.
         assert_eq!(f.accounts, ["Microsoft 365"]);
         assert!(facts([].iter()).accounts.is_empty());
 
-        // The coder's own history: arithmetic only, no GitHub; a push through the gateway, GitHub.
+        // Forge's own history: arithmetic only, no GitHub; a push through the gateway, GitHub.
         let arithmetic = [
             crate::session::tool_entry("a".into(), "Bash", &json!({"command": "python3 -c 'print(6*7)'"})),
             crate::session::tool_entry("b".into(), "Bash", &json!({"command": "git status"})),
@@ -754,9 +754,9 @@ mod tests {
     #[test]
     fn protection_only_what_applies() {
         let base = ["Agents ran in isolated sandboxes that reach only Botabot's gateways", "Agents never held your passwords or keys: the gateways hold them"];
-        assert_eq!(protection(true, false, false, &["kagent/coder".into()]), base);
+        assert_eq!(protection(true, false, false, &["kagent/forge".into()]), base);
         assert_eq!(
-            protection(true, false, true, &["kagent/assistant".into(), "kagent/mail".into(), "kagent/coder".into()]),
+            protection(true, false, true, &["kagent/assistant".into(), "kagent/mail".into(), "kagent/forge".into()]),
             [
                 base[0],
                 base[1],

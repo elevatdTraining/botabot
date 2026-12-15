@@ -129,14 +129,40 @@ fn detect(target: &Target, token: Option<&str>) -> anyhow::Result<(Proto, Value)
         Err(e0) => {
             let missing = |e: &anyhow::Error| format!("{e:#}").starts_with("HTTP 404");
             if missing(&e1) && missing(&e0) {
-                Err(anyhow!(
-                    "kagent at {} has no agent {}/{} (check the name with `kubectl get agents -A`)",
-                    target.base, target.ns, target.name
-                ))
+                Err(no_agent(target))
             } else {
                 Err(anyhow!("no agent card at {v1} ({e1:#}) or {v0} ({e0:#})"))
             }
         }
+    }
+}
+
+/// Neither card is there: kagent has no such agent (any more).
+fn no_agent(target: &Target) -> anyhow::Error {
+    anyhow!(NoAgent(format!(
+        "kagent at {} has no agent {}/{} (check the name with `kubectl get agents -A`)",
+        target.base, target.ns, target.name
+    )))
+}
+
+#[derive(Debug)]
+struct NoAgent(String);
+
+impl std::fmt::Display for NoAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAgent {}
+
+/// The protocol a conversation's history is read with. A removed agent (kagent/coder, renamed
+/// kagent/forge) has no card any more, but kagent 1.x keeps its conversations and still serves
+/// their turns at its endpoint, so they're read as 1.x: read-only, since it no longer answers.
+fn history_proto(detected: anyhow::Result<Proto>) -> anyhow::Result<Proto> {
+    match detected {
+        Err(e) if e.is::<NoAgent>() => Ok(Proto::V1),
+        other => other,
     }
 }
 
@@ -722,7 +748,7 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
     };
     let target = target(config)?;
     let token = bearer(config.kagent_agent.trim())?;
-    let (proto, _) = detect(&target, token.as_deref())?;
+    let proto = history_proto(detect(&target, token.as_deref()).map(|(p, _)| p))?;
     if proto != Proto::V1 {
         return Err(anyhow!("restoring history needs kagent 1.x"));
     }
@@ -1343,6 +1369,17 @@ fn push_parts(parts: Option<&Value>, out: &mut Vec<SessionEvent>, seen: &mut Has
 mod tests {
     use super::*;
 
+    /// A removed agent's conversations (kagent/coder's, after the rename to kagent/forge) are
+    /// read as kagent 1.x: its card is gone, but kagent still serves the turns. Anything else that
+    /// went wrong is still an error.
+    #[test]
+    fn a_removed_agents_history_is_read_as_1x() {
+        let gone = |name: &str| Target { base: "http://k".into(), ns: "kagent".into(), name: name.into() };
+        assert_eq!(history_proto(Err(no_agent(&gone("coder")))).unwrap(), Proto::V1);
+        assert_eq!(history_proto(Ok(Proto::V0)).unwrap(), Proto::V0);
+        assert!(history_proto(Err(anyhow!("HTTP 500: boom"))).is_err());
+    }
+
     #[test]
     fn endpoint_shapes() {
         let mut c = SessionConfig { kagent_agent: "kagent/k8s-agent".into(), ..Default::default() };
@@ -1488,7 +1525,7 @@ mod tests {
 
     /// Against the lab (`BOTABOT_LIVE_KAGENT=... BOTABOT_LIVE_CONTEXT=<assistant conversation>
     /// cargo test --features runtime-shaders -- --ignored live_chart_ref --nocapture`): the
-    /// assistant conversation's chart references, resolved as the app does (its coder children
+    /// assistant conversation's chart references, resolved as the app does (its Forge children
     /// only, the person's sign-in), one line each for scripts (lab/isolation.sh):
     /// `CHARTREF <conversation> <call> drawn|fallback|unloadable ...`, and the same ref under a
     /// conversation id that isn't a child: `CHARTREF-NONCHILD <result>`.
@@ -1734,16 +1771,16 @@ mod tests {
 
     #[test]
     fn task_steps_lists_calls_and_results() {
-        let task = json!({"history": [{"parts": [{"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/coder"}}}]}],
+        let task = json!({"history": [{"parts": [{"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/forge"}}}]}],
             "artifacts": [{"parts": [{"text": "hi"}, {"data": {"id": "1", "name": "delegate__ask_agent", "response": {"content": [{"type": "text", "text": "{\"a\":1}\nx"}]}}},
-                {"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/coder"}}}]}]});
+                {"data": {"id": "1", "name": "delegate__ask_agent", "args": {"agent": "kagent/forge"}}}]}]});
         assert_eq!(task_steps(&task), vec![
-            r#"TOOLCALL delegate__ask_agent {"agent":"kagent/coder"}"#.to_owned(),
+            r#"TOOLCALL delegate__ask_agent {"agent":"kagent/forge"}"#.to_owned(),
             r#"TOOLRESULT delegate__ask_agent {"a":1} x"#.to_owned(),
         ]);
     }
 
-    /// The assistant hands a coding task to the coder agent (ask_agent) and reports the result.
+    /// The assistant hands a coding task to Forge (ask_agent) and reports the result.
     /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=kagent/assistant cargo test -- --ignored live_assistant_hands_off --nocapture`
     #[test]
     #[ignore]
@@ -1765,7 +1802,7 @@ mod tests {
         for a in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
             for p in a.get("parts").and_then(Value::as_array).into_iter().flatten() {
                 if p.pointer("/data/name").and_then(Value::as_str).is_some_and(|n| n.ends_with("ask_agent"))
-                    && p.pointer("/data/args/agent").and_then(Value::as_str) == Some("kagent/coder")
+                    && p.pointer("/data/args/agent").and_then(Value::as_str) == Some("kagent/forge")
                 {
                     handed_off = true;
                 }
@@ -1775,7 +1812,7 @@ mod tests {
             }
         }
         println!("REPLY {text}");
-        assert!(handed_off, "the assistant didn't ask kagent/coder");
+        assert!(handed_off, "the assistant didn't ask kagent/forge");
         assert!(text.contains("42"), "reply without the answer: {text}");
     }
 
@@ -1870,8 +1907,8 @@ mod tests {
     fn parses_session_list_and_times() {
         let reply = concat!(
             r#"data: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"sessions":["#,
-            r#"{"id":"a","agent":"kagent/coder","state":"READY","updated_at":"2026-12-08T19:35:00Z"},"#,
-            r#"{"id":"b","agent":"kagent/coder","name":"Cart bug","state":"READY","created_at":"2026-12-08T20:00:00.5+01:00"}]}}}"#
+            r#"{"id":"a","agent":"kagent/forge","state":"READY","updated_at":"2026-12-08T19:35:00Z"},"#,
+            r#"{"id":"b","agent":"kagent/forge","name":"Cart bug","state":"READY","created_at":"2026-12-08T20:00:00.5+01:00"}]}}}"#
         );
         let s = parse_session_list(reply).unwrap();
         assert_eq!((s[0].id.as_str(), s[0].title.as_str()), ("a", ""));

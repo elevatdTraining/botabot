@@ -65,7 +65,7 @@ pub enum Entry {
 /// the person can open, and that conversation's id once the answer names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Step {
-    /// `kagent/coder` for a handoff to the coder.
+    /// `kagent/forge` for a handoff to Forge (`kagent/coder` in transcripts from before its rename).
     pub child_agent: Option<String>,
     /// The child's kagent context id, from the tool result's `context_id`.
     pub child: Option<String>,
@@ -78,6 +78,9 @@ pub struct Step {
     pub account: Option<&'static str>,
     /// A `show_chart` call: the chart it draws in place of the step row.
     pub chart: Option<ChartSlot>,
+    /// Forge's progress phrases for this step while it runs ([`forge_phrases`]): shown for a
+    /// handoff to Forge anywhere, and for Forge's own steps in a Forge conversation.
+    pub forge: Option<&'static [&'static str]>,
 }
 
 /// A `show_chart` step's chart, shared (a transcript is rebuilt from it on every render). Two
@@ -103,14 +106,14 @@ impl std::ops::Deref for ChartSlot {
 /// A tool step as the transcript shows it (see [`tool_display`]).
 pub fn tool_entry(id: String, name: &str, input: &Value) -> Entry {
     let (title, summary) = tool_display(name, input);
-    let child_agent = coder_handoff(name, input).then(|| "kagent/coder".to_owned());
+    let child_agent = forge_handoff(name, input).map(str::to_owned);
     let activity = activity(name, input).or_else(|| legacy_coder(name, input).then_some("Writing code"));
     let agent = (name.rsplit("__").next() == Some("ask_agent"))
         .then(|| input.get("agent").and_then(Value::as_str).map(|a| truncate(a.trim(), 80)))
         .flatten()
         .filter(|a| !a.is_empty());
     let chart = crate::chart_view::is_show_chart(name).then(|| ChartSlot(std::sync::Arc::new(crate::chart_view::model(input))));
-    let step = Step { child_agent, child: None, activity, agent, account: account(name, input), chart };
+    let step = Step { child_agent, child: None, activity, agent, account: account(name, input), chart, forge: forge_phrases(name, input) };
     Entry::Tool { id, name: title, summary, result: None, step }
 }
 
@@ -121,9 +124,9 @@ fn legacy_coder(name: &str, input: &Value) -> bool {
 
 /// The connected account a tool call uses: mail is Microsoft 365, Linear's tools are Linear, and
 /// GitHub is a step that really reached it, through the git gateway: a clone, fetch, pull or push
-/// (the coder's `github.com` remotes go to the gateway), or a pull request posted to the gateway.
-/// Handing work to the coder isn't GitHub, and neither is local git. None for anything else.
-/// The git gateway's host (`lab/cluster/coder.yaml`).
+/// (Forge's `github.com` remotes go to the gateway), or a pull request posted to the gateway.
+/// Handing work to Forge isn't GitHub, and neither is local git. None for anything else.
+/// The git gateway's host (`lab/cluster/forge.yaml`).
 const GIT_GATEWAY: &str = "git.agentgateway-system";
 
 /// Whether a shell command reaches GitHub through the git gateway: a git subcommand that talks
@@ -183,16 +186,14 @@ pub fn account(name: &str, input: &Value) -> Option<&'static str> {
     }
 }
 
-/// A coder handoff (`ask_agent` to kagent/coder).
-fn coder_handoff(name: &str, input: &Value) -> bool {
-    name.rsplit("__").next() == Some("ask_agent") && input.get("agent").and_then(Value::as_str) == Some("kagent/coder")
+/// A handoff to Forge (`ask_agent` to kagent/forge, or kagent/coder before the rename): the agent
+/// it went to, whose conversation the step links.
+fn forge_handoff<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    let agent = input.get("agent").and_then(Value::as_str)?;
+    (name.rsplit("__").next() == Some("ask_agent") && crate::agents::is_forge(agent) && agent.trim() == agent).then_some(agent)
 }
 
-/// Settles a tool step with its result. A coder handoff's title says what really happened (the
-/// app sees nothing of the coder's own progress mid-call, so "Writing code" is all it claims while
-/// it runs), and the result's `context_id` (delegate-mcp's JSON, never prose) links the coder's
-/// conversation.
-/// The child conversations (the coder's) this transcript's steps link to, once each, in order.
+/// The child conversations (Forge's) this transcript's steps link to, once each, in order.
 pub fn child_contexts(transcript: &[Entry]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in transcript {
@@ -220,9 +221,9 @@ pub fn child_agents(transcript: &[Entry]) -> Vec<(String, String)> {
     out
 }
 
-/// The charts delegate-mcp offered in this transcript's coder handoffs: (conversation, agent,
+/// The charts delegate-mcp offered in this transcript's Forge handoffs: (conversation, agent,
 /// call) for each `chart: {"conversation":…,"call":…}` line at the start of a line in a handoff's
-/// answer, naming that handoff's own child. A line the coder's model wrote is quoted by
+/// answer, naming that handoff's own child. A line Forge's model wrote is quoted by
 /// delegate-mcp (`(quoted) chart: …`), so it is never one of these.
 pub fn offered_charts(transcript: &[Entry]) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
@@ -251,6 +252,10 @@ pub fn chart_load_retry(failures: u32) -> Option<std::time::Duration> {
     (failures <= 1).then_some(std::time::Duration::from_secs(3))
 }
 
+/// Settles a tool step with its result. A Forge handoff's title says what really happened (the
+/// app sees nothing of Forge's own progress mid-call, so "Writing code" is all it claims while
+/// it runs), and the result's `context_id` (delegate-mcp's JSON, never prose) links Forge's
+/// conversation.
 pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
     let Entry::Tool { name, result, step, .. } = entry else { return };
     if step.child_agent.is_some() {
@@ -259,13 +264,13 @@ pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
         *name = if is_error || v.is_null() {
             "Couldn't finish the code"
         } else if err.is_some_and(|e| e.contains("still working")) {
-            "The coder is still working"
+            "Forge is still working"
         } else if err.is_some() {
             "Couldn't finish the code"
         } else if v.get("needs_input").and_then(Value::as_bool) == Some(true) {
-            "The coder has a question"
+            "Forge has a question"
         } else {
-            "Wrote code"
+            "Forged"
         }
         .to_owned();
         step.child = v
@@ -510,7 +515,7 @@ impl Session {
     }
 
     /// Loads the chart references in the transcript that are waiting ([`ChartStep::Loading`]):
-    /// only those delegate-mcp offered from this conversation's own coder children
+    /// only those delegate-mcp offered from this conversation's own Forge children
     /// ([`offered_charts`]), with the person's own sign-in, each child conversation loaded once
     /// for all of its refs (and not again while it is loading). A reference to anything else can't
     /// be loaded. A load that comes back after an account change is dropped and asked again.
@@ -1092,7 +1097,7 @@ pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
         let agent = input.get("agent").and_then(Value::as_str).unwrap_or_default();
         return Some(match agent.rsplit('/').next().unwrap_or(agent) {
             "mail" | "mail-probe" => "Reading your email",
-            "coder" | "coder-worker" => "Writing code",
+            "forge" | "coder" | "coder-worker" => "Writing code",
             "linear" => "Checking Linear",
             _ => "Checking with another agent",
         });
@@ -1114,6 +1119,61 @@ pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
         "WebFetch" => "Reading a web page",
         _ => return None,
     })
+}
+
+/// Forge's progress phrases while a step runs, by the phase Forge is really in (the step's own
+/// tool), rotated within that phase by `tick` (the app passes a clock that moves every few
+/// seconds). Starting out and reading: stoking and smelting; editing: hammering, folding,
+/// shaping; a command or build: quenching; tests: tempering; committing, pushing, opening a pull
+/// request: polishing. The assistant's handoff to Forge only says it's forging: the app sees
+/// nothing of Forge's phase mid-call, so it claims none. None for any other step. Finished
+/// steps keep their plain titles ("Forged" for a handoff; a failure says so in plain words).
+#[cfg(test)]
+pub fn forge_phrase(name: &str, input: &Value, tick: u64) -> Option<&'static str> {
+    forge_phrases(name, input).map(|p| rotate(p, tick))
+}
+
+/// One of `phrases` for clock `tick`.
+pub fn rotate(phrases: &[&'static str], tick: u64) -> &'static str {
+    phrases[(tick % phrases.len().max(1) as u64) as usize]
+}
+
+/// The phrases [`forge_phrase`] rotates through for this step.
+pub fn forge_phrases(name: &str, input: &Value) -> Option<&'static [&'static str]> {
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    let phrases: &'static [&'static str] = match tool {
+        "ask_agent" => {
+            forge_handoff(name, input)?;
+            &["Forging…"]
+        }
+        "Read" | "Grep" | "Glob" | "LS" => &["Stoking the forge…", "Smelting the ore…"],
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => &["Hammering…", "Folding the steel…", "Shaping…"],
+        "Bash" => {
+            let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
+            if runs_tests(command) {
+                &["Tempering…"]
+            } else if finishes(command) {
+                &["Polishing…"]
+            } else {
+                &["Quenching…"]
+            }
+        }
+        _ => return None,
+    };
+    Some(phrases)
+}
+
+/// Whether a shell command runs tests (npm/yarn/pnpm test, vitest, jest, pytest, cargo/go test).
+fn runs_tests(command: &str) -> bool {
+    let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|').filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|w| matches!(w[0], "npm" | "yarn" | "pnpm" | "cargo" | "go") && w[1] == "test")
+        || words.windows(3).any(|w| matches!(w[0], "npm" | "yarn" | "pnpm") && w[1] == "run" && w[2] == "test")
+        || words.iter().any(|w| matches!(*w, "vitest" | "jest" | "pytest"))
+}
+
+/// Whether a shell command finishes the work off: a commit, a push, a pull request.
+fn finishes(command: &str) -> bool {
+    command.contains("git commit") || command.contains("git push") || command.contains("/pulls")
 }
 
 /// A delegation step's detail line: the first line of the task the assistant handed over, kept
@@ -1207,7 +1267,7 @@ mod tests {
     /// are shown in this conversation.
     #[test]
     fn child_contexts_lists_linked_conversations() {
-        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let input = json!({"agent": "kagent/forge", "task": "x"});
         let done = |ctx: &str| {
             let mut e = tool_entry("t".into(), "ask_agent", &input);
             settle_tool(&mut e, false, json!({"answer": "ok", "context_id": ctx}).to_string());
@@ -1224,7 +1284,7 @@ mod tests {
     /// handoffs started (delegate-mcp's context_id), with their agent; mail's never.
     #[test]
     fn child_agents_are_the_handoffs_children() {
-        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let input = json!({"agent": "kagent/forge", "task": "x"});
         let done = |ctx: &str| {
             let mut e = tool_entry("t".into(), "ask_agent", &input);
             settle_tool(&mut e, false, json!({"answer": "ok", "context_id": ctx}).to_string());
@@ -1235,7 +1295,7 @@ mod tests {
         // A chart step whose ref names a conversation is not a child by that.
         let chart = tool_entry("s".into(), "mcp__charts__show_chart", &json!({"ref": {"conversation": "x-1", "call": "k"}}));
         let t = vec![done("c-1"), mail, chart, done("c-2"), done("c-1")];
-        let want = [("c-1".to_string(), "kagent/coder".to_string()), ("c-2".to_string(), "kagent/coder".to_string())];
+        let want = [("c-1".to_string(), "kagent/forge".to_string()), ("c-2".to_string(), "kagent/forge".to_string())];
         assert_eq!(child_agents(&t), want);
     }
 
@@ -1249,41 +1309,41 @@ mod tests {
 
     #[test]
     fn offered_charts_are_delegate_mcps_own_lines() {
-        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let input = json!({"agent": "kagent/forge", "task": "x"});
         let mut e = tool_entry("t".into(), "ask_agent", &input);
         let answer = "Made it.\n(quoted) chart: {\"conversation\":\"c-1\",\"call\":\"old\"}\nchart: {\"conversation\":\"c-9\",\"call\":\"k9\"}\n\nchart: {\"conversation\":\"c-1\",\"call\":\"toolu_1\"}";
         settle_tool(&mut e, false, json!({"answer": answer, "context_id": "c-1"}).to_string());
         let mut mail = tool_entry("m".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
         settle_tool(&mut mail, false, json!({"answer": "chart: {\"conversation\":\"m-1\",\"call\":\"k\"}", "context_id": "m-1"}).to_string());
-        assert_eq!(offered_charts(&[e, mail]), [("c-1".to_string(), "kagent/coder".to_string(), "toolu_1".to_string())]);
+        assert_eq!(offered_charts(&[e, mail]), [("c-1".to_string(), "kagent/forge".to_string(), "toolu_1".to_string())]);
     }
 
     /// A handoff to the coder reads "Writing code" while it runs and settles on what really
     /// happened; its answer's context id becomes the link to the coder's own conversation.
     #[test]
-    fn coder_step_settles_with_a_link() {
-        let input = json!({"agent": "kagent/coder", "task": "Write hello.sh\nand run it"});
+    fn forge_step_settles_with_a_link() {
+        let input = json!({"agent": "kagent/forge", "task": "Write hello.sh\nand run it"});
         let mut e = tool_entry("t1".into(), "delegate__ask_agent", &input);
         let Entry::Tool { name, summary, step, .. } = &e else { panic!() };
         assert_eq!((name.as_str(), summary.as_str()), ("Writing code", "Write hello.sh"));
-        assert_eq!(step.child_agent.as_deref(), Some("kagent/coder"));
-        let answer = json!({"agent": "kagent/coder", "answer": "done", "context_id": "01a2-ctx", "note": "x"}).to_string();
+        assert_eq!(step.child_agent.as_deref(), Some("kagent/forge"));
+        let answer = json!({"agent": "kagent/forge", "answer": "done", "context_id": "01a2-ctx", "note": "x"}).to_string();
         settle_tool(&mut e, false, answer.clone());
         let Entry::Tool { name, result, step, .. } = &e else { panic!() };
-        assert_eq!(name, "Wrote code");
+        assert_eq!(name, "Forged");
         assert_eq!(result.as_ref().map(|r| r.1.as_str()), Some(answer.as_str()));
         assert_eq!(step.child.as_deref(), Some("01a2-ctx"));
 
         // Still running at the timeout: the link still opens its conversation.
         let mut e = tool_entry("t2".into(), "ask_agent", &input);
-        settle_tool(&mut e, false, json!({"error": "coder is still working; open its conversation (c-9)", "agent": "kagent/coder", "context_id": "c-9"}).to_string());
+        settle_tool(&mut e, false, json!({"error": "forge is still working; open its conversation (c-9)", "agent": "kagent/forge", "context_id": "c-9"}).to_string());
         let Entry::Tool { name, step, .. } = &e else { panic!() };
-        assert_eq!((name.as_str(), step.child.as_deref()), ("The coder is still working", Some("c-9")));
+        assert_eq!((name.as_str(), step.child.as_deref()), ("Forge is still working", Some("c-9")));
         // Refused or failed: never "Wrote code"; a question for the person says so.
         for (text, is_error, want) in [
-            (json!({"error": "I can't ask kagent/coder"}).to_string(), false, "Couldn't finish the code"),
+            (json!({"error": "I can't ask kagent/forge"}).to_string(), false, "Couldn't finish the code"),
             ("boom".to_owned(), true, "Couldn't finish the code"),
-            (json!({"answer": "coder needed an answer", "needs_input": true, "context_id": "c"}).to_string(), false, "The coder has a question"),
+            (json!({"answer": "forge needed an answer", "needs_input": true, "context_id": "c"}).to_string(), false, "Forge has a question"),
         ] {
             let mut e = tool_entry("t".into(), "ask_agent", &input);
             settle_tool(&mut e, is_error, text);
@@ -1297,6 +1357,65 @@ mod tests {
         let mut e = tool_entry("t".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
         settle_tool(&mut e, false, json!({"answer": "x", "context_id": "c"}).to_string());
         assert!(matches!(&e, Entry::Tool { name, step, .. } if name == "Reading your email" && step.child.is_none()));
+    }
+
+    /// Old transcripts handed work to Forge under its old name, kagent/coder: the step still reads
+    /// as Forge's and links the old conversation with the agent it was with (kagent still serves
+    /// a removed agent's turns), so its charts and its read-only view load from there.
+    #[test]
+    fn an_old_coder_handoff_is_forges_and_links_its_conversation() {
+        let input = json!({"agent": "kagent/coder", "task": "Write hello.sh"});
+        let mut e = tool_entry("t".into(), "delegate__ask_agent", &input);
+        let Entry::Tool { name, step, .. } = &e else { panic!() };
+        assert_eq!((name.as_str(), step.child_agent.as_deref(), step.activity), ("Writing code", Some("kagent/coder"), Some("Writing code")));
+        let answer = "done\nchart: {\"conversation\":\"c-old\",\"call\":\"toolu_1\"}";
+        settle_tool(&mut e, false, json!({"answer": answer, "context_id": "c-old"}).to_string());
+        let Entry::Tool { name, step, .. } = &e else { panic!() };
+        assert_eq!((name.as_str(), step.child.as_deref()), ("Forged", Some("c-old")));
+        assert_eq!(offered_charts(&[e]), [("c-old".to_string(), "kagent/coder".to_string(), "toolu_1".to_string())]);
+        let mut e = tool_entry("t".into(), "ask_agent", &input);
+        settle_tool(&mut e, false, json!({"answer": "?", "needs_input": true, "context_id": "c"}).to_string());
+        assert!(matches!(&e, Entry::Tool { name, .. } if name == "Forge has a question"));
+    }
+
+    /// Forge's steps while they run: a forge phrase for the phase Forge is really in, rotating
+    /// within that phase only; nothing for other tools, other agents' steps or a finished step.
+    #[test]
+    fn forge_phrases_follow_the_real_phase() {
+        let rot = |name: &str, input: Value| (0..6).map(|t| forge_phrase(name, &input, t)).collect::<Vec<_>>();
+        let set = |v: Vec<Option<&'static str>>| { let mut v: Vec<_> = v.into_iter().flatten().collect(); v.sort(); v.dedup(); v };
+        assert_eq!(set(rot("Read", json!({"file_path": "a.ts"}))), ["Smelting the ore…", "Stoking the forge…"]);
+        assert_eq!(set(rot("Grep", json!({}))), ["Smelting the ore…", "Stoking the forge…"]);
+        assert_eq!(set(rot("Edit", json!({}))), ["Folding the steel…", "Hammering…", "Shaping…"]);
+        assert_eq!(set(rot("Write", json!({}))), ["Folding the steel…", "Hammering…", "Shaping…"]);
+        assert_eq!(set(rot("Bash", json!({"command": "nix develop --command npm run build"}))), ["Quenching…"]);
+        for c in ["npm test", "cd app && npm run test", "npx vitest run", "cargo test -q", "python3 -m pytest", "go test ./..."] {
+            assert_eq!(set(rot("Bash", json!({"command": c}))), ["Tempering…"], "{c}");
+        }
+        for c in ["git commit -m x", "git push origin feature", "curl -X POST http://git.agentgateway-system.svc.cluster.local:8080/api/repos/o/r/pulls"] {
+            assert_eq!(set(rot("Bash", json!({"command": c}))), ["Polishing…"], "{c}");
+        }
+        // It rotates: consecutive ticks differ where the phase has more than one phrase.
+        assert_ne!(forge_phrase("Edit", &json!({}), 0), forge_phrase("Edit", &json!({}), 1));
+        // The handoff to Forge (from the assistant): the app can't see Forge's phase mid-call, so
+        // it claims none, only that Forge is forging.
+        for agent in ["kagent/forge", "kagent/coder"] {
+            assert_eq!(set(rot("delegate__ask_agent", json!({"agent": agent, "task": "x"}))), ["Forging…"]);
+        }
+        assert_eq!(forge_phrase("ask_agent", &json!({"agent": "kagent/mail", "task": "x"}), 0), None);
+        assert_eq!(forge_phrase("web_search_exa", &json!({}), 0), None);
+    }
+
+    /// Done is themed ("Forged"); anything that went wrong keeps its plain words.
+    #[test]
+    fn a_finished_handoff_is_forged_and_a_failure_says_so_plainly() {
+        let input = json!({"agent": "kagent/forge", "task": "x"});
+        let mut e = tool_entry("t".into(), "ask_agent", &input);
+        settle_tool(&mut e, false, json!({"answer": "ok", "context_id": "c"}).to_string());
+        assert!(matches!(&e, Entry::Tool { name, .. } if name == "Forged"));
+        let mut e = tool_entry("t".into(), "ask_agent", &input);
+        settle_tool(&mut e, true, "boom".into());
+        assert!(matches!(&e, Entry::Tool { name, .. } if name == "Couldn't finish the code"));
     }
 
     #[test]
@@ -1323,9 +1442,9 @@ mod tests {
         };
         let mail = step("delegate__ask_agent", json!({"agent": "kagent/mail", "task": "x"}));
         assert_eq!((mail.activity, mail.agent.as_deref(), mail.account), (Some("Reading your email"), Some("kagent/mail"), Some("Microsoft 365")));
-        let coder = step("ask_agent", json!({"agent": "kagent/coder", "task": "x"}));
-        // Handing work to the coder isn't GitHub: only its own steps that reach it are.
-        assert_eq!((coder.activity, coder.account), (Some("Writing code"), None));
+        let forge = step("ask_agent", json!({"agent": "kagent/forge", "task": "x"}));
+        // Handing work to Forge isn't GitHub: only its own steps that reach it are.
+        assert_eq!((forge.activity, forge.account), (Some("Writing code"), None));
         let legacy = step("Agent", json!({"subagent_type": "coder", "description": "x"}));
         assert_eq!((legacy.activity, legacy.agent, legacy.account), (Some("Writing code"), None, None));
         assert_eq!(step("save_issue", json!({})).account, Some("Linear"));

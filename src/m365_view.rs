@@ -326,11 +326,11 @@ impl Fleet {
 
     /// The card waiting for you that this conversation's sessions asked for first (a held step, or
     /// every call of a batch), with how many more wait behind it (answering it reveals the next).
-    /// `children`: the coder conversations among `sessions`; a card one of them asked for says so.
+    /// `children`: the Forge conversations among `sessions`; a card one of them asked for says so.
     pub(super) fn render_confirmations(&self, sessions: &[String], children: &[String], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (card, more) = confirm::first_for(&self.confirm.pending, sessions);
         let card = card?;
-        let from_coder = children.contains(&card.session);
+        let from_forge = children.contains(&card.session);
         let key = card.key().to_owned();
         let busy = self.confirm.answering.contains(&key);
         let error = self.confirm.error.as_ref().filter(|(id, _)| *id == key).map(|(_, e)| e.clone());
@@ -354,9 +354,9 @@ impl Fleet {
                 .gap_2()
                 .text_sm()
                 .child(div().child(card.title()))
-                .when(from_coder, |d| {
+                .when(from_forge, |d| {
                     d.child(div().text_xs().text_color(theme::text_muted()).child(
-                        "The coder asked for this while working for your assistant. Once you've answered, ask your assistant to go on.",
+                        "Forge asked for this while working for your assistant. Once you've answered, ask your assistant to go on.",
                     ))
                 })
                 .children(card.lines().into_iter().map(|l| div().pl_3().text_xs().text_color(theme::text_muted()).child(l)))

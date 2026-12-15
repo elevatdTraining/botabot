@@ -125,7 +125,7 @@ mod tests {
         assert!(uses_m365("mail"));
         assert!(uses_m365("kagent/assistant"));
         assert!(!uses_m365("kagent/mail-probe"));
-        assert!(!uses_m365("kagent/coder"));
+        assert!(!uses_m365("kagent/forge"));
     }
 
     #[test]

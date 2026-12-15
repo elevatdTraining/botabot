@@ -56,7 +56,7 @@ struct Fetched {
     child_agents: Vec<String>,
     /// Each member's stored history in kagent.
     history: HashMap<EntityId, Stored>,
-    /// Accounts the delegated coder conversations used, from their own stored history.
+    /// Accounts the delegated Forge conversations used, from their own stored history.
     child_accounts: Vec<&'static str>,
     /// Bumped on every change, for the figures' cache.
     version: u64,
@@ -262,7 +262,7 @@ impl Fleet {
             }
 
             // Stored history: the members' whole conversations (the transcript holds only the
-            // latest part), and the delegated coder conversations' own steps for Accounts.
+            // latest part), and the delegated Forge conversations' own steps for Accounts.
             let (history, child_accounts): (Vec<(EntityId, Stored)>, Vec<&'static str>) = cx
                 .background_executor()
                 .spawn(async move {
@@ -281,7 +281,7 @@ impl Fleet {
                         })
                         .collect();
                     let mut accounts: Vec<&'static str> = Vec::new();
-                    for (agent, ctx) in confirmed.iter().filter(|(a, _)| a.rsplit('/').next() == Some("coder")) {
+                    for (agent, ctx) in confirmed.iter().filter(|(a, _)| crate::agents::is_forge(a)) {
                         let config = SessionConfig {
                             backend: BackendKind::Kagent,
                             kagent_url: url.clone(),
@@ -318,7 +318,7 @@ impl Fleet {
         for &i in group {
             let s = self.sessions[i].read(cx);
             (self.sessions[i].entity_id(), s.transcript.len(), s.times.last(), s.model.as_deref(), s.config.backend == BackendKind::Kagent).hash(&mut h);
-            // A step settles in place (the coder's title), without changing the length.
+            // A step settles in place (Forge's title), without changing the length.
             if let Some(Entry::Tool { result, .. }) = s.transcript.last() {
                 result.is_some().hash(&mut h);
             }

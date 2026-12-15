@@ -7,10 +7,10 @@
 //! off the UI thread with the rest of a transcript; [`render`] draws it with
 //! `gpui_component::chart`. Everything in a chart is plain text.
 //!
-//! A call may instead carry a reference, `{"ref": {"conversation", "call"}}`: a chart the coder
+//! A call may instead carry a reference, `{"ref": {"conversation", "call"}}`: a chart Forge
 //! showed in its own conversation (delegate-mcp's `chart:` line). The step is then
 //! [`ChartStep::Loading`] until the session [`resolve`]s it: only when the conversation is one of
-//! this conversation's own children (its coder handoffs), loaded with the person's own sign-in,
+//! this conversation's own children (its Forge handoffs), loaded with the person's own sign-in,
 //! the call found by id and validated like any other. Anything else is
 //! [`ChartStep::Unloadable`]: "This chart couldn't be loaded".
 
@@ -996,7 +996,7 @@ mod tests {
         }
     }
 
-    // --- a chart the coder showed, by reference ---
+    // --- a chart Forge showed, by reference ---
 
     fn chart_ref(conversation: &str, call: &str) -> ChartRef {
         ChartRef { conversation: conversation.into(), call: call.into() }
@@ -1020,8 +1020,8 @@ mod tests {
     }
 
     #[test]
-    fn a_child_ref_resolves_to_the_coders_chart() {
-        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+    fn a_child_ref_resolves_to_forges_chart() {
+        let children = vec![("ctx-c".to_string(), "kagent/forge".to_string())];
         let mut asked = Vec::new();
         let step = resolve(&chart_ref("ctx-c", "toolu_1"), &children, |agent| {
             asked.push(agent.to_owned());
@@ -1029,12 +1029,12 @@ mod tests {
         });
         let ChartStep::Drawn(d) = step else { panic!("{step:?}") };
         assert_eq!((d.title.as_str(), d.series.len()), ("Six tickers", 2));
-        assert_eq!(asked, ["kagent/coder"]);
+        assert_eq!(asked, ["kagent/forge"]);
     }
 
     #[test]
     fn a_ref_to_anything_but_a_child_is_never_loaded() {
-        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let children = vec![("ctx-c".to_string(), "kagent/forge".to_string())];
         let step = resolve(&chart_ref("ctx-someone-else", "toolu_1"), &children, |_| panic!("loaded a non-child"));
         assert_eq!(step, ChartStep::Unloadable);
         assert_eq!(resolve(&chart_ref("ctx-c", "toolu_1"), &[], |_| panic!("no children")), ChartStep::Unloadable);
@@ -1042,7 +1042,7 @@ mod tests {
 
     #[test]
     fn an_unknown_call_or_a_failed_load_is_unloadable() {
-        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let children = vec![("ctx-c".to_string(), "kagent/forge".to_string())];
         assert_eq!(resolve(&chart_ref("ctx-c", "toolu_x"), &children, |_| Ok(None)), ChartStep::Unloadable);
         assert_eq!(resolve(&chart_ref("ctx-c", "toolu_x"), &children, |_| Err(anyhow::anyhow!("403"))), ChartStep::Unloadable);
         // A ref that points at another ref: not followed.
@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn resolved_args_are_validated() {
-        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let children = vec![("ctx-c".to_string(), "kagent/forge".to_string())];
         let mut bad = small_chart();
         bad["series"][0]["points"][0] = json!(["2026-01-01", 1]);
         let step = resolve(&chart_ref("ctx-c", "toolu_1"), &children, |_| Ok(Some(bad)));

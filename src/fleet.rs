@@ -1031,7 +1031,7 @@ impl Fleet {
         self.scheduling = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
-            // Start from the default agent (assistant, or coder in Claude Code mode) each time.
+            // Start from the default agent (assistant, or Forge in Claude Code mode) each time.
             self.form.picked.clear();
             self.refresh_agents(cx);
         }
@@ -1843,7 +1843,7 @@ impl Fleet {
         col.child(header(format!("Your earlier sessions ({})", list.len()))).children(rows)
     }
 
-    /// Opens another agent's conversation read-only (a step's "Open the coder's work"): its
+    /// Opens another agent's conversation read-only (a step's "Open Forge's work"): its
     /// transcript, loaded with the person's own sign-in, so kagent shows it only if it's theirs.
     /// Jumps to it if it's already open.
     pub(crate) fn open_child(&mut self, agent: String, context: String, kagent_url: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1890,6 +1890,7 @@ impl Fleet {
                     status: s.status,
                     kagent_url: s.config.kagent_url.clone(),
                     read_only: s.config.read_only,
+                    forge: crate::agents::is_forge(&s.config.kagent_agent),
                 };
                 for (ix, e) in s.transcript.iter().enumerate() {
                     let at = s.times.get(ix).copied().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -2166,8 +2167,8 @@ impl Fleet {
         });
         let m365 = self.render_m365_prompt(&agent, last_reply.as_deref(), cx);
         // Steps this conversation's agents want to take that wait for your yes.
-        // That includes the coder's, working for this conversation's assistant: their held calls are
-        // answered here, where the person is working, not only in the coder's read-only view.
+        // That includes Forge's, working for this conversation's assistant: their held calls are
+        // answered here, where the person is working, not only in Forge's read-only view.
         let mut contexts: Vec<String> = group.iter().filter_map(|&i| self.sessions[i].read(cx).config.resume.clone()).filter(|r| !r.is_empty()).collect();
         let children: Vec<String> = group
             .iter()
@@ -2238,7 +2239,12 @@ struct EntrySession {
     status: Status,
     kagent_url: String,
     read_only: bool,
+    /// A conversation with Forge itself: its own running steps get Forge's phrases.
+    forge: bool,
 }
+
+/// How often Forge's progress phrases move on to the next one of the same phase.
+const FORGE_PHRASE_EVERY: Duration = Duration::from_secs(3);
 
 fn render_entry(
     sid: u64,
@@ -2288,9 +2294,14 @@ fn render_entry(
         Entry::Tool { step: crate::session::Step { chart: Some(chart), .. }, .. } => crate::chart_view::render(&id, &chart.0, window, cx),
         Entry::Tool { name, summary, result, step, .. } => {
             let live = session.status == Status::Working;
-            // The link to the coder's own conversation, opened read-only with this session's kagent.
+            // While it runs, a handoff to Forge, or Forge's own step in its conversation, reads as
+            // Forge at work in the phase it's really in, the phrase moving on every few seconds.
+            let forging = step.forge.filter(|_| result.is_none() && live && (step.child_agent.is_some() || session.forge));
+            let tick = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() / FORGE_PHRASE_EVERY.as_secs();
+            let name = forging.map_or(name.as_str(), |p| crate::session::rotate(p, tick));
+            // The link to Forge's own conversation, opened read-only with this session's kagent.
             let open = step.child.clone().zip(step.child_agent.clone()).map(|(context, agent)| {
-                let (fleet, url, title) = (fleet.clone(), session.kagent_url.clone(), format!("Coder · {summary}"));
+                let (fleet, url, title) = (fleet.clone(), session.kagent_url.clone(), format!("{} · {summary}", crate::agents::human_agent(&agent)));
                 move |window: &mut Window, cx: &mut App| {
                     let _ = fleet.update(cx, |f, cx| f.open_child(agent.clone(), context.clone(), url.clone(), &title, window, cx));
                 }
@@ -2338,7 +2349,7 @@ fn question_card(card: &QuestionCard, entry_session: &EntrySession, window: &mut
     let session = &entry_session.entity;
     let key = card.parked.key();
     let id = SharedString::from(format!("q-{}-{key}", session.entity_id().as_u64()));
-    // In a read-only conversation (the coder's work for the assistant) nothing can be answered:
+    // In a read-only conversation (Forge's work for the assistant) nothing can be answered:
     // no choice, no button; the assistant passed the question on.
     let read_only = entry_session.read_only;
     let open = card.state == CardState::Open && !read_only;
@@ -2581,7 +2592,7 @@ fn tool_card(
                             .text_color(theme::accent())
                             .cursor_pointer()
                             .hover(|s| s.underline())
-                            .child("Open the coder's work")
+                            .child("Open Forge's work")
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 open_child(window, cx)

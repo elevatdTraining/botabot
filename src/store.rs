@@ -11,10 +11,18 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Vec<SessionConfig> {
-    path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let configs: Vec<SessionConfig> =
+        path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    configs.into_iter().map(retire).collect()
+}
+
+/// A saved conversation with a renamed agent's old name (kagent/coder, now kagent/forge) opens
+/// read-only: kagent still serves its turns, but the old agent no longer answers.
+fn retire(mut config: SessionConfig) -> SessionConfig {
+    if crate::agents::is_retired(&config.kagent_agent) {
+        config.read_only = true;
+    }
+    config
 }
 
 pub fn save(configs: &[SessionConfig]) {
@@ -41,7 +49,7 @@ pub struct Settings {
     /// The Botabot server to sign in to, e.g. https://botabot.example.org.
     pub server_url: Option<String>,
     /// New conversations start with the coding agent, worked with directly. Off: they start with
-    /// the everyday assistant, which hands coding work to the coder and reports back.
+    /// the everyday assistant, which hands coding work to Forge and reports back.
     pub claude_code_mode: bool,
     /// Developer setting: pickers also offer the lab's probe and test agents (see `agents`).
     pub show_test_agents: bool,
@@ -54,7 +62,7 @@ pub fn last_kagent_url(configs: &[SessionConfig]) -> Option<String> {
 
 /// The agent a new conversation starts with.
 pub fn default_agent(claude_code_mode: bool) -> &'static str {
-    if claude_code_mode { "kagent/coder" } else { "kagent/assistant" }
+    if claude_code_mode { crate::agents::FORGE } else { "kagent/assistant" }
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -105,9 +113,21 @@ mod tests {
         assert_eq!(last_kagent_url(&[cfg("")]), None);
     }
 
+    /// A saved conversation with kagent/coder (renamed kagent/forge) reopens read-only, with the
+    /// agent it was with, so its turns still load; others are as saved.
+    #[test]
+    fn old_coder_conversations_reopen_read_only() {
+        let saved = |agent: &str| SessionConfig { kagent_agent: agent.into(), resume: Some("c".into()), ..Default::default() };
+        let old = retire(saved("kagent/coder"));
+        assert!(old.read_only);
+        assert_eq!((old.kagent_agent.as_str(), old.resume.as_deref()), ("kagent/coder", Some("c")));
+        assert!(!retire(saved("kagent/forge")).read_only);
+        assert!(!retire(saved("kagent/assistant")).read_only);
+    }
+
     #[test]
     fn default_agent_follows_mode() {
         assert_eq!(default_agent(false), "kagent/assistant");
-        assert_eq!(default_agent(true), "kagent/coder");
+        assert_eq!(default_agent(true), "kagent/forge");
     }
 }
