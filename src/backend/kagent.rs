@@ -1316,6 +1316,22 @@ mod tests {
         assert_eq!(d.subtitle.as_deref(), Some("rebased to 100 on 1 Oct"));
         assert_eq!(d.series, ["MDY", "SPY"]);
 
+        // Live, as the lab sends it: the call as an artifact part (artifactUpdate), and again
+        // in the final Task's artifacts (shown once).
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut seen = HashSet::new();
+        let part = format!(r#"{{"data":{{"args":{chart},"id":"f9","name":"mcp__charts__show_chart"}},"metadata":{{"kagent.dev/a2a/part-type":"function_call"}}}}"#);
+        let update = format!(r#"{{"artifactUpdate":{{"taskId":"t9","contextId":"c9","artifact":{{"artifactId":"a9","parts":[{part}]}}}}}}"#);
+        let mut evs = translate(&from_v1(&serde_json::from_str(&update).unwrap()), &shared, &mut seen, true);
+        let task = format!(r#"{{"task":{{"id":"t9","contextId":"c9","status":{{"state":"TASK_STATE_COMPLETED"}},"artifacts":[{{"artifactId":"a9","parts":[{part}]}}]}}}}"#);
+        evs.extend(translate(&from_v1(&serde_json::from_str(&task).unwrap()), &shared, &mut seen, true));
+        let entries = crate::history::entries_from_events(evs, 100);
+        let steps: Vec<&Entry> = entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).collect();
+        assert_eq!(steps.len(), 1);
+        let (name, step) = chart_of(steps[0]);
+        assert_eq!(name, "Showing a chart");
+        assert!(matches!(step, Some(ChartStep::Drawn(_))), "{step:?}");
+
         // History: the call and its result as artifacts; a second call kagent kept cut off.
         let cut = &chart[..chart.len() / 2];
         let tasks: Vec<Value> = vec![json!({"id":"t1","contextId":"c","status":{"state":"TASK_STATE_COMPLETED","timestamp":"2026-12-15T10:00:00Z"},
