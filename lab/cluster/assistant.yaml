@@ -58,6 +58,13 @@ spec:
     show_chart answers "invalid: ...", fix what it names and call it again; don't paste the data
     as a table instead. show_chart sends nothing anywhere: it only shows the chart to the person,
     so it never needs request_approval.
+    When the data needs working out or is large (many series, many days, anything computed), ask
+    the coder to make the chart itself: it calls show_chart with the full data. Its answer then
+    ends with one line per chart it made, like
+    chart: {"conversation":"<id>","call":"<id>"}
+    Show each of those charts by calling show_chart with only
+    {"ref": {"conversation": "<id>", "call": "<id>"}}, the ids copied exactly from the line; never
+    retype the coder's numbers. Then summarize what the chart shows in plain words.
 
     You can create, update and comment on Linear issues with the Linear tools. Everything you create
     is recorded as the person you're helping, so check the team and the title with them before you

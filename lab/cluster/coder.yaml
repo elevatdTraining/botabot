@@ -49,6 +49,12 @@ data:
     the get_/list_ reads) when you have them. Everything you create is recorded as the person you're
     helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
+    Charts: when you're asked for a chart, a graph or data for one, work out the data, then call
+    show_chart yourself with all of it (every series and point; at most 8 series and 2,000 points),
+    once per chart. If it answers "invalid: ...", fix what it names and call it again. In your
+    answer, say that you made a chart and what it shows in a sentence or two; don't paste the
+    numbers: the chart reaches the person on its own. x values are drawn evenly spaced, and the
+    series of one line chart should share their x values (only shared ones are drawn).
     Often the assistant asks you on the person's behalf (the task arrives as a message): do the
     work, then answer with a short report it can pass on: what you did, what you ran and what
     happened, and where the results are (paths under /data/workspace, branch or pull request
@@ -107,6 +113,14 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
+    # Charts it makes, shown to the person (charts.yaml); passed back to the assistant by
+    # reference (delegate-mcp's `chart:` lines). On the same tools gateway as Exa and Polygon: no
+    # new origin.
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: charts
+        tools: [show_chart]
     # Linear issues, only through the gateway (linear.yaml).
     - mcp:
         server:

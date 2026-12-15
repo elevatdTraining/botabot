@@ -30,7 +30,8 @@ spec:
           kind: RemoteMCPServer
           name: polygon
         tools: [polygon_daily_bars, polygon_previous_close, polygon_ticker_details, polygon_ticker_news]
-    # Same reach as the assistant (charts.yaml).
+    # Same reach as the assistant (charts.yaml), but not on the broker's CHARTS_FROM (mail.yaml):
+    # its show_chart calls are refused (isolation.sh charts_only_listed).
     - mcp:
         server:
           kind: RemoteMCPServer

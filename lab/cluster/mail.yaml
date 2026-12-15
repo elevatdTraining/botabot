@@ -188,6 +188,11 @@ spec:
           env:
             # /link/taint/summary asks kagent here, with the caller's own token, whose conversation it is.
             - {name: KAGENT_GATEWAY_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
+            # Who may call show_chart on the tools gateway's charts route (charts.yaml): the
+            # assistant, and the coder, which shows the charts it makes itself (delegate-mcp passes
+            # them back by reference). Not the probe: it holds the tools gateway's origin (Exa,
+            # Polygon, Linear) and is the agent the isolation check proves refused.
+            - {name: CHARTS_FROM, value: "kagent/assistant,kagent/coder"}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
           securityContext:

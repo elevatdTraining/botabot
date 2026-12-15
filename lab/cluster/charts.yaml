@@ -1,4 +1,4 @@
-# Native charts: the assistant's `show_chart` tool, and nothing else. Our own tiny MCP server
+# Native charts: the assistant's and the coder's `show_chart` tool, and nothing else. Our own tiny MCP server
 # (connectors/charts/, Rust) checks a chart against the v1 schema (connectors/chart-spec/) and
 # answers "shown" or "invalid: ..."; the desktop app draws the call's arguments from the
 # conversation's history. The server holds nothing and calls nothing: no key, no upstream, no
@@ -9,13 +9,18 @@
 #                                                    (only CHARTS_FROM's agents), then
 #                                                    Authorization removed
 #
-# Only the assistant (and kagent/probe, its mirror for the isolation proof) may call it: the
-# actor token's session is resolved by the broker, whose CHARTS_FROM lists those two. show_chart
+# Only the assistant and the coder may call it: the actor token's session is resolved by the
+# broker, whose CHARTS_FROM (set in mail.yaml) lists those two. The coder shows the charts it
+# makes itself; delegate-mcp passes them back to the assistant as `chart:` lines (the
+# conversation and call ids, from kagent), the assistant shows each with `{"ref": ...}`, and the
+# app loads the chart from the coder's history only when that conversation is one of the
+# asking conversation's own children. kagent/probe holds the tools gateway's origin too (Exa,
+# Polygon, Linear) but is not on CHARTS_FROM: the isolation check proves it refused. show_chart
 # sends nothing outside the cluster, so it is not an outbound tool: after mail it is never held
 # for the person's confirmation (it is not in the broker's GATED_TOOLS).
 #
 # Image built on the VM from `git archive HEAD` and loaded into kind (an ordinary pod):
-#   docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.1.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.1.0
+#   docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.2.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.2.0
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -44,7 +49,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: charts-mcp
-          image: botabot/charts-mcp:0.1.0
+          image: botabot/charts-mcp:0.2.0
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}

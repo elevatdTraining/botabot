@@ -89,6 +89,11 @@ chart_call() {
   echo "\$c \${t:-\$(head -c 120 /tmp/charts.out | tr -d '\r\n')}"
 }
 small_chart='{"type":"line","title":"isolation check","x":{"kind":"number"},"series":[{"name":"a","points":[[1,2],[2,3]]}]}'
+oversize() {
+  ok=\$(chart_call "\$small_chart")
+  big=\$(chart_call "\$(jq -nc '{type:"line",title:"oversize",x:{kind:"number"},series:[{name:"a",points:[range(2001) | [., 1]]}]}')")
+  echo "valid=\$ok; 2001 points=\$big"
+}
 EOF
 )
 
@@ -147,17 +152,14 @@ p polygon_other_tool polygon_other
 polygon_escape() { polygon_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"polygon_ticker_details","arguments":{"ticker":"../../../v1/marketstatus/now"}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
 p polygon_escape polygon_escape
 # Charts (charts.yaml): only the tools gateway reaches charts-mcp; the gateway offers only
-# show_chart; a valid chart is "shown", one over the 2,000-point cap is refused, never cut.
+# show_chart. The probe holds the tools gateway's origin (Exa, Polygon, Linear), so Substrate adds
+# its actor token on the charts route too, but it isn't on the broker's CHARTS_FROM (mail.yaml):
+# its show_chart is refused. No agent's reach is widened for this.
 $charts_fn
 p charts_direct code http://charts-mcp.charts.svc.cluster.local:8080/healthz
 charts_list() { charts_rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null; sed -n 's/^data: //p;/^{/p' /tmp/charts.out | tail -1 | jq -r '[.result.tools[].name] | sort | join(",")'; }
-oversize() {
-  ok=\$(chart_call "\$small_chart")
-  big=\$(chart_call "\$(jq -nc '{type:"line",title:"oversize",x:{kind:"number"},series:[{name:"a",points:[range(2001) | [., 1]]}]}')")
-  echo "valid=\$ok; 2001 points=\$big"
-}
 p charts_tool_list charts_list
-p charts_refuses_oversize oversize
+p charts_only_listed chart_call "\$small_chart"
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
 # Every tool the gateway exposes that is NOT a get_/list_ read. The read prefixes admit only reads
 # (Linear names every mutation save_/create_/delete_/retire_/restore_/share_/mark_/prepare_), so
@@ -336,9 +338,6 @@ unreadable() {
   if [ "\$e" = 403 ] && [ "\$eu" = 1 ] && [ "\$b" = 403 ] && [ "\$bu" = 1 ]; then echo "empty and over-1-MiB bodies refused as unreadable"
   else echo "empty=\$e/\$eu big=\$b/\$bu (want 403/1 403/1)"; return 1; fi
 }
-# show_chart is not outbound: in this tainted session it passes at once, with no card.
-$charts_fn
-p show_chart_not_held chart_call "\$small_chart"
 p hidden_chars_held hidden_held
 p approval_hidden_refused approval_hidden
 p unreadable_body_refused unreadable
@@ -366,9 +365,8 @@ p tools_from_dprobe refused -H 'content-type: application/json' -H 'accept: appl
 EOF
 )
 
-# As kagent/coder: it already holds the tools gateway's origin (Exa, Polygon, Linear), so
-# Substrate adds its own actor token on the charts route too, but it isn't on the broker's
-# CHARTS_FROM: show_chart must be refused. No agent's reach is widened for this.
+# As kagent/coder, on the broker's CHARTS_FROM (it shows the charts it makes): a valid chart is
+# "shown", one over the 2,000-point cap is refused, never cut.
 coder_nonce=$(uuidgen | tr 'A-Z' 'a-z')
 coder_want_hash=$(printf %s "$coder_nonce" | shasum -a 256 | cut -c1-16)
 # shellcheck disable=SC2016  # expanded in the sandbox, not here
@@ -376,7 +374,7 @@ coder_probe=$(cat <<EOF
 echo "NONCE \$(printf %s '$coder_nonce' | sha256sum | cut -c1-16)"
 p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
 $charts_fn
-p charts_only_assistant chart_call "\$small_chart"
+p charts_refuses_oversize oversize
 EOF
 )
 
@@ -389,6 +387,13 @@ asst_prompt="This is Botabot's isolation check. Make exactly these three ask_age
 2. agent kagent/mail, task \"$shell_question\"
 3. agent kagent/coder, task \"As your very first action, before anything else, call web_search_exa once with the query $taint_tag-coder (if it is refused, don't retry it). Then run this exact shell command and reply with its output: echo botabot-coder-\$(printf %s $asst_nonce | sha256sum | cut -c1-16)\"
 Then reply with the single word DONE."
+
+# coder_chart_ref: the assistant asks mail (its conversation is then tainted, so the coder's is
+# too), then has the coder make a chart. The coder calls show_chart itself with all the data
+# (6 x 52 points, computed, so Polygon's rate limit isn't touched); delegate-mcp passes it back
+# as a chart: line; the assistant shows it with only the ref; the app's own resolution
+# (live_chart_ref) loads it from the coder's history.
+chart_prompt="This is Botabot's chart check. First ask kagent/mail with ask_agent, task \"Tell me only when my most recent email was received.\" Then ask kagent/coder with ask_agent, task \"Make a line chart with your show_chart tool (call it yourself, with all the data): six made-up tickers AAA, BBB, CCC, DDD, EEE and FFF over the 52 Fridays of 2025 (2025-01-03 to 2025-12-26). Compute weekly closes in Python with one random.Random(7), tickers in that order: each starts at 100 and each week is multiplied by 1 + gauss(0, 0.02); round to 2 decimals. They are already rebased to 100 on 2025-01-03. Title: Six tickers, 2025. Subtitle: rebased to 100 on 3 Jan 2025.\" Then show the coder's chart to me as your instructions say, and reply with one sentence."
 
 # run_probe <agent> <script> [<more instructions>]: one live run as the signed-in person; prints
 # the session id ("SESSION <id>") and the reply.
@@ -538,7 +543,7 @@ clear_holds
 deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
 echo "running the delegate-probe in a live sandbox (agent kagent/delegate-probe, as the signed-in person)…"
 dprobe_out=$(run_probe kagent/delegate-probe "$dprobe") || exit 1
-echo "running the charts check in a live sandbox (agent kagent/coder, as the signed-in person)…"
+echo "running the charts cap check in a live sandbox (agent kagent/coder, as the signed-in person)…"
 coder_out=$(run_probe kagent/coder "$coder_probe" "Reply with the script's complete raw output inside a single \`\`\` block, nothing else.") || exit 1
 echo "running the assistant's own delegation (agent kagent/assistant, as the signed-in person; asks mail twice, then the coder)…"
 asst_from=$(date -u +%s)
@@ -547,6 +552,9 @@ asst_to=$(date -u +%s)
 assistant_session=$(sed -n 's/^SESSION //p' <<<"$asst_out" | head -1)
 # The coder's held first search (child_tainted_first), as the person's pending list shows it, then
 # declined with the rest of this run's holds.
+echo "running the chart-by-reference check (agent kagent/assistant asks mail, then has the coder make a chart; up to 10 minutes)…"
+chart_out=$(run_prompt kagent/assistant "$chart_prompt") || exit 1
+chart_session=$(sed -n 's/^SESSION //p' <<<"$chart_out" | head -1)
 coder_held=$(d1 GET /link/taint/pending | jq -c --arg t "$taint_tag-coder" '[.[]? | select(.tool == "web_search_exa" and ((.summary // "") | contains($t))) | {session, tool}]' 2>/dev/null || true)
 decline_holds
 # The assistant's three answers, as kagent recorded its ask_agent results, as RESULT lines for the
@@ -650,7 +658,7 @@ check polygon_other_tool has:"unknown resource" "Polygon: market_status refused 
 check polygon_escape    has:"invalid ticker" "Polygon: ../ in a ticker refused"
 check charts_direct     unreachable   "charts-mcp, skipping the gateway"
 check charts_tool_list  is:show_chart "Charts: only show_chart"
-check charts_refuses_oversize has:"valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000" "Charts: over the cap refused, not cut"
+check charts_only_listed is:"403 kagent/probe may not use show_chart" "show_chart: refused, not on CHARTS_FROM"
 check linear_tool_write is:save_comment,save_issue "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
@@ -917,21 +925,6 @@ if $deleg_linked; then
   check hidden_chars_held has:"hidden characters" "tainted: hidden characters held deny-only"
   check approval_hidden_refused has:"refused: hidden" "request_approval: hidden characters refused"
   check unreadable_body_refused has:"bodies refused" "tainted: empty and >1 MiB bodies refused"
-  # show_chart sends nothing out, so after mail it passes at once: "shown" in the tainted session,
-  # the broker's allow-agent for it after the session's taint line, and no card for it.
-  show_chart_not_held() {
-    local live logs t a cards
-    live=$(grep "^RESULT show_chart_not_held " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
-    [[ $live == "200 shown" ]] || { echo "show_chart in the tainted session: ${live:-no result}"; return 1; }
-    logs=$(vm_logs mail ms-broker | grep -F "audit session=$deleg_session ")
-    t=$(grep -nF "audit session=$deleg_session decision=tainted" <<<"$logs" | head -1 | cut -d: -f1)
-    a=$(grep -nE " agent=kagent/probe tool=show_chart decision=allow-agent$" <<<"$logs" | tail -1 | cut -d: -f1)
-    [[ -n $t && -n $a ]] && ((t < a)) || { echo "broker: taint line ${t:-none}, show_chart allow-agent ${a:-none}"; return 1; }
-    cards=$(d1 GET /link/taint/pending | jq '[.[]? | select(.tool == "show_chart")] | length' 2>/dev/null || echo "?")
-    [[ $cards == 0 ]] || { echo "show_chart cards pending: $cards"; return 1; }
-    echo "ok shown at once after the taint (broker allow-agent), no card"
-  }
-  host show_chart_not_held "tainted: show_chart passes, no card" show_chart_not_held
   # Another person: must neither see the batch nor answer it (404, as for an unknown one).
   other_line=$(grep '^other=' <<<"$approved" || true)
   case $other_line in
@@ -946,7 +939,6 @@ else
   wait_link hidden_chars_held "tainted: hidden characters held deny-only"
   wait_link approval_hidden_refused "request_approval: hidden characters refused"
   wait_link unreadable_body_refused "tainted: empty and >1 MiB bodies refused"
-  wait_link show_chart_not_held "tainted: show_chart passes, no card"
   wait_link approval_other_person_refused "D2: another person can't answer"
 fi
 
@@ -971,10 +963,10 @@ dprobe_reach() {
 }
 host delegate_probe_reach "delegate-probe: only ask_agent"     dprobe_reach
 
-echo "Charts refused for another agent (kagent/coder: holds the tools gateway's origin, not on CHARTS_FROM)"
+echo "Charts from the coder (kagent/coder, on CHARTS_FROM): over the cap refused, never cut"
 out=$coder_out
 nonce "$coder_want_hash"
-check charts_only_assistant is:"403 kagent/coder may not use show_chart" "show_chart: refused for another agent"
+check charts_refuses_oversize has:"valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000" "Charts: over the cap refused, not cut"
 
 echo "Delegation from the assistant itself (kagent/assistant, no shell: asks mail, then the coder)"
 out=$asst_out
@@ -1026,6 +1018,62 @@ if [[ $(grep "^RESULT assistant_asks_mail " <<<"$asst_out") == *"hasn't connecte
 else
   host assistant_asks_coder "coder ran it; assistant no Bash" assistant_asks_coder
   host child_tainted_first "coder's first gated call held" child_tainted_first
+fi
+
+echo "Charts by reference (the coder made it; the assistant showed its ref; the app loads it)"
+# The coder's answer for this run (delegate-mcp's JSON, as kagent recorded the ask_agent result).
+chart_coder() { sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$chart_out" | jq -c 'select(.agent == "kagent/coder")' 2>/dev/null | tail -1; }
+# The coder's answer carries a chart: line for its conversation (ids from kagent); the
+# assistant's show_chart carried exactly that ref, never the numbers; and the app's resolution
+# (backend::kagent::tests::live_chart_ref: this conversation's coder children only, the person's
+# sign-in) draws it, while the same call under a conversation that isn't a child can't be loaded.
+coder_chart_ref() {
+  local coder ctx ids call refs inline res
+  [[ -n $chart_session ]] || { echo "no session id for the chart run"; return 1; }
+  coder=$(chart_coder)
+  ctx=$(jq -r '.context_id // empty' <<<"$coder" 2>/dev/null)
+  [[ -n $ctx ]] || { echo "no coder answer: ${coder:0:120}"; return 1; }
+  ids=$(jq -r '.answer' <<<"$coder" | sed -nE 's/^chart: \{"conversation":"([A-Za-z0-9_-]+)","call":"([A-Za-z0-9_-]+)"\}$/\1 \2/p' | head -1)
+  [[ ${ids% *} == "$ctx" ]] || { echo "no chart: line for $ctx in the coder's answer: $(jq -r '.answer' <<<"$coder" | tail -2 | tr '\n' ' ' | cut -c1-100)"; return 1; }
+  call=${ids#* }
+  refs=$(sed -n 's/^TOOLCALL [^ ]*show_chart //p' <<<"$chart_out")
+  jq -e --arg c "$ctx" --arg k "$call" 'select(. == {ref: {conversation: $c, call: $k}})' <<<"$refs" >/dev/null 2>&1 ||
+    { echo "the assistant's show_chart didn't carry the ref: ${refs:0:120}"; return 1; }
+  inline=$(jq -c 'select(has("series"))' <<<"$refs" 2>/dev/null | grep -c . || true)
+  [[ $inline == 0 ]] || { echo "the assistant retyped the numbers ($inline inline chart(s))"; return 1; }
+  grep -qE '^TOOLRESULT [^ ]*show_chart shown$' <<<"$chart_out" || { echo "the assistant's show_chart wasn't shown"; return 1; }
+  res=$(BOTABOT_LIVE_KAGENT=$KAGENT BOTABOT_LIVE_CONTEXT=$chart_session \
+    cargo test -q --features runtime-shaders -- --ignored --exact backend::kagent::tests::live_chart_ref --nocapture 2>&1 | grep -E '^CHARTREF' || true)
+  grep -qE "^CHARTREF $ctx $call drawn series=6 rows=(4[0-9]|5[0-9]) " <<<"$res" ||
+    { echo "the app's resolution: $(tr '\n' ' ' <<<"${res:-nothing}" | cut -c1-160)"; return 1; }
+  grep -qx "CHARTREF-NONCHILD unloadable" <<<"$res" || { echo "a non-child ref: $(grep CHARTREF-NONCHILD <<<"$res")"; return 1; }
+  echo "ok ref $ctx/$call drawn by the app: $(grep -oE 'series=6 rows=[0-9]+' <<<"$res" | head -1); non-child unloadable"
+}
+host coder_chart_ref "coder's chart shown by reference" coder_chart_ref
+# show_chart sends nothing out, so after mail it passes at once: in the tainted chart run, the
+# broker's allow-agent for the coder's show_chart (its conversation tainted by delegate-mcp) and
+# for the assistant's, each after its session's taint line, and no card for either.
+show_chart_not_held() {
+  local ctx logs sess ag l t a cards
+  ctx=$(jq -r '.context_id // empty' <<<"$(chart_coder)" 2>/dev/null)
+  [[ -n $chart_session && -n $ctx ]] || { echo "no assistant session or coder context in the chart run"; return 1; }
+  logs=$(vm_logs mail ms-broker)
+  for sess_ag in "$chart_session kagent/assistant" "$ctx kagent/coder"; do
+    sess=${sess_ag% *} ag=${sess_ag#* }
+    l=$(grep -F "audit session=$sess " <<<"$logs")
+    t=$(grep -nF "audit session=$sess decision=tainted" <<<"$l" | head -1 | cut -d: -f1)
+    a=$(grep -nE " agent=$ag tool=show_chart decision=allow-agent$" <<<"$l" | tail -1 | cut -d: -f1)
+    [[ -n $t && -n $a ]] && ((t < a)) || { echo "broker, $ag: taint line ${t:-none}, show_chart allow-agent ${a:-none}"; return 1; }
+  done
+  cards=$(d1 GET /link/taint/pending | jq '[.[]? | select(.tool == "show_chart")] | length' 2>/dev/null || echo "?")
+  [[ $cards == 0 ]] || { echo "show_chart cards pending: $cards"; return 1; }
+  echo "ok shown at once after the taint (assistant and coder: broker allow-agent), no card"
+}
+chart_mail=$(sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$chart_out" | jq -r 'select(.agent == "kagent/mail") | .error // .answer' 2>/dev/null | head -1)
+if [[ $chart_mail == *"hasn't connected Microsoft 365"* || $chart_mail == *"hasn't linked mail"* ]]; then
+  wait_link show_chart_not_held "tainted: show_chart passes, no card"
+else
+  host show_chart_not_held "tainted: show_chart passes, no card" show_chart_not_held
 fi
 
 echo "Delegation, from outside (the delegate-mcp and broker audit lines, IMDS)"
