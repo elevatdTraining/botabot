@@ -23,6 +23,8 @@
 #       child conversations, (person, caller, parent session, target) → context id and a binding
 #         hash, ids only ──▶ one ConfigMap per parent in this namespace (CHILDREN_STORE), so a
 #         restart continues them
+#       each new child conversation ──▶ meter :9102 POST /internal/child (METER_CHILD_TOKEN plus the
+#         person's token, so meter checks both ids are theirs; meter.yaml), once, ids only
 #       request_approval (D2, APPROVAL_FROM only) ──▶ ms-broker :8083 POST /approval (one card for
 #         every planned call), then GET /approval/<id>?wait=120 (long-poll; the route's request
 #         timeout is 0s, the MCP backend's 330s, and the assistant's MCP client's 330 s:
@@ -31,13 +33,14 @@
 # delegate-mcp holds no credential of the person's: each call brings the person's token, used for
 # that call only. Its own service account may only read and write ConfigMaps in this namespace
 # (the child conversations' ids). Its egress is only DNS, the kagent gateway, the broker's taint
-# API and the Kubernetes API (egress.py).
+# API, meter's internal port and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.6.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.6.0
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.7.0 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.7.0
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
-# mail.yaml (the broker's :8082 and :8083) and before assistant.yaml and probe.yaml.
+# mail.yaml (the broker's :8082 and :8083) and meter.yaml (meter, and the meter-child-token
+# Secret copied here) and before assistant.yaml and probe.yaml.
 #
 # --- The workload ---
 apiVersion: v1
@@ -98,7 +101,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.6.0
+          image: botabot/delegate-mcp:0.7.0
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -129,6 +132,11 @@ spec:
             # resumes the turn with the app's message.
             - {name: APPROVAL_FROM, value: "kagent/assistant,kagent/probe"}
             - {name: APPROVAL_WAIT_SECS, value: "120"}
+            # Conversation info: each new child conversation is reported to meter once (parent,
+            # child, agent), so the parent's usage includes it. Not reported if unset.
+            - {name: METER_URL, value: "http://meter.meter.svc.cluster.local:9102"}
+            - name: METER_CHILD_TOKEN
+              valueFrom: {secretKeyRef: {name: meter-child-token, key: token}}
           readinessProbe:
             tcpSocket: {port: http}
           securityContext:

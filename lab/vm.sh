@@ -7,7 +7,7 @@
 #   lab/vm.sh identity   # attach the broker's managed identity (made by lab/tofu, agents.tf) to the VM
 #   lab/vm.sh ssh        # shell on the VM (over Tailscale once it's on your tailnet)
 #   lab/vm.sh tailnet    # serve the lab's UIs and kagent on your tailnet (after `tailscale up`)
-#   lab/vm.sh images     # build our images (ms-broker, delegate-mcp, mail-mcp, git-broker) on the VM
+#   lab/vm.sh images     # build our images (ms-broker, delegate-mcp, mail-mcp, git-broker, meter, namer) on the VM
 #                        # from the committed tree (git archive HEAD) and load them into kind
 #   lab/vm.sh tunnel     # without Tailscale: forward the lab's ports to localhost (TUNNEL_PORTS)
 #   lab/vm.sh allow-ip   # without Tailscale: re-open public SSH for your current IP
@@ -65,7 +65,7 @@ attach_identity() {
 
 # Image tags lab/cluster/*.yaml expect. Built from HEAD, never the working tree, so lab/out (live
 # credentials) can't reach the VM; each Dockerfile's .dockerignore narrows the context further.
-IMAGES=${IMAGES:-"ms-broker:0.4 delegate-mcp:0.4.1 mail-mcp:0.2 git-broker:0.7"}
+IMAGES=${IMAGES:-"ms-broker:0.4 delegate-mcp:0.7.0 mail-mcp:0.2 git-broker:0.7 meter:0.1.1 namer:0.1.1"}
 build_images() {
   local tgz dir
   tgz=$(mktemp -t botabot-images.XXXXXX)
@@ -85,6 +85,8 @@ for img in $IMAGES; do
     delegate-mcp) docker build -q -f connectors/delegate/Dockerfile -t "botabot/$img" . ;;
     mail-mcp) docker build -q -f connectors/mail/Dockerfile -t "botabot/$img" . ;;
     git-broker) docker build -q -t "botabot/$img" lab/git-broker ;;
+    meter) docker build -q -f connectors/meter/Dockerfile -t "botabot/$img" . ;;
+    namer) docker build -q -f connectors/meter/Dockerfile --target namer -t "botabot/$img" . ;;
     *) echo "unknown image $img" >&2; exit 1 ;;
   esac
   tags+=("botabot/$img")

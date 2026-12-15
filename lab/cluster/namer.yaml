@@ -1,0 +1,235 @@
+# namer: a short name for a conversation, from its first messages, by Haiku (Conversation info,
+# docs/superpowers/specs/2026-12-14-conversation-info-design.md). Code: connectors/meter
+# (src/bin/namer.rs, the `namer` Docker target). Needs meter.yaml (namespace, the namer Service,
+# the meter-naming-token Secret) and the kagent route's POST /namer rule (kagent-gateway.yaml).
+#
+#   Botabot ──Entra token──▶ agentgateway "kagent" POST /namer ──▶ namer :8080
+#     namer asks kagent (get_session, the person's own token, through that gateway) whether the
+#     conversation is theirs (else 404), then
+#   namer ──Authorization: Bearer <its projected ServiceAccount token, audience llm-namer>──▶
+#     agentgateway "llm" POST /namer/v1/messages   (HTTPRoute namer, below)
+#       1. llm-namer: the token must be the cluster's, audience llm-namer, subject exactly
+#          system:serviceaccount:meter:namer (anything else 401/403); 60 calls a minute in all
+#       2. llm-guard-namer: llm-guard checks the request, as on the sandboxes' route (fail closed)
+#       3. path rewritten to /v1/messages; backend anthropic-namer: the model is always
+#          claude-haiku-5-5, max_tokens always 24, tools always none, whatever the request says;
+#          the same WIF credential as the sandboxes' backend (Secret anthropic-wif-token)
+#   ──▶ api.anthropic.com
+#   namer ──POST /internal/naming (meter-naming-token)──▶ meter :9102 (its usage, ids and counts)
+#
+# The sandboxes' route (`anthropic`, llm-gateway.yaml) and its policies (llm-actors, llm-guard) are
+# untouched: this is a second route and a second backend object. Why a second backend: a backend's
+# own policies win over route-level ones, so pinning the model on the shared `anthropic` backend
+# would pin every agent's model too, and a route-level pin would be overridden by it.
+#
+# namer holds no key. Its only credential is the projected token (10 minutes, rotated by the
+# kubelet, never the default ServiceAccount token: automount is off), good only for this route.
+# Its reach: in, :8080 from the kagent gateway only; out, DNS and the kagent gateway (egress.py,
+# the whole meter namespace) plus, for namer's pods only, the llm gateway :8080 and meter :9102
+# (namer-egress below). No internet, no IMDS.
+#
+# Rendered with the cluster's ServiceAccount signing keys (public keys; the issuer's JWKS needs
+# authentication to fetch, so the gateway gets them inline). Apply over ssh on the VM:
+#   SA_JWKS=$(kubectl get --raw /openid/v1/jwks) envsubst '$SA_JWKS' < lab/cluster/namer.yaml | kubectl apply -f -
+# and again if the cluster's signing key ever changes (kind keeps it for the cluster's life).
+#
+# --- The workload (namespace meter) ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: namer
+  namespace: meter
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: namer
+  namespace: meter
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: namer}
+  template:
+    metadata:
+      labels: {app: namer}
+    spec:
+      serviceAccountName: namer
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: namer
+          image: botabot/namer:0.1.1
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: KAGENT_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
+            - {name: NAMER_LLM_URL, value: "http://llm.agentgateway-system.svc.cluster.local:8080/namer/v1/messages"}
+            - {name: METER_URL, value: "http://meter.meter.svc.cluster.local:9102"}
+            - name: METER_NAMING_TOKEN
+              valueFrom: {secretKeyRef: {name: meter-naming-token, key: token}}
+            # The gateway pins the model anyway (anthropic-namer); this keeps namer's own usage
+            # report naming the model actually used.
+            - {name: NAMER_MODEL, value: claude-haiku-5-5}
+            - {name: NAMER_SA_TOKEN_FILE, value: /var/run/secrets/llm-namer/token}
+            - {name: RUST_LOG, value: info}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          volumeMounts:
+            - {name: llm-namer, mountPath: /var/run/secrets/llm-namer, readOnly: true}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: llm-namer
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: llm-namer
+                  expirationSeconds: 600
+                  path: token
+---
+# Only the kagent gateway (the person's sign-in checked there) reaches namer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: namer-ingress
+  namespace: meter
+spec:
+  podSelector: {matchLabels: {app: namer}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+# namer's reach beyond the namespace's (egress.py: DNS and the kagent gateway): the llm gateway's
+# listener (where only the namer route accepts its token) and meter's internal port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: namer-egress
+  namespace: meter
+  labels: {botabot.dev/policy: egress}
+spec:
+  podSelector: {matchLabels: {app: namer}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: llm}
+      ports:
+        - {port: 8080, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app: meter}
+      ports:
+        - {port: 9102, protocol: TCP}
+---
+# --- The model route (namespace agentgateway-system, gateway llm) ---
+# Same upstream and credential as `anthropic` (llm-gateway.yaml), with the request fixed here.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: anthropic-namer
+  namespace: agentgateway-system
+spec:
+  ai:
+    provider:
+      anthropic:
+        model: claude-haiku-5-5   # whatever model the request names
+  policies:
+    auth:
+      secretRef:
+        name: anthropic-wif-token
+    ai:
+      routes:
+        /v1/messages: Messages    # nothing else (no count_tokens, no batches)
+      overrides:
+        - {field: max_tokens, value: 24}
+        - {field: tools, value: []}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: namer
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: llm
+  rules:
+    - matches:
+        - {method: POST, path: {type: Exact, value: /namer/v1/messages}}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplaceFullPath, replaceFullPath: /v1/messages}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: anthropic-namer}
+      timeouts:
+        request: 30s
+---
+# Only namer's own projected token: signed by this cluster, audience llm-namer, subject namer's
+# ServiceAccount. No token or a bad one: 401; another ServiceAccount's: 403. The token is dropped
+# before the upstream (the backend's credential replaces it). 60 calls a minute in all: namer caps
+# itself at 8 in flight, and the kagent route limits each person to 10 a minute.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-namer
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: namer}
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      providers:
+        - issuer: https://kubernetes.default.svc.cluster.local
+          audiences: [llm-namer]
+          jwks:
+            inline: '${SA_JWKS}'
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - 'jwt.sub == "system:serviceaccount:meter:namer"'
+    rateLimit:
+      local:
+        - {requests: 60, burst: 10, unit: Minutes}
+---
+# llm-guard on this route too (llm-guard.yaml; its ReferenceGrant admits any policy here). ext_authz
+# sees the path before the route's rewrite, and llm-guard passes only /v1/messages, so it is asked
+# about /v1/messages: the one path this route matches is sent upstream as exactly that.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-guard-namer
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: namer}
+  traffic:
+    extAuth:
+      backendRef: {kind: Service, name: llm-guard, namespace: llm-guard, port: 8080}
+      failureMode: FailClosed
+      forwardBody:
+        maxSize: 33554432
+      http:
+        allowedRequestHeaders: [content-encoding, x-forwarded-for]
+        path: '"/v1/messages"'

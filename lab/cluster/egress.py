@@ -3,7 +3,7 @@
 import json, pathlib
 
 NAMESPACES = ["agentgateway-system", "ate-system", "default", "delegate", "git-broker", "kagent",
-              "kube-node-lease", "kube-public", "kube-system", "llm-guard", "local-path-storage", "mail",
+              "kube-node-lease", "kube-public", "kube-system", "llm-guard", "local-path-storage", "mail", "meter",
               "podcertificate-controller-system", "polygon", "tailscale"]
 # kube-system: only CoreDNS is a pod-network pod there (etcd, the API server, controller manager,
 # scheduler, kindnet and kube-proxy are host-network: NetworkPolicy doesn't apply to them, and they
@@ -31,7 +31,15 @@ NARROW = {
                   "ports": [{"protocol": "TCP", "port": 8083}]},
                  {"to": [pods("mail", {"app": "ms-broker"})], "ports": [{"protocol": "TCP", "port": 8083}]},
                  {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
-                 {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}],
+                 {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]},
+                 # meter's internal port: one report per new child conversation (meter.yaml).
+                 {"to": [pods("meter", {"app": "meter"})], "ports": [{"protocol": "TCP", "port": 9102}]}],
+    # meter (and namer, namer.yaml): only the kagent gateway (ownership checks with the caller's
+    # own token). namer's extra reach (the llm gateway's namer route, meter :9102) is its own
+    # policy in namer.yaml, for that pod only.
+    "meter": [DNS,
+              {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
+               "ports": [{"protocol": "TCP", "port": 8083}]}],
 }
 # (namespace, pod selector, ports, extra egress rules)
 INTERNET = [

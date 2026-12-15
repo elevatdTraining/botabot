@@ -1,0 +1,261 @@
+# meter: model usage per conversation, and the app's per-conversation notes (Conversation info,
+# docs/superpowers/specs/2026-12-14-conversation-info-design.md). Code: connectors/meter.
+#
+#   llm gateway ──access-log OTLP (usage records only)──▶ meter :9101 /v1/logs
+#     (AgentgatewayPolicy llm-meter below: tokens, model, response id and jwt.sub per model call;
+#      never a prompt, a reply or a token)
+#   delegate-mcp ──POST /internal/child (child token + the person's token)──▶ meter :9102
+#   namer ──POST /internal/naming (naming token)──▶ meter :9102                 (namer.yaml)
+#   Botabot ──Entra token──▶ agentgateway "kagent" ──▶ meter :8080 GET /usage/<ctx>,
+#     GET/PUT /conversation-meta/<ctx>  (rules in the kagent HTTPRoute, kagent-gateway.yaml, so the
+#     kagent-entra sign-in and role check covers them; meter asks kagent, through the same gateway
+#     with the person's own token, whether the conversation is theirs: anything else is 404)
+#
+# meter stores ids, model names and counts only (SQLite on a PVC): no message text, no names
+# typed by people, no tokens. One replica: the database is a single-writer file, and meter keeps
+# its own up/down intervals to flag usage it may have missed.
+#
+# Reach (all enforced here or in egress.py):
+#   in:  :8080 from the kagent gateway only; :9101 from the llm gateway only (OTLP has no
+#        authentication: this NetworkPolicy is the only thing keeping forged usage out);
+#        :9102 from delegate-mcp and namer only (each with its own bearer token too).
+#   out: DNS and the kagent gateway :8083 only (egress.py NARROW["meter"]): no internet, no
+#        kagent controller, no IMDS.
+#
+# Images, built on the VM from a `git archive` of the repo root and loaded into kind:
+#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.1 . && kind load docker-image --name botabot-lab botabot/meter:0.1.1
+#   docker build -f connectors/meter/Dockerfile --target namer -t botabot/namer:0.1.1 . && kind load docker-image --name botabot-lab botabot/namer:0.1.1
+#
+# Nothing here is templated: kubectl apply -f lab/cluster/meter.yaml (over ssh), after
+# egress.yaml (the namespace's default-deny) and before delegate.yaml (its METER_* env).
+#
+# Two random tokens, made on the VM, never printed or committed. After the namespace exists:
+#   ssh botabot@botabot-lab 'set -e
+#     kubectl -n meter get secret meter-child-token >/dev/null 2>&1 ||
+#       kubectl -n meter create secret generic meter-child-token --from-literal=token="$(openssl rand -hex 32)"
+#     kubectl -n meter get secret meter-naming-token >/dev/null 2>&1 ||
+#       kubectl -n meter create secret generic meter-naming-token --from-literal=token="$(openssl rand -hex 32)"
+#     kubectl -n meter get secret meter-child-token -o json |
+#       jq "{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: \"delegate\"}}" |
+#       kubectl apply -f - >/dev/null'
+# meter-child-token is copied to `delegate` (delegate-mcp's METER_CHILD_TOKEN); meter-naming-token
+# stays in `meter` (namer's METER_NAMING_TOKEN). meter refuses to start if the two are equal.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: meter
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: meter
+  namespace: meter
+automountServiceAccountToken: false
+---
+# USD per million tokens, by the model name the gateway reports (gen_ai.response.model, which for
+# Haiku 4.5 is the dated id). input = uncached input; cache_write = 5-minute cache writes (1.25 x
+# input). From Anthropic's price list on 2026-12-15; prompts over 100K tokens on Haiku 5.5 cost
+# more than this (not modelled). A model missing here shows tokens with no cost, and the app
+# labels the total "at least".
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-prices
+  namespace: meter
+data:
+  prices.toml: |
+    [models."claude-sonnet-5-5"]
+    input = 2.0
+    output = 10.0
+    cache_read = 0.10
+    cache_write = 2.50
+
+    [models."claude-haiku-4-5"]
+    input = 1.0
+    output = 5.0
+    cache_read = 0.10
+    cache_write = 1.25
+
+    [models."claude-haiku-4-5-20251001"]
+    input = 1.0
+    output = 5.0
+    cache_read = 0.10
+    cache_write = 1.25
+
+    [models."claude-haiku-5-5"]
+    input = 0.10
+    output = 0.50
+    cache_read = 0.01
+    cache_write = 0.125
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: meter-db
+  namespace: meter
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter
+  namespace: meter
+spec:
+  replicas: 1   # SQLite on a ReadWriteOnce volume: exactly one writer
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: meter}
+  template:
+    metadata:
+      labels: {app: meter}
+    spec:
+      serviceAccountName: meter
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: meter
+          image: botabot/meter:0.1.1
+          imagePullPolicy: Never
+          ports:
+            - {name: public, containerPort: 8080}
+            - {name: ingest, containerPort: 9101}
+            - {name: internal, containerPort: 9102}
+          env:
+            # Ownership checks: kagent MCP get_session through the Entra-checked gateway, with the
+            # caller's own token (never the controller directly).
+            - {name: KAGENT_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
+            - {name: METER_DB, value: /var/lib/meter/meter.db}
+            - {name: METER_PRICES, value: /etc/meter/prices.toml}
+            - name: METER_CHILD_TOKEN
+              valueFrom: {secretKeyRef: {name: meter-child-token, key: token}}
+            - name: METER_NAMING_TOKEN
+              valueFrom: {secretKeyRef: {name: meter-naming-token, key: token}}
+            - {name: RUST_LOG, value: info}
+          readinessProbe:
+            httpGet: {path: /healthz, port: public}
+          livenessProbe:
+            httpGet: {path: /healthz, port: internal}
+            periodSeconds: 30
+          volumeMounts:
+            - {name: db, mountPath: /var/lib/meter}
+            - {name: prices, mountPath: /etc/meter, readOnly: true}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: db
+          persistentVolumeClaim: {claimName: meter-db}
+        - name: prices
+          configMap: {name: meter-prices}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter
+  namespace: meter
+spec:
+  selector: {app: meter}
+  ports:
+    - {name: public, port: 8080, targetPort: public}
+    - {name: ingest, port: 9101, targetPort: ingest}
+    - {name: internal, port: 9102, targetPort: internal}
+---
+# namer's Service, here so the kagent route's /namer rule always resolves. Until namer.yaml is
+# applied it has no endpoints, and /namer answers 503 (after the sign-in check).
+apiVersion: v1
+kind: Service
+metadata:
+  name: namer
+  namespace: meter
+spec:
+  selector: {app: namer}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Who may reach meter, port by port. Kubelet probes come from the node and aren't affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meter-ingress
+  namespace: meter
+spec:
+  podSelector: {matchLabels: {app: meter}}
+  policyTypes: [Ingress]
+  ingress:
+    # The app's API, only through the kagent gateway (Entra sign-in and role checked there).
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
+      ports:
+        - {port: 8080, protocol: TCP}
+    # Usage records, only from the llm gateway's access-log exporter.
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: llm}
+      ports:
+        - {port: 9101, protocol: TCP}
+    # Child links and naming usage: delegate-mcp and namer only.
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: delegate}
+          podSelector:
+            matchLabels: {app: delegate-mcp}
+        - podSelector:
+            matchLabels: {app: namer}
+      ports:
+        - {port: 9102, protocol: TCP}
+---
+# The kagent route (its /usage/, /conversation-meta/ and /namer rules) and the llm gateway's
+# access-log policy may send to these Services.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-to-meter
+  namespace: meter
+spec:
+  from:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: agentgateway-system}
+    - {group: agentgateway.dev, kind: AgentgatewayPolicy, namespace: agentgateway-system}
+  to:
+    - {group: "", kind: Service, name: meter}
+    - {group: "", kind: Service, name: namer}
+---
+# Usage records: the llm gateway's access log, exported over OTLP/HTTP to meter. Gateway-wide (a
+# frontend policy), off the request path: a bounded queue that drops when meter is slow or down,
+# so model calls never wait on it (docs/superpowers/specs/2026-12-14-conversation-info-spike.md).
+# The filter sends only records with token counts: no 401s, llm-guard refusals, upstream errors
+# or count_tokens calls. meter counts only subjects actor/kagent/session-<id>; namer's own calls
+# (namer.yaml) report through /internal/naming instead.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-meter
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: Gateway, name: llm}
+  frontend:
+    accessLog:
+      otlp:
+        protocol: HTTP
+        path: /v1/logs
+        filter: has(llm.inputTokens) || has(llm.outputTokens)
+        backendRef: {kind: Service, name: meter, namespace: meter, port: 9101}
