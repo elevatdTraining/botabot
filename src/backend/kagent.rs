@@ -726,28 +726,7 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
     if proto != Proto::V1 {
         return Err(anyhow!("restoring history needs kagent 1.x"));
     }
-    let mut tasks = Vec::new();
-    let mut page_token = String::new();
-    loop {
-        let body = rpc("ListTasks", json!({
-            "contextId": context,
-            "historyLength": 100,
-            "includeArtifacts": true,
-            "pageSize": 100,
-            "pageToken": page_token,
-        }));
-        let mut resp = post(&target.endpoint(proto), &body, false, token.as_deref(), proto)?;
-        let reply: Value = resp.body_mut().read_json()?;
-        if let Some(err) = reply.get("error") {
-            return Err(anyhow!("kagent couldn't list this session's turns: {err}"));
-        }
-        let result = reply.get("result").cloned().unwrap_or(Value::Null);
-        tasks.extend(result.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default());
-        page_token = result.get("nextPageToken").and_then(Value::as_str).unwrap_or_default().to_owned();
-        if page_token.is_empty() {
-            break;
-        }
-    }
+    let tasks = list_tasks(&target, token.as_deref(), proto, context)?;
     if tasks.is_empty() {
         return Err(anyhow!(
             "kagent has no turns for session {context}; it may have been deleted with its agent"
@@ -762,6 +741,69 @@ pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>>
         _ => true,
     });
     Ok(events)
+}
+
+/// Every turn (task) of conversation `context`, with its history and artifacts, as the token's
+/// person may see it (kagent shows only their own).
+fn list_tasks(target: &Target, token: Option<&str>, proto: Proto, context: &str) -> anyhow::Result<Vec<Value>> {
+    let mut tasks = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let body = rpc("ListTasks", json!({
+            "contextId": context,
+            "historyLength": 100,
+            "includeArtifacts": true,
+            "pageSize": 100,
+            "pageToken": page_token,
+        }));
+        let mut resp = post(&target.endpoint(proto), &body, false, token, proto)?;
+        let reply: Value = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_json()?;
+        if let Some(err) = reply.get("error") {
+            return Err(anyhow!("kagent couldn't list this session's turns: {err}"));
+        }
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
+        tasks.extend(result.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default());
+        page_token = result.get("nextPageToken").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if page_token.is_empty() {
+            break;
+        }
+    }
+    Ok(tasks)
+}
+
+/// A `show_chart` call's arguments in some stored turns, by the call's id: an artifact part of
+/// type `function_call` whose tool is `show_chart` (any prefix). Arguments kept as text are
+/// parsed. None when there is no such call.
+pub fn find_chart_call(tasks: &[Value], call: &str) -> Option<Value> {
+    tasks
+        .iter()
+        .flat_map(|t| t.get("artifacts").and_then(Value::as_array).into_iter().flatten())
+        .flat_map(|a| a.get("parts").and_then(Value::as_array).into_iter().flatten())
+        .filter(|p| p.pointer("/metadata/kagent.dev~1a2a~1part-type").and_then(Value::as_str) == Some("function_call"))
+        .filter_map(|p| p.get("data"))
+        .find(|d| {
+            d.get("id").and_then(Value::as_str) == Some(call)
+                && d.get("name").and_then(Value::as_str).is_some_and(crate::chart_view::is_show_chart)
+                && d.get("response").is_none()
+        })
+        .and_then(|d| match d.get("args")? {
+            Value::String(s) => serde_json::from_str(s).ok(),
+            v => Some(v.clone()),
+        })
+}
+
+/// The arguments of `show_chart` call `call` in `agent`'s conversation `ctx`, loaded with the
+/// person's own sign-in (kagent shows a conversation only to its person). None when the
+/// conversation has no such call.
+pub fn chart_args(kagent_url: &str, agent: &str, ctx: &str, call: &str) -> anyhow::Result<Option<Value>> {
+    if !is_context_id(ctx) {
+        return Ok(None);
+    }
+    let config = SessionConfig { kagent_url: kagent_url.to_owned(), kagent_agent: agent.to_owned(), ..Default::default() };
+    let target = target(&config)?;
+    let token = bearer(agent)?;
+    let tasks = list_tasks(&target, token.as_deref(), Proto::V1, ctx)?;
+    Ok(find_chart_call(&tasks, call))
 }
 
 /// A task's state as kagent has it now (`GetTask`), or None when it can't be read.
@@ -1355,6 +1397,75 @@ mod tests {
         assert!(matches!(step, Some(ChartStep::Fallback(_))), "{step:?}");
     }
 
+    /// A referenced chart is found in the child's stored turns by its call id: a `show_chart`
+    /// call (not its result, not another tool with that id), its arguments as kagent kept them.
+    #[test]
+    fn finds_a_chart_call_by_id() {
+        let chart = json!({"type": "line", "title": "T", "x": {"kind": "number"}, "series": [{"name": "a", "points": [[1, 2]]}]});
+        let part = |data: Value, kind: &str| json!({"parts": [{"data": data, "metadata": {"kagent.dev/a2a/part-type": kind}}]});
+        let tasks = vec![
+            json!({"id": "t1", "contextId": "c", "artifacts": [
+                part(json!({"id": "toolu_1", "name": "mcp__polygon__polygon_daily_bars", "args": {"ticker": "SPY"}}), "function_call"),
+                part(json!({"id": "toolu_2", "name": "mcp__charts__show_chart", "response": {"result": [{"type": "text", "text": "shown"}]}}), "function_response"),
+            ]}),
+            json!({"id": "t2", "contextId": "c", "artifacts": [
+                part(json!({"id": "toolu_2", "name": "mcp__charts__show_chart", "args": chart}), "function_call"),
+                part(json!({"id": "toolu_3", "name": "mcp__charts__show_chart", "args": chart.to_string()}), "function_call"),
+                part(json!({"id": "toolu_4", "name": "mcp__charts__show_chart", "args": chart}), "text"),
+            ]}),
+        ];
+        assert_eq!(find_chart_call(&tasks, "toolu_2"), Some(chart.clone()));
+        assert_eq!(find_chart_call(&tasks, "toolu_3"), Some(chart.clone()), "arguments kept as text are read");
+        assert_eq!(find_chart_call(&tasks, "toolu_1"), None, "not a show_chart call");
+        assert_eq!(find_chart_call(&tasks, "toolu_4"), None, "not a function_call part");
+        assert_eq!(find_chart_call(&tasks, "toolu_9"), None);
+    }
+
+    /// Against the lab (`BOTABOT_LIVE_KAGENT=... BOTABOT_LIVE_CONTEXT=<assistant conversation>
+    /// cargo test --features runtime-shaders -- --ignored live_chart_ref --nocapture`): the
+    /// assistant conversation's chart references, resolved as the app does (its coder children
+    /// only, the person's sign-in), one line each for scripts (lab/isolation.sh):
+    /// `CHARTREF <conversation> <call> drawn|fallback|unloadable ...`, and the same ref under a
+    /// conversation id that isn't a child: `CHARTREF-NONCHILD <result>`.
+    #[test]
+    #[ignore]
+    fn live_chart_ref() {
+        use crate::chart_view::{ChartStep, Plot, resolve};
+        use crate::session::{Entry, child_agents};
+        let url = std::env::var("BOTABOT_LIVE_KAGENT").expect("BOTABOT_LIVE_KAGENT");
+        let context = std::env::var("BOTABOT_LIVE_CONTEXT").expect("BOTABOT_LIVE_CONTEXT");
+        let config = SessionConfig {
+            kagent_url: url.clone(),
+            kagent_agent: "kagent/assistant".into(),
+            resume: Some(context),
+            ..Default::default()
+        };
+        let entries = crate::history::entries_from_events(load_history(&config).unwrap(), 400);
+        let children = child_agents(&entries);
+        println!("CHILDREN {}", children.iter().map(|(c, a)| format!("{a}={c}")).collect::<Vec<_>>().join(","));
+        let describe = |step: &ChartStep| match step {
+            ChartStep::Drawn(d) => {
+                let rows = match &d.plot {
+                    Plot::Lines { rows, .. } => rows.len(),
+                    _ => 0,
+                };
+                format!("drawn series={} rows={rows} title={:?} subtitle={:?}", d.series.len(), d.title, d.subtitle)
+            }
+            ChartStep::Fallback(f) => format!("fallback {:?}", f.reasons),
+            other => format!("{other:?}").to_lowercase(),
+        };
+        for e in &entries {
+            let Entry::Tool { step, .. } = e else { continue };
+            let Some(ChartStep::Loading(r)) = step.chart.as_deref() else { continue };
+            let step = resolve(r, &children, |agent| chart_args(&url, agent, &r.conversation, &r.call));
+            println!("CHARTREF {} {} {}", r.conversation, r.call, describe(&step));
+            let mut other = r.clone();
+            other.conversation = format!("{}x", r.conversation.trim_end_matches('x'));
+            let step = resolve(&other, &children, |agent| chart_args(&url, agent, &other.conversation, &other.call));
+            println!("CHARTREF-NONCHILD {}", describe(&step));
+        }
+    }
+
     /// Against the lab (`BOTABOT_LIVE_KAGENT=http://host:8083 cargo test --features runtime-shaders
     /// -- --ignored live_show_chart --nocapture`): loads the assistant conversation with a
     /// `show_chart` call (`BOTABOT_LIVE_CONTEXT`, or the newest that has one) and builds its chart.
@@ -1385,6 +1496,7 @@ mod tests {
                 match c {
                     crate::chart_view::ChartStep::Drawn(d) => println!("  drawn {:?} · {} series · {:?}", d.title, d.series.len(), d.subtitle),
                     crate::chart_view::ChartStep::Fallback(f) => println!("  fallback {:?}: {:?}", f.title, f.reasons),
+                    other => println!("  {other:?}"),
                 }
             }
             assert!(charts.iter().any(|c| matches!(c, crate::chart_view::ChartStep::Drawn(_))));

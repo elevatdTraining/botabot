@@ -6,11 +6,18 @@
 //! drawn, the reasons and a table of whatever values the call had. The model is plain data, built
 //! off the UI thread with the rest of a transcript; [`render`] draws it with
 //! `gpui_component::chart`. Everything in a chart is plain text.
+//!
+//! A call may instead carry a reference, `{"ref": {"conversation", "call"}}`: a chart the coder
+//! showed in its own conversation (delegate-mcp's `chart:` line). The step is then
+//! [`ChartStep::Loading`] until the session [`resolve`]s it: only when the conversation is one of
+//! this conversation's own children (its coder handoffs), loaded with the person's own sign-in,
+//! the call found by id and validated like any other. Anything else is
+//! [`ChartStep::Unloadable`]: "This chart couldn't be loaded".
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chart_spec::{Chart, ChartType, Point, XKind, XValue, YFormat};
+use chart_spec::{Chart, ChartRef, ChartType, Point, XKind, XValue, YFormat};
 use gpui::{AnyElement, App, Hsla, SharedString, Window, div, prelude::*, px};
 use gpui_component::chart::{AreaChart, BarChart, CandlestickChart, LineChart, PieChart};
 use serde_json::Value;
@@ -39,6 +46,10 @@ pub fn is_show_chart(name: &str) -> bool {
 pub enum ChartStep {
     Drawn(Drawn),
     Fallback(Fallback),
+    /// A reference to a chart in a child conversation, not loaded yet.
+    Loading(ChartRef),
+    /// A reference that can't be loaded: not a child, an unknown call, a failed load.
+    Unloadable,
 }
 
 /// A chart ready to draw.
@@ -156,12 +167,63 @@ pub fn model(args: &Value) -> ChartStep {
         },
         other => other,
     };
+    if chart_spec::is_ref(args) {
+        return match chart_spec::validate_ref(args) {
+            Ok(r) => ChartStep::Loading(r),
+            Err(_) => ChartStep::Unloadable,
+        };
+    }
     match chart_spec::validate(args) {
         Ok(chart) => match layout(&chart) {
             Ok(drawn) => ChartStep::Drawn(drawn),
             Err(why) => fallback(args, vec![why]),
         },
         Err(errors) => fallback(args, errors),
+    }
+}
+
+/// The step for a reference `r`, loaded with `fetch(agent)` (the chart call's arguments in that
+/// agent's conversation `r.conversation`, or None when it has no such call) only when
+/// `children` (conversation, agent) lists the conversation. The arguments are validated as any
+/// chart; one that is itself a reference isn't followed.
+pub fn resolve(
+    r: &ChartRef,
+    children: &[(String, String)],
+    fetch: impl FnOnce(&str) -> anyhow::Result<Option<Value>>,
+) -> ChartStep {
+    let Some((_, agent)) = children.iter().find(|(ctx, _)| *ctx == r.conversation) else {
+        return ChartStep::Unloadable;
+    };
+    match fetch(agent) {
+        Ok(Some(args)) => match model(&args) {
+            ChartStep::Loading(_) => ChartStep::Unloadable,
+            step => step,
+        },
+        Ok(None) | Err(_) => ChartStep::Unloadable,
+    }
+}
+
+/// Loaded references' steps, per (conversation, call).
+type Loaded = std::sync::Mutex<HashMap<(String, String), Arc<ChartStep>>>;
+
+/// Loaded references, for this run of the app.
+fn loaded() -> &'static Loaded {
+    static LOADED: std::sync::OnceLock<Loaded> = std::sync::OnceLock::new();
+    LOADED.get_or_init(Default::default)
+}
+
+/// A reference's step if it was loaded before.
+pub fn cached(r: &ChartRef) -> Option<Arc<ChartStep>> {
+    loaded().lock().ok()?.get(&(r.conversation.clone(), r.call.clone())).cloned()
+}
+
+/// Keeps a reference's loaded step (a drawn chart or a fallback; a failed load is tried again
+/// next time).
+pub fn remember(r: &ChartRef, step: &Arc<ChartStep>) {
+    if matches!(**step, ChartStep::Drawn(_) | ChartStep::Fallback(_))
+        && let Ok(mut m) = loaded().lock()
+    {
+        m.insert((r.conversation.clone(), r.call.clone()), step.clone());
     }
 }
 
@@ -542,6 +604,12 @@ pub fn render(id: &SharedString, step: &ChartStep, window: &mut Window, cx: &mut
     match step {
         ChartStep::Drawn(d) => card.child(header(&d.title, d.subtitle.as_deref())).child(draw(id, d)).into_any_element(),
         ChartStep::Fallback(f) => card.child(fallback_view(id, f, window, cx)).into_any_element(),
+        ChartStep::Loading(_) => card
+            .child(div().text_sm().text_color(theme::text_muted()).child("Loading the chart…"))
+            .into_any_element(),
+        ChartStep::Unloadable => card
+            .child(div().text_sm().font_weight(gpui::FontWeight::MEDIUM).text_color(theme::text()).child("This chart couldn't be loaded"))
+            .into_any_element(),
     }
 }
 
@@ -911,15 +979,78 @@ mod tests {
     fn drawn(v: Value) -> Drawn {
         match model(&v) {
             ChartStep::Drawn(d) => d,
-            ChartStep::Fallback(f) => panic!("fallback: {f:?}"),
+            other => panic!("not drawn: {other:?}"),
         }
     }
 
     fn fallen(v: &Value) -> Fallback {
         match model(v) {
             ChartStep::Fallback(f) => f,
-            ChartStep::Drawn(d) => panic!("drawn: {d:?}"),
+            other => panic!("not a fallback: {other:?}"),
         }
+    }
+
+    // --- a chart the coder showed, by reference ---
+
+    fn chart_ref(conversation: &str, call: &str) -> ChartRef {
+        ChartRef { conversation: conversation.into(), call: call.into() }
+    }
+
+    fn small_chart() -> Value {
+        json!({"type": "line", "title": "Six tickers", "x": {"kind": "number"},
+               "series": [{"name": "a", "points": [[1, 100], [2, 101]]}, {"name": "b", "points": [[1, 100], [2, 99]]}]})
+    }
+
+    #[test]
+    fn a_ref_waits_to_be_loaded() {
+        let step = model(&json!({"ref": {"conversation": "ctx-c", "call": "toolu_1"}}));
+        assert_eq!(step, ChartStep::Loading(chart_ref("ctx-c", "toolu_1")));
+        // A malformed ref, or a ref with a chart beside it: never loaded.
+        assert_eq!(model(&json!({"ref": {"conversation": "../x", "call": "toolu_1"}})), ChartStep::Unloadable);
+        assert_eq!(model(&json!({"ref": {"conversation": "c", "call": "k"}, "title": "T"})), ChartStep::Unloadable);
+        // Arguments kagent stored as text read the same.
+        let text = Value::String(json!({"ref": {"conversation": "c", "call": "k"}}).to_string());
+        assert_eq!(model(&text), ChartStep::Loading(chart_ref("c", "k")));
+    }
+
+    #[test]
+    fn a_child_ref_resolves_to_the_coders_chart() {
+        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let mut asked = Vec::new();
+        let step = resolve(&chart_ref("ctx-c", "toolu_1"), &children, |agent| {
+            asked.push(agent.to_owned());
+            Ok(Some(small_chart()))
+        });
+        let ChartStep::Drawn(d) = step else { panic!("{step:?}") };
+        assert_eq!((d.title.as_str(), d.series.len()), ("Six tickers", 2));
+        assert_eq!(asked, ["kagent/coder"]);
+    }
+
+    #[test]
+    fn a_ref_to_anything_but_a_child_is_never_loaded() {
+        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let step = resolve(&chart_ref("ctx-someone-else", "toolu_1"), &children, |_| panic!("loaded a non-child"));
+        assert_eq!(step, ChartStep::Unloadable);
+        assert_eq!(resolve(&chart_ref("ctx-c", "toolu_1"), &[], |_| panic!("no children")), ChartStep::Unloadable);
+    }
+
+    #[test]
+    fn an_unknown_call_or_a_failed_load_is_unloadable() {
+        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        assert_eq!(resolve(&chart_ref("ctx-c", "toolu_x"), &children, |_| Ok(None)), ChartStep::Unloadable);
+        assert_eq!(resolve(&chart_ref("ctx-c", "toolu_x"), &children, |_| Err(anyhow::anyhow!("403"))), ChartStep::Unloadable);
+        // A ref that points at another ref: not followed.
+        let again = json!({"ref": {"conversation": "ctx-c", "call": "toolu_2"}});
+        assert_eq!(resolve(&chart_ref("ctx-c", "toolu_1"), &children, |_| Ok(Some(again))), ChartStep::Unloadable);
+    }
+
+    #[test]
+    fn resolved_args_are_validated() {
+        let children = vec![("ctx-c".to_string(), "kagent/coder".to_string())];
+        let mut bad = small_chart();
+        bad["series"][0]["points"][0] = json!(["2026-01-01", 1]);
+        let step = resolve(&chart_ref("ctx-c", "toolu_1"), &children, |_| Ok(Some(bad)));
+        assert!(matches!(step, ChartStep::Fallback(_)), "{step:?}");
     }
 
     #[test]

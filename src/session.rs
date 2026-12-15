@@ -205,6 +205,20 @@ pub fn child_contexts(transcript: &[Entry]) -> Vec<String> {
     out
 }
 
+/// The child conversations this transcript's handoffs started, with the agent each is with:
+/// (context, agent), once each. The only conversations a chart reference may load from.
+pub fn child_agents(transcript: &[Entry]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for e in transcript {
+        if let Entry::Tool { step: Step { child: Some(c), child_agent: Some(a), .. }, .. } = e
+            && !out.iter().any(|(oc, _)| oc == c)
+        {
+            out.push((c.clone(), a.clone()));
+        }
+    }
+    out
+}
+
 pub fn settle_tool(entry: &mut Entry, is_error: bool, text: String) {
     let Entry::Tool { name, result, step, .. } = entry else { return };
     if step.child_agent.is_some() {
@@ -345,6 +359,8 @@ pub struct Session {
     /// A message Botabot sent on its own (after Allow), whose refusal isn't shown.
     auto: Option<AutoPrompt>,
     _retry: Option<Task<()>>,
+    /// Chart references being loaded: (conversation, call).
+    charts_loading: std::collections::HashSet<(String, String)>,
 }
 
 /// Botabot's own message to the agent ("Confirmed: go ahead"). If kagent refuses it because a
@@ -394,6 +410,7 @@ impl Session {
             inflight: 0,
             auto: None,
             _retry: None,
+            charts_loading: Default::default(),
         }
     }
 
@@ -443,6 +460,7 @@ impl Session {
                 times.append(&mut s.times);
                 s.transcript = merged;
                 s.times = times;
+                s.resolve_charts(cx);
                 // A restored question still waiting for you.
                 if s.inflight == 0 && s.open_question().is_some() {
                     s.status = Status::Asked;
@@ -452,6 +470,57 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    /// Loads the chart references in the transcript that are waiting ([`ChartStep::Loading`]):
+    /// only from this conversation's own children ([`child_agents`]), with the person's own
+    /// sign-in, once per (conversation, call). A reference to anything else can't be loaded.
+    ///
+    /// [`ChartStep::Loading`]: crate::chart_view::ChartStep::Loading
+    fn resolve_charts(&mut self, cx: &mut Context<Self>) {
+        use crate::chart_view::{self, ChartStep};
+        let children = child_agents(&self.transcript);
+        let kagent = self.config.backend == BackendKind::Kagent;
+        let mut fetch = Vec::new();
+        for e in self.transcript.iter_mut() {
+            let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e else { continue };
+            let ChartStep::Loading(r) = &**slot else { continue };
+            let r = r.clone();
+            if !kagent || !children.iter().any(|(c, _)| *c == r.conversation) {
+                *slot = ChartSlot(std::sync::Arc::new(ChartStep::Unloadable));
+            } else if let Some(step) = chart_view::cached(&r) {
+                *slot = ChartSlot(step);
+            } else if self.charts_loading.insert((r.conversation.clone(), r.call.clone())) {
+                fetch.push(r);
+            }
+        }
+        for r in fetch {
+            let (url, children) = (self.config.kagent_url.clone(), children.clone());
+            cx.spawn(async move |this, cx| {
+                let load = r.clone();
+                let step = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::sync::Arc::new(chart_view::resolve(&load, &children, |agent| {
+                            backend::kagent::chart_args(&url, agent, &load.conversation, &load.call)
+                        }))
+                    })
+                    .await;
+                chart_view::remember(&r, &step);
+                let _ = this.update(cx, |s, cx| {
+                    s.charts_loading.remove(&(r.conversation.clone(), r.call.clone()));
+                    for e in s.transcript.iter_mut() {
+                        if let Entry::Tool { step: Step { chart: Some(slot), .. }, .. } = e
+                            && matches!(&**slot, ChartStep::Loading(x) if *x == r)
+                        {
+                            *slot = ChartSlot(step.clone());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -756,7 +825,10 @@ impl Session {
                 }
                 _ => self.push(Entry::Assistant(text), cx),
             },
-            SessionEvent::ToolUse { id, name, input } => self.push(tool_entry(id, &name, &input), cx),
+            SessionEvent::ToolUse { id, name, input } => {
+                self.push(tool_entry(id, &name, &input), cx);
+                self.resolve_charts(cx);
+            }
             SessionEvent::ToolResult { id, is_error, text } => {
                 let slot = self.transcript.iter_mut().rev().find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id));
                 match slot {
@@ -1067,6 +1139,25 @@ mod tests {
         let t = vec![done("c-1"), running, other, done("c-2"), done("c-1")];
         assert_eq!(child_contexts(&t), ["c-1", "c-2"]);
         assert!(child_contexts(&[]).is_empty());
+    }
+
+    /// A chart reference may load only from these: the coder conversations this transcript's
+    /// handoffs started (delegate-mcp's context_id), with their agent; mail's never.
+    #[test]
+    fn child_agents_are_the_handoffs_children() {
+        let input = json!({"agent": "kagent/coder", "task": "x"});
+        let done = |ctx: &str| {
+            let mut e = tool_entry("t".into(), "ask_agent", &input);
+            settle_tool(&mut e, false, json!({"answer": "ok", "context_id": ctx}).to_string());
+            e
+        };
+        let mut mail = tool_entry("m".into(), "ask_agent", &json!({"agent": "kagent/mail", "task": "x"}));
+        settle_tool(&mut mail, false, json!({"answer": "ok", "context_id": "m-1"}).to_string());
+        // A chart step whose ref names a conversation is not a child by that.
+        let chart = tool_entry("s".into(), "mcp__charts__show_chart", &json!({"ref": {"conversation": "x-1", "call": "k"}}));
+        let t = vec![done("c-1"), mail, chart, done("c-2"), done("c-1")];
+        let want = [("c-1".to_string(), "kagent/coder".to_string()), ("c-2".to_string(), "kagent/coder".to_string())];
+        assert_eq!(child_agents(&t), want);
     }
 
     /// A handoff to the coder reads "Writing code" while it runs and settles on what really
