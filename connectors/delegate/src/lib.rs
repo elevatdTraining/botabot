@@ -8,8 +8,13 @@
 //! remove links and cap the answer ([`scrub`]), tell the broker the parent session is now tainted
 //! when the target is in `TAINTING_TARGETS`, and only then return the answer.
 //!
+//! A second tool, `request_approval` (D2), lets the assistant ask the person up front: it posts
+//! the outbound calls it plans to the broker (`POST /approval`), which holds them as one card in
+//! a session that has read mail (or answers `not_needed`), then waits on the answer
+//! (`GET /approval/<id>?wait=`, at most `APPROVAL_WAIT_SECS`) so the turn goes on by itself.
+//!
 //! Logs name the caller, target, session id, context id, outcome and lengths; never the token,
-//! the task or the answer.
+//! the task, the answer, or a planned call's arguments.
 
 pub mod mcp;
 
@@ -40,6 +45,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_TAINTING: &str = "kagent/mail";
+/// Who may call `request_approval` by default.
+pub const DEFAULT_APPROVAL_FROM: &str = "kagent/assistant";
+/// How long `request_approval` waits for the person, by default (the broker caps it at 120 s).
+pub const DEFAULT_APPROVAL_WAIT_SECS: u64 = 120;
+/// Time beyond the wait for the broker's long-poll to answer.
+const APPROVAL_SLACK: Duration = Duration::from_secs(15);
 
 /// Removes every `http://`, `https://` and `www.` link (any case), replacing each with
 /// `[link removed]`, then cuts the result to 6000 characters. Returns the text, the number of
@@ -111,6 +122,10 @@ pub struct Config {
     pub broker_taint_url: String,
     /// How long one delegate turn may take.
     pub timeout: Duration,
+    /// The callers that may use `request_approval`.
+    pub approval_from: BTreeSet<String>,
+    /// How long `request_approval` waits for the person's answer.
+    pub approval_wait: Duration,
 }
 
 impl Config {
@@ -134,7 +149,8 @@ impl Config {
     }
 
     /// From `DELEGATE_TARGETS`, `TAINTING_TARGETS` (default `kagent/mail`), `KAGENT_URL`,
-    /// `BROKER_TAINT_URL` and `DELEGATE_TIMEOUT_SECS` (default 300).
+    /// `BROKER_TAINT_URL`, `DELEGATE_TIMEOUT_SECS` (default 300), `APPROVAL_FROM` (default
+    /// `kagent/assistant`) and `APPROVAL_WAIT_SECS` (default 120, at most 120).
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let required = |k: &str| var(k).ok_or_else(|| anyhow!("{k} is not set"));
@@ -155,12 +171,29 @@ impl Config {
             }
             None => DEFAULT_TIMEOUT_SECS,
         };
+        let approval_from = var("APPROVAL_FROM").unwrap_or_else(|| DEFAULT_APPROVAL_FROM.into());
+        let approval_from = approval_from
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(agent_ref)
+            .collect::<Result<_, _>>()?;
+        let approval_wait = match var("APPROVAL_WAIT_SECS") {
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=DEFAULT_APPROVAL_WAIT_SECS).contains(s))
+                .ok_or_else(|| anyhow!("APPROVAL_WAIT_SECS: {v:?} (1 to 120)"))?,
+            None => DEFAULT_APPROVAL_WAIT_SECS,
+        };
         Ok(Config {
             targets: Config::parse_targets(&required("DELEGATE_TARGETS")?).context("DELEGATE_TARGETS")?,
             tainting,
             kagent_url: url("KAGENT_URL")?,
             broker_taint_url: url("BROKER_TAINT_URL")?,
             timeout: Duration::from_secs(timeout),
+            approval_from,
+            approval_wait: Duration::from_secs(approval_wait),
         })
     }
 }
@@ -172,6 +205,24 @@ pub struct AskArgs {
     pub agent: String,
     /// What to ask it, in plain words, with everything it needs (at most 4000 characters).
     pub task: String,
+}
+
+/// One outbound call the assistant plans: the tool and the exact arguments it will send.
+#[derive(Deserialize, Serialize, JsonSchema, Clone, Debug)]
+pub struct PlannedCall {
+    /// The tool's name, e.g. web_search_exa, web_fetch_exa, save_issue or save_comment.
+    pub tool: String,
+    /// The exact arguments the call will have. Only an identical call is approved.
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+/// `request_approval`'s arguments.
+#[derive(Deserialize, JsonSchema, Clone, Debug)]
+pub struct ApprovalArgs {
+    /// Every outbound call you plan to make next, each with its exact arguments.
+    pub calls: Vec<PlannedCall>,
+    /// In a few words, why you need these calls; the person reads it.
+    pub reason: String,
 }
 
 /// A delegate's answer, scrubbed.
@@ -508,6 +559,120 @@ impl Delegate {
             Err(refusal) => serde_json::to_value(refusal),
         }
         .expect("results serialize")
+    }
+
+    /// One `request_approval` call, as JSON for the assistant: `{status, calls, message}` or a
+    /// [`Refusal`].
+    pub async fn request_approval(&self, caller: Result<Caller, Refusal>, args: ApprovalArgs) -> Value {
+        let tools: Vec<&str> = args.calls.iter().map(|c| c.tool.as_str()).collect();
+        let tools = log_field(&tools.join(","));
+        let result = match caller {
+            Ok(c) if self.config.approval_from.contains(&c.caller) => {
+                let r = self.approval(&c, &args).await;
+                let outcome = match &r {
+                    Ok(status) => format!("status={status}"),
+                    Err(_) => "status=error".into(),
+                };
+                log::info!(
+                    "audit request_approval caller={} session={} calls={} tools={tools} {outcome}",
+                    log_field(&c.caller),
+                    log_field(&c.session),
+                    args.calls.len()
+                );
+                r
+            }
+            Ok(c) => {
+                log::info!(
+                    "audit request_approval caller={} session={} tools={tools} status=refused-caller",
+                    log_field(&c.caller),
+                    log_field(&c.session)
+                );
+                Err(Refusal::new("request_approval is only for the assistant"))
+            }
+            Err(refusal) => {
+                log::info!("request_approval refused: no caller identity");
+                Err(refusal)
+            }
+        };
+        match result {
+            Ok(status) => {
+                let message = match status.as_str() {
+                    "not_needed" => "this conversation hasn't read your mail: no approval needed, go ahead",
+                    "allowed" => {
+                        "the person allowed these calls: make exactly these calls, with exactly these arguments, once each; any other call needs asking again"
+                    }
+                    "denied" => "the person said no: don't make these calls",
+                    _ => {
+                        "the person hasn't answered yet: don't make these calls. Tell the person you're waiting for their answer in Botabot, and stop"
+                    }
+                };
+                json!({"status": status, "calls": args.calls, "message": message})
+            }
+            Err(refusal) => serde_json::to_value(refusal).expect("refusals serialize"),
+        }
+    }
+
+    /// Posts the batch, then waits on the answer. The status: `not_needed`, `allowed`, `denied`
+    /// or `waiting`.
+    async fn approval(&self, c: &Caller, args: &ApprovalArgs) -> Result<String, Refusal> {
+        let base = &self.config.broker_taint_url;
+        let body = json!({"session": c.session, "caller": c.caller, "calls": args.calls, "reason": args.reason});
+        let (status, reply) = self
+            .broker_call(self.client.post(format!("{base}/approval")).json(&body), "/approval", BROKER_TIMEOUT)
+            .await?;
+        if !status.is_success() {
+            let why = reply.get("error").and_then(Value::as_str).unwrap_or("the broker refused the request");
+            return Err(Refusal::new(why.chars().take(300).collect::<String>()));
+        }
+        if reply.get("status").and_then(Value::as_str) == Some("not_needed") {
+            return Ok("not_needed".into());
+        }
+        let Some(id) = reply
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric()) && !id.is_empty())
+        else {
+            return Err(Refusal::new("the broker's answer had no approval id"));
+        };
+        let wait = self.config.approval_wait.as_secs();
+        let url = reqwest::Url::parse_with_params(
+            &format!("{base}/approval/{id}"),
+            &[("session", c.session.as_str()), ("wait", &wait.to_string())],
+        )
+        .map_err(|_| Refusal::new("couldn't build the broker's approval URL"))?;
+        let (status, reply) = self
+            .broker_call(self.client.get(url), "/approval/<id>", self.config.approval_wait + APPROVAL_SLACK)
+            .await?;
+        match reply.get("status").and_then(Value::as_str) {
+            Some(s @ ("allowed" | "denied" | "waiting")) if status.is_success() => Ok(s.to_string()),
+            _ => Err(Refusal::new(
+                "couldn't get the person's answer from the broker: don't make these calls; try again shortly",
+            )),
+        }
+    }
+
+    /// One call to the broker's taint API: its status and JSON body (`null` if none).
+    async fn broker_call(
+        &self,
+        req: reqwest::RequestBuilder,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<(reqwest::StatusCode, Value), Refusal> {
+        let started = Instant::now();
+        let resp = req.timeout(timeout).send().await;
+        let status = resp.as_ref().map(|r| r.status().as_u16().to_string()).unwrap_or_else(|_| "unreachable".into());
+        log::info!(
+            "upstream connector=delegate-mcp method=- path={path} status={status} latency_ms={}",
+            started.elapsed().as_millis()
+        );
+        let resp = resp
+            .map_err(|_| Refusal::new("could not reach Botabot's broker: don't make these calls; try again shortly"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|_| Refusal::new("the broker's answer broke off: don't make these calls; try again shortly"))?;
+        Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
     async fn run(&self, c: &Caller, args: &AskArgs) -> Result<Answer, Refusal> {

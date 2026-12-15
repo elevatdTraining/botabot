@@ -113,20 +113,29 @@ async fn fake_kagent(kagent: Kagent) -> String {
     format!("http://{addr}")
 }
 
-/// The fake broker: `POST /taint` records the body; answers `status`.
+/// The fake broker: `POST /taint` records the body; answers `status`. `/approval` requests are
+/// recorded with their query (`GET /approval/<id>?...` as the path) and answered from `approvals`.
 #[derive(Clone)]
 struct Broker {
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     status: StatusCode,
+    approvals: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
 }
 
 async fn fake_broker(status: StatusCode) -> (String, Broker) {
-    let broker = Broker { seen: Arc::default(), status };
-    async fn taint(State(b): State<Broker>, req: Request) -> StatusCode {
+    let broker = Broker { seen: Arc::default(), status, approvals: Arc::default() };
+    async fn taint(State(b): State<Broker>, req: Request) -> Response {
         let path = req.uri().path().to_string();
+        let full = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
         let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
-        b.seen.lock().unwrap().push((path, serde_json::from_slice(&bytes).unwrap_or(Value::Null)));
-        b.status
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if path.starts_with("/approval") {
+            b.seen.lock().unwrap().push((full, body));
+            let (status, reply) = b.approvals.lock().unwrap().pop_front().expect("a scripted approval reply");
+            return (status, axum::Json(reply)).into_response();
+        }
+        b.seen.lock().unwrap().push((path, body));
+        b.status.into_response()
     }
     let app = axum::Router::new().fallback(taint).with_state(broker.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -164,6 +173,8 @@ async fn env_with(broker_status: StatusCode, timeout: Duration) -> Env {
         kagent_url,
         broker_taint_url: broker_url,
         timeout,
+        approval_from: BTreeSet::from(["kagent/assistant".to_string()]),
+        approval_wait: Duration::from_secs(120),
     };
     let delegate = Delegate::new(config).unwrap();
     let app = router(DelegateServer::new(delegate), CancellationToken::new());
@@ -265,9 +276,10 @@ async fn tools_list_is_ask_agent_with_target_enum() {
     let sid = session(&e.url, ASSISTANT).await;
     let (_, _, list) = mcp(&e.url, Some(&sid), ASSISTANT, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
     let tools = list["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 1, "{list}");
-    assert_eq!(tools[0]["name"], "ask_agent");
-    let schema = &tools[0]["inputSchema"];
+    let names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, BTreeSet::from(["ask_agent", "request_approval"]), "{list}");
+    let ask = tools.iter().find(|t| t["name"] == "ask_agent").unwrap();
+    let schema = &ask["inputSchema"];
     assert_eq!(schema["properties"]["agent"]["enum"], json!(["kagent/coder", "kagent/mail"]), "{schema}");
     assert_eq!(schema["properties"]["task"]["type"], "string");
     let required: BTreeSet<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
@@ -510,4 +522,91 @@ async fn stops_reading_at_the_final_state() {
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
     assert_eq!(v["answer"], "done", "{v}");
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+// --- D2: request_approval ---
+
+/// One `request_approval` call in a fresh MCP session; the tool result's JSON text, parsed.
+async fn request_approval(url: &str, who: Who, calls: Value, reason: &str) -> Value {
+    let sid = session(url, who).await;
+    let body = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"request_approval","arguments":{"calls":calls,"reason":reason}}});
+    let r = mcp(url, Some(&sid), who, &body.to_string()).await.2;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    serde_json::from_str(r["result"]["content"][0]["text"].as_str().expect("text content")).unwrap()
+}
+
+fn planned() -> Value {
+    json!([{"tool": "web_search_exa", "arguments": {"query": "vendor pricing", "numResults": 3}}])
+}
+
+impl Env {
+    fn approvals(&self, replies: &[(StatusCode, Value)]) {
+        self.broker.approvals.lock().unwrap().extend(replies.iter().cloned());
+    }
+}
+
+#[tokio::test]
+async fn request_approval_only_for_assistant() {
+    let e = env().await;
+    for caller in ["kagent/probe", "kagent/mail", "kagent/delegate-probe"] {
+        let who = Who { caller: Some(caller), ..ASSISTANT };
+        let v = request_approval(&e.url, who, planned(), "compare vendors").await;
+        assert_eq!(v["error"], "request_approval is only for the assistant", "{caller}: {v}");
+    }
+    // No gateway headers: refused too.
+    let v = request_approval(&e.url, Who { session: None, ..ASSISTANT }, planned(), "r").await;
+    assert!(v["error"].is_string(), "{v}");
+    assert!(e.taints().is_empty(), "the broker was asked: {:?}", e.taints());
+
+    // The assistant: the broker is asked with its session and caller, the calls and the reason.
+    e.approvals(&[(StatusCode::OK, json!({"status": "not_needed"}))]);
+    let v = request_approval(&e.url, ASSISTANT, planned(), "compare vendors").await;
+    assert_eq!(v["status"], "not_needed", "{v}");
+    assert_eq!(v["calls"], planned());
+    let seen = e.taints();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/approval");
+    assert_eq!(
+        seen[0].1,
+        json!({"session": "sess-1", "caller": "kagent/assistant", "calls": planned(), "reason": "compare vendors"})
+    );
+}
+
+#[tokio::test]
+async fn request_approval_waits_for_the_answer() {
+    let e = env().await;
+    e.approvals(&[
+        (StatusCode::OK, json!({"id": "b1"})),
+        (StatusCode::OK, json!({"status": "allowed"})),
+        (StatusCode::OK, json!({"id": "b2"})),
+        (StatusCode::OK, json!({"status": "waiting"})),
+        (StatusCode::OK, json!({"id": "b3"})),
+        (StatusCode::OK, json!({"status": "denied"})),
+    ]);
+    let v = request_approval(&e.url, ASSISTANT, planned(), "r").await;
+    assert_eq!(v["status"], "allowed", "{v}");
+    assert_eq!(v["calls"], planned());
+    assert!(v["message"].as_str().unwrap().contains("exactly"), "{v}");
+    let v = request_approval(&e.url, ASSISTANT, planned(), "r").await;
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert!(v["message"].as_str().unwrap().contains("hasn't answered yet: don't make these calls"), "{v}");
+    let v = request_approval(&e.url, ASSISTANT, planned(), "r").await;
+    assert_eq!(v["status"], "denied", "{v}");
+    let seen = e.taints();
+    assert_eq!(seen[1].0, "/approval/b1?session=sess-1&wait=120");
+    assert_eq!(seen[3].0, "/approval/b2?session=sess-1&wait=120");
+
+    // The broker's refusal is passed on; nothing waits.
+    e.approvals(&[(StatusCode::BAD_REQUEST, json!({"error": "get_issue doesn't need asking first"}))]);
+    let v = request_approval(&e.url, ASSISTANT, json!([{"tool": "get_issue", "arguments": {}}]), "r").await;
+    assert_eq!(v["error"], "get_issue doesn't need asking first", "{v}");
+    assert_eq!(e.taints().len(), 7);
+    // The audit line names the caller, session, tools and outcome; never the arguments or reason.
+    let lines = log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("audit request_approval caller=kagent/assistant session=sess-1")
+            && l.contains("status=allowed")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("vendor pricing")), "arguments reached the log");
 }
