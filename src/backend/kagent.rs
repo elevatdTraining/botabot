@@ -1179,6 +1179,62 @@ mod tests {
         assert!(text.contains("42"), "reply without the answer: {text}");
     }
 
+    /// The question loop against a real kagent, through the app's own code: a new session asked
+    /// to use AskUserQuestion parks on a question card (no raw step), a typed message is refused
+    /// here, the answer (the first choice of each question) resumes the turn to completion, and
+    /// nothing is left parked (any failure cancels the task).
+    /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=kagent/assistant cargo test -- --ignored live_question_roundtrip --nocapture`
+    #[test]
+    #[ignore]
+    fn live_question_roundtrip() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (url, agent_ref) = (var("BOTABOT_LIVE_KAGENT"), var("BOTABOT_LIVE_AGENT"));
+        let (ns, name) = agent_ref.split_once('/').unwrap();
+        let target = Target { base: base_url(&url).to_owned(), ns: ns.into(), name: name.into() };
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (tx, rx) = async_channel::unbounded();
+        let drain = |rx: &async_channel::Receiver<SessionEvent>| -> Vec<SessionEvent> { std::iter::from_fn(|| rx.try_recv().ok()).collect() };
+        let prompt = "This is a test of the question tool. Call AskUserQuestion now, before anything else, with exactly one \
+            single-choice question, \"Which colour should the test use?\", with the options Red, Green and Blue. After I answer, \
+            reply with one short sentence naming the colour I picked.";
+        run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| prompt_message(proto, prompt, shared));
+        let events = drain(&rx);
+        let parked = events.iter().find_map(|e| if let SessionEvent::Question(p) = e { Some(p.clone()) } else { None });
+        // Leaves nothing parked, then fails.
+        let cleanup = |why: &str, events: &[SessionEvent]| -> String {
+            let task = shared.lock().unwrap().task_id.clone();
+            if let Some(task) = task {
+                let _ = cancel_task(&target, Proto::V1, &task, bearer(&agent_ref).unwrap().as_deref());
+            }
+            format!("{why}: {events:?}")
+        };
+        let Some(parked) = parked else { panic!("{}", cleanup("no question", &events)) };
+        println!("PARKED task {} context {} request {:?}", parked.task_id, parked.context_id, parked.request);
+        if events.iter().any(|e| matches!(e, SessionEvent::ToolUse { name, .. } if name == ASK_TOOL)) {
+            panic!("{}", cleanup("the raw AskUserQuestion step was shown", &events));
+        }
+        if shared.lock().unwrap().task_id.as_deref() != Some(parked.task_id.as_str()) {
+            panic!("{}", cleanup("the parked task wasn't kept", &events));
+        }
+        if prompt_message(Proto::V1, "Green", &shared).is_ok() {
+            panic!("{}", cleanup("a typed message wasn't refused", &events));
+        }
+        let hitl::Request::Ask { id, questions } = &parked.request else { panic!("{}", cleanup("not an ask", &events)) };
+        let answers: Vec<Vec<String>> = questions.iter().map(|q| vec![q.choices.first().map_or("Green".into(), |c| c.value.clone())]).collect();
+        println!("ANSWER {answers:?}");
+        let response = hitl::Response::Ask { id: id.clone(), answers };
+        run_turn(&target, &agent_ref, &shared, &tx, |proto, shared| answer_message(proto, &parked, &response, shared));
+        let events = drain(&rx);
+        let state = answered_state(&shared.lock().unwrap(), &parked.key());
+        let text: String = events.iter().filter_map(|e| match e { SessionEvent::AssistantChunk(t) | SessionEvent::AssistantText(t) => Some(t.as_str()), _ => None }).collect();
+        println!("RESUMED state {state:?}, last task state {:?}, reply {text:?}", shared.lock().unwrap().last_state);
+        if state != QuestionState::Answered || shared.lock().unwrap().last_state.as_deref() != Some("completed") {
+            panic!("{}", cleanup("the answer didn't complete the turn", &events));
+        }
+        assert_eq!(shared.lock().unwrap().task_id, None, "nothing parked");
+        assert!(events.iter().all(|e| !matches!(e, SessionEvent::ToolUse { name, .. } | SessionEvent::ToolResult { id: name, .. } if name.contains(ASK_TOOL))));
+    }
+
     /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=ns/name cargo test -- --ignored live_sessions`
     #[test]
     #[ignore]
