@@ -281,7 +281,7 @@ impl Fleet {
         }
         fleet.refresh_past(cx);
         if fleet.sessions.is_empty() {
-            fleet.open_composer(window, cx);
+            fleet.new_conversation(window, cx);
         } else {
             fleet.select(0, window, cx);
         }
@@ -856,7 +856,7 @@ impl Fleet {
         self.save(cx);
         if self.sessions.is_empty() {
             self.selected = None;
-            self.open_composer(window, cx);
+            self.new_conversation(window, cx);
         } else {
             self.select(ix.min(self.sessions.len() - 1), window, cx);
         }
@@ -912,7 +912,28 @@ impl Fleet {
     }
 
     fn on_new(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_composer(window, cx);
+        self.new_conversation(window, cx);
+    }
+
+    /// Start a conversation with the default agent on the kagent controller used last: no form,
+    /// no agent or runtime to pick. The form is only for the first run, before a controller is known.
+    fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = &self.form;
+        let text = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
+        let Some(config) = quick_config(
+            &text(&f.kagent_url, cx),
+            store::default_agent(store::load_settings().claude_code_mode),
+            &text(&f.cwd, cx),
+            &text(&f.model, cx),
+            f.mode,
+        ) else {
+            self.open_composer(window, cx);
+            return;
+        };
+        let session = self.add_session(config, cx);
+        session.update(cx, |s, cx| s.start(cx));
+        self.save(cx);
+        self.select(self.sessions.len() - 1, window, cx);
     }
 
     fn on_next(&mut self, _: &NextSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -1157,11 +1178,7 @@ impl Fleet {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("Botabot"))
-                    .child(
-                        button("new", "+ New", Kind::Primary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_composer(window, cx))),
-                    ),
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("Botabot")),
             )
             .child(
                 div()
@@ -1187,7 +1204,26 @@ impl Fleet {
                     .children(cards),
             )
             .child(
-                div().px_2().py_2().border_t_1().border_color(theme::border()).child(
+                div().px_2().pt_2().border_t_1().border_color(theme::border()).child(
+                    div()
+                        .id("new-conversation")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(|st| st.bg(theme::hover_bg()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("+ New conversation")
+                        .child(div().text_xs().text_color(theme::text_faint()).child(shortcut_label("N")))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_conversation(window, cx))),
+                ),
+            )
+            .child(
+                div().px_2().pb_2().child(
                     div()
                         .id("schedules")
                         .px_3()
@@ -2280,5 +2316,51 @@ impl Render for Fleet {
             .child(self.render_sidebar(cx))
             .child(main)
             .when(self.shortcuts_open, |d| d.child(self.render_shortcuts(cx)))
+    }
+}
+
+/// The conversation New conversation starts: the default agent on the controller used last, under a
+/// placeholder name (naming replaces it). None until a kagent controller is known.
+fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: PermissionMode) -> Option<SessionConfig> {
+    let url = kagent_url.trim();
+    (!url.is_empty()).then(|| SessionConfig {
+        name: NEW_CONVERSATION.to_owned(),
+        backend: BackendKind::Kagent,
+        cwd: cwd.to_owned(),
+        model: model.to_owned(),
+        permission_mode: mode,
+        resume: None,
+        kagent_url: url.to_owned(),
+        kagent_agent: agent.to_owned(),
+        conversation: None,
+        read_only: false,
+    })
+}
+
+/// The placeholder name of a conversation nobody has named yet.
+pub const NEW_CONVERSATION: &str = "New conversation";
+
+/// "⌘N" on macOS, "Ctrl+N" elsewhere, matching `secondary!`.
+fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_config_starts_the_default_agent_on_the_last_controller() {
+        let c = quick_config(" http://botabot-lab:8083 ", "kagent/assistant", "", "", PermissionMode::ALL[0]).unwrap();
+        assert_eq!(c.backend, BackendKind::Kagent);
+        assert_eq!(c.kagent_url, "http://botabot-lab:8083");
+        assert_eq!(c.kagent_agent, "kagent/assistant");
+        assert_eq!(c.name, NEW_CONVERSATION);
+        assert!(c.conversation.is_none() && c.resume.is_none() && !c.read_only);
+    }
+
+    #[test]
+    fn quick_config_needs_a_controller() {
+        assert!(quick_config("  ", "kagent/assistant", "", "", PermissionMode::ALL[0]).is_none());
     }
 }
