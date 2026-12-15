@@ -17,7 +17,7 @@
 //!   ([`FULL_CHARS`]) is held for the person to see, escaped, and can only be denied.
 //! - **The charts route** (`:8084`, path [`CHARTS_PATH`], which the charts route's ext_authz
 //!   sends whatever the request's path): a `tools/call` there passes only from a session of an
-//!   agent on `CHARTS_FROM` (the assistant and its probe), and is never held: `show_chart` sends
+//!   agent on `CHARTS_FROM` (the assistant and the coder), and is never held: `show_chart` sends
 //!   nothing out. Housekeeping (initialize, tools/list, GET, DELETE) passes without an identity;
 //!   a body that can't be read with certainty is refused.
 //! - **The person** (`:8080`, routes in [`crate::link`]): lists their held calls and allows or

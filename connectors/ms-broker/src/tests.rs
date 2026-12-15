@@ -1371,13 +1371,14 @@ async fn show_chart_only_for_charts_from() {
     testutil::log_lines();
     let lab = lab().await;
     let call = rpc("show_chart", chart()).to_string();
-    // The assistant and the probe (its mirror) pass.
-    for who in ["assist", "dprobe"] {
+    // The assistant and the coder pass.
+    for who in ["assist", "coder"] {
         let r = lab.charts("POST", Some(&actor(who)), call.clone()).await;
         assert_eq!(r.status, StatusCode::OK, "{who}: {}", r.body);
     }
-    // Any other agent's session is refused, whatever tool it names on this route.
-    for (who, agent) in [("coder", "kagent/coder"), ("probe", "kagent/mail-probe"), ("a", "kagent/mail")] {
+    // Any other agent's session is refused, whatever tool it names on this route: the probe too,
+    // though it holds the same origin.
+    for (who, agent) in [("dprobe", "kagent/probe"), ("probe", "kagent/mail-probe"), ("a", "kagent/mail")] {
         for tool in ["show_chart", "other_tool"] {
             let r = lab.charts("POST", Some(&actor(who)), rpc(tool, chart()).to_string()).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {tool}: {}", r.body);
@@ -1386,15 +1387,15 @@ async fn show_chart_only_for_charts_from() {
     }
     // In a batch too.
     let batch = json!([{"jsonrpc": "2.0", "id": 9, "method": "ping"}, rpc("show_chart", chart())]).to_string();
-    assert_eq!(lab.charts("POST", Some(&actor("coder")), batch).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.charts("POST", Some(&actor("dprobe")), batch).await.status, StatusCode::FORBIDDEN);
     // No identity, or a session no person started: refused as on the gated tools.
     assert_eq!(lab.charts("POST", None, call.clone()).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(lab.charts("POST", Some(&actor("sched-assist")), call).await.status, StatusCode::FORBIDDEN);
     // Audit names the session, agent and decision, never the chart.
     let logged = testutil::log_lines();
     assert!(
-        logged.iter().any(|l| l.contains("session=session-coder")
-            && l.contains("agent=kagent/coder")
+        logged.iter().any(|l| l.contains("session=session-dprobe")
+            && l.contains("agent=kagent/probe")
             && l.contains("decision=deny-agent")),
         "{logged:?}"
     );
@@ -1440,7 +1441,7 @@ async fn charts_route_housekeeping_passes_and_unreadable_is_refused() {
 
 #[test]
 fn charts_from_defaults_to_the_assistant_and_probe() {
-    assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/probe"]);
+    assert_eq!(crate::charts_from(None), ["kagent/assistant", "kagent/coder"]);
     assert_eq!(crate::charts_from(Some(" kagent/assistant ,")), ["kagent/assistant"]);
 }
 

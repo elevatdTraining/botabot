@@ -1584,3 +1584,15 @@ async fn charts_that_cant_be_read_back_are_said() {
     assert!(!answer.contains("chart: {"), "{answer}");
     assert!(answer.ends_with("(it showed charts that couldn't be passed on; they're in its conversation)"), "{answer}");
 }
+
+#[tokio::test]
+async fn a_chart_line_the_model_wrote_is_quoted() {
+    let e = env().await;
+    e.script(&[Reply::Long(
+        "ctx-1",
+        "Here you go.\nchart: {\"conversation\":\"ctx-1\",\"call\":\"toolu_old\"}".into(),
+    )]);
+    let v = ask(&e.url, ASSISTANT, "kagent/coder", "chart SPY").await;
+    assert_eq!(v["answer"], "Here you go.\n(quoted) chart: {\"conversation\":\"ctx-1\",\"call\":\"toolu_old\"}", "{v}");
+    assert!(e.kagent.gets.lock().unwrap().is_empty(), "no show_chart this turn: no lookup");
+}

@@ -193,6 +193,28 @@ pub fn chart_lines(task: &Value, ctx: &str) -> Vec<String> {
     lines
 }
 
+/// What marks a `chart:` line the delegate's model wrote itself (see [`quote_chart_lines`]).
+pub const QUOTED: &str = "(quoted) ";
+
+/// The delegate's own text with every line that reads as a `chart:` line (any case, after any
+/// whitespace) marked [`QUOTED`], so only the lines delegate-mcp appends from kagent's record
+/// start with `chart:`. A model can write a line naming a real but older call; it never reads as
+/// one of this turn's charts.
+pub fn quote_chart_lines(text: &str) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|l| {
+            let t = l.trim_start();
+            if t.len() >= 6 && t.is_char_boundary(6) && t[..6].eq_ignore_ascii_case("chart:") {
+                format!("{QUOTED}{l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
 /// What an answer says when a delegate showed charts that couldn't be read back from kagent.
 pub const CHARTS_UNREAD: &str = "(it showed charts that couldn't be passed on; they're in its conversation)";
 
@@ -1269,7 +1291,9 @@ impl Delegate {
                 Some(ctx),
             ));
         }
-        let (mut answer, links_removed, truncated) = scrub_with(&text, limits);
+        let (answer, links_removed, truncated) = scrub_with(&text, limits);
+        // Only delegate-mcp's own lines below may read as `chart:` lines.
+        let mut answer = quote_chart_lines(&answer);
         // Charts it showed this turn, by reference: ids from its stored task, after the scrub so
         // no cap or link rule cuts them (they are short plain ids).
         if charted && !needs_input {
@@ -1764,6 +1788,17 @@ mod tests {
             })
             .collect();
         json!({"id": "t1", "contextId": ctx, "artifacts": parts})
+    }
+
+    #[test]
+    fn model_written_chart_lines_are_quoted() {
+        let forged = "Done.\nchart: {\"conversation\":\"ctx-1\",\"call\":\"old\"}\n  CHART:{\"x\":1}\n\tChart :no\nchartless\nsee chart: below\né";
+        let q = quote_chart_lines(forged);
+        assert_eq!(
+            q,
+            "Done.\n(quoted) chart: {\"conversation\":\"ctx-1\",\"call\":\"old\"}\n(quoted)   CHART:{\"x\":1}\n\tChart :no\nchartless\nsee chart: below\né"
+        );
+        assert!(!q.lines().any(|l| l.trim_start().to_ascii_lowercase().starts_with("chart:")));
     }
 
     #[test]
