@@ -542,16 +542,18 @@ pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub const FRESH: Duration = Duration::from_secs(15);
 
 /// Decides which switches lead to a fetch: only the conversation still shown after [`DEBOUNCE`],
-/// and not one fetched within [`FRESH`].
+/// and not one whose every section landed from a fetch started within [`FRESH`]. A fetch whose
+/// results were dropped (a later fetch replaced it) leaves its conversation not fresh, so coming
+/// back to it fetches again rather than showing "Loading…".
 #[derive(Debug)]
 pub struct Schedule<K> {
     pending: Option<(K, Instant)>,
-    fetched: std::collections::HashMap<K, Instant>,
+    landed: std::collections::HashMap<K, Instant>,
 }
 
 impl<K> Default for Schedule<K> {
     fn default() -> Self {
-        Schedule { pending: None, fetched: std::collections::HashMap::new() }
+        Schedule { pending: None, landed: std::collections::HashMap::new() }
     }
 }
 
@@ -568,17 +570,20 @@ impl<K: Copy + Eq + std::hash::Hash> Schedule<K> {
             return None;
         }
         self.pending = None;
-        if self.fetched.get(&k).is_some_and(|t| now.duration_since(*t) < FRESH) {
+        if self.landed.get(&k).is_some_and(|t| now.duration_since(*t) < FRESH) {
             return None;
         }
-        self.fetched.insert(k, now);
         Some(k)
     }
 
-    /// Fetch `k` now, whatever was fetched when (the pane opened, a turn ended).
-    pub fn force(&mut self, k: K, now: Instant) {
+    /// A fetch is starting now anyway (the pane opened, a turn ended): nothing pending.
+    pub fn force(&mut self) {
         self.pending = None;
-        self.fetched.insert(k, now);
+    }
+
+    /// Every section of `k`'s fetch, started at `started`, landed.
+    pub fn landed(&mut self, k: K, started: Instant) {
+        self.landed.insert(k, started);
     }
 }
 
@@ -811,6 +816,7 @@ mod tests {
         }
         fetches.extend(s.due(now + DEBOUNCE));
         assert_eq!(fetches, [9]);
+        s.landed(9, now + DEBOUNCE);
         // Back to 9 shortly after: fresh, no fetch. After FRESH: fetched again.
         let later = now + DEBOUNCE + Duration::from_secs(2);
         s.switch_to(9, later);
@@ -820,8 +826,37 @@ mod tests {
         assert_eq!(s.due(much_later + DEBOUNCE), Some(9));
         // A forced fetch cancels a pending one.
         s.switch_to(3, much_later);
-        s.force(9, much_later);
+        s.force();
         assert_eq!(s.due(much_later + DEBOUNCE), None);
+    }
+
+    /// B's fetch starts, the pane moves to C for more than the debounce (C's fetch replaces B's,
+    /// whose results are dropped), and back to B within FRESH: B is fetched again, not left on
+    /// "Loading…"; once B's sections all land, it's fresh.
+    #[test]
+    fn a_dropped_fetch_is_fetched_again() {
+        let t0 = Instant::now();
+        let mut s: Schedule<char> = Schedule::default();
+        let mut e = Epoch::default();
+        s.switch_to('B', t0);
+        assert_eq!(s.due(t0 + DEBOUNCE), Some('B'));
+        let b = e.begin(0);
+        s.switch_to('C', t0 + DEBOUNCE);
+        let t1 = t0 + DEBOUNCE * 3;
+        assert_eq!(s.due(t1), Some('C'));
+        let c = e.begin(0);
+        assert!(!e.current(b, 0), "B's results are dropped");
+        assert!(e.current(c, 0));
+        s.landed('C', t1);
+        let t2 = t1 + Duration::from_secs(2);
+        s.switch_to('B', t2);
+        assert_eq!(s.due(t2 + DEBOUNCE), Some('B'), "B never landed: fetch it again");
+        s.landed('B', t2 + DEBOUNCE);
+        // C landed and is fresh; B now too.
+        s.switch_to('C', t2 + DEBOUNCE);
+        assert_eq!(s.due(t2 + DEBOUNCE * 2), None);
+        s.switch_to('B', t2 + DEBOUNCE * 2);
+        assert_eq!(s.due(t2 + DEBOUNCE * 3), None);
     }
 
     /// Against the lab with this app's sign-in (`BOTABOT_LIVE_KAGENT=http://host:8083 cargo test

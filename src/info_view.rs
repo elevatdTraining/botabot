@@ -125,7 +125,7 @@ impl Fleet {
             && let Some(lead) = self.info_lead(cx).map(|i| self.sessions[i].entity_id())
         {
             self.info.shown = Some(lead);
-            self.info.schedule.force(lead, Instant::now());
+            self.info.schedule.force();
             self.fetch_info(lead, cx);
         }
         cx.notify();
@@ -145,7 +145,7 @@ impl Fleet {
         let Some(lead_ix) = self.info_lead(cx) else { return };
         if self.members(lead_ix, cx).iter().any(|&i| &self.sessions[i] == session) {
             let lead = self.sessions[lead_ix].entity_id();
-            self.info.schedule.force(lead, Instant::now());
+            self.info.schedule.force();
             self.fetch_info(lead, cx);
         }
     }
@@ -173,6 +173,7 @@ impl Fleet {
         let Some(lead_ix) = self.sessions.iter().position(|s| s.entity_id() == lead) else { return };
         let group = self.members(lead_ix, cx);
         let ticket = self.info.epoch.begin(auth::account_epoch());
+        let started = Instant::now();
         let members: Vec<Member> = group
             .iter()
             .map(|&i| Member { id: self.sessions[i].entity_id(), config: self.sessions[i].read(cx).config.clone() })
@@ -300,10 +301,13 @@ impl Fleet {
                     (history, accounts)
                 })
                 .await;
-            apply(&this, cx, Box::new(move |f| {
+            if apply(&this, cx, Box::new(move |f| {
                 f.history = history.into_iter().collect();
                 f.child_accounts = child_accounts;
-            }));
+            })) {
+                // Every section landed: fresh for a while. A dropped fetch never gets here.
+                let _ = this.update(cx, |this, _| this.info.schedule.landed(lead, started));
+            }
         }));
     }
 

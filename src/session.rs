@@ -110,28 +110,32 @@ fn reaches_github(cmd: &str) -> bool {
         return true;
     }
     cmd.split(['\n', ';', '&', '|']).any(|part| {
-        let mut words = part.split_whitespace();
+        // Only a command's first word runs it (after `VAR=x` settings): `echo git push` doesn't.
+        let mut words = part.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let Some(first) = words.next() else { return false };
+        if matches!(first, "bash" | "sh" | "zsh") {
+            // `bash -c "git push"`: the quoted script is the command.
+            let rest: Vec<&str> = words.collect();
+            return rest.first() == Some(&"-c") && reaches_github(&rest[1..].join(" ").replace(['"', '\''], ""));
+        }
+        if first != "git" && !first.ends_with("/git") {
+            return false;
+        }
+        // Skip git's own options (`-C dir`, `-c k=v`, `--no-pager`) to the subcommand.
+        let mut sub = None;
         while let Some(w) = words.next() {
-            if w != "git" && !w.ends_with("/git") {
-                continue;
-            }
-            // Skip git's own options (`-C dir`, `-c k=v`, `--no-pager`) to the subcommand.
-            let mut sub = None;
-            while let Some(w) = words.next() {
-                match w {
-                    "-C" | "-c" => {
-                        words.next();
-                    }
-                    o if o.starts_with('-') => {}
-                    s => {
-                        sub = Some(s);
-                        break;
-                    }
+            match w {
+                "-C" | "-c" => {
+                    words.next();
+                }
+                o if o.starts_with('-') => {}
+                s => {
+                    sub = Some(s);
+                    break;
                 }
             }
-            return matches!(sub, Some("clone" | "fetch" | "pull" | "push" | "ls-remote"));
         }
-        false
+        matches!(sub, Some("clone" | "fetch" | "pull" | "push" | "ls-remote"))
     })
 }
 
@@ -1098,11 +1102,13 @@ mod tests {
             "cd /data/workspace/app && git push -u origin feature",
             "git -C /data/workspace/app fetch",
             "git clone https://github.com/elevatdTraining/app /data/workspace/app",
+            r#"bash -c "cd app && git push origin fix""#,
+            "GIT_TERMINAL_PROMPT=0 git fetch",
             r#"curl -s -X POST -H "X-Botabot-Actor: placeholder" http://git.agentgateway-system.svc.cluster.local:8080/api/repos/o/r/pulls -d '{}'"#,
         ] {
             assert_eq!(bash(c), Some("GitHub"), "{c}");
         }
-        for c in ["ls", "git status", "git commit -m 'x'", "git config --global user.name x", "echo https://github.com/x", "python3 -c 'print(6*7)'"] {
+        for c in ["ls", "echo git push", "echo 'run git push later'", r#"bash -c "git status""#, "git status", "git commit -m 'x'", "git config --global user.name x", "echo https://github.com/x", "python3 -c 'print(6*7)'"] {
             assert_eq!(bash(c), None, "{c}");
         }
         let unknown = step("some_new_tool", json!({}));
