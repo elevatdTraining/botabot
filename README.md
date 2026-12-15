@@ -78,6 +78,7 @@ Keys (⌘ on macOS, Ctrl elsewhere; the full list is in Settings, ⌘/Ctrl-/):
 | **⌘/Ctrl-1 to 8** | Jump to that conversation in the sidebar |
 | **⌘/Ctrl-9** | Jump to the last conversation |
 | **⌘/Ctrl-I** | Show or hide the conversation's Info |
+| **⌘/Ctrl-D** | Star or unstar the conversation |
 | **⌘/Ctrl-.** | Interrupt the running turn |
 | **Enter** / **Shift-Enter** | Send / new line |
 | **⌘/Ctrl-,** | Settings |
@@ -92,6 +93,10 @@ Holding ⌘ (or Ctrl, after a short pause) shows the numbers 1 to 9 beside the s
 Conversations on the kagent backend get a short name from Haiku after the first
 exchange. **Rename** (in the Info pane) sets your own name, and **Name These for Me** names
 the ones that have none. **+ New conversation** is at the bottom of the sidebar.
+A ☆ on a sidebar row (shown on hover), **Star** in the header, or ⌘/Ctrl-D stars a
+conversation: it moves to a **Starred** section at the top of the sidebar (⌘1–9 follow that
+order). Stars are kept in `meter`, so they follow you to your other devices. Read-only views
+of another agent's work can't be starred.
 
 The Info pane (ⓘ in the header, or ⌘/Ctrl-I) shows, for the conversation you are in:
 usage (models, calls, tokens and an estimated cost, not a bill), what the agents did, how

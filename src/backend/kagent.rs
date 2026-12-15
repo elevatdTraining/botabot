@@ -502,12 +502,15 @@ fn parse_session_list(text: &str) -> anyhow::Result<Vec<PastKagentSession>> {
 // All reached through the kagent gateway with the person's own token (`bearer("")`).
 // ---------------------------------------------------------------------------
 
-/// meter's naming state for one kagent context: whether the person named the conversation
-/// themselves, and after how many of their messages it was last named automatically.
+/// meter's state for one kagent context: whether the person named the conversation themselves,
+/// after how many of their messages it was last named automatically, and whether it is starred.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub manual_name: bool,
     pub named_turns: u8,
+    /// meter before 0.1.3 doesn't send it.
+    #[serde(default)]
+    pub starred: bool,
 }
 
 /// Naming calls are small; a stuck gateway mustn't hold a naming thread for long.
@@ -536,15 +539,38 @@ pub fn meta(kagent_url: &str, token: Option<&str>, ctx: &str) -> anyhow::Result<
     Ok(resp.body_mut().read_json()?)
 }
 
-/// `PUT /conversation-meta/{ctx}`: replaces the whole [`Meta`].
-pub fn put_meta(kagent_url: &str, token: Option<&str>, ctx: &str, meta: &Meta) -> anyhow::Result<()> {
+/// `PUT /conversation-meta/{ctx}` with `body`: meter sets the fields named and keeps the rest.
+fn patch_meta(kagent_url: &str, token: Option<&str>, ctx: &str, body: &Value) -> anyhow::Result<()> {
     let url = meta_url(kagent_url, ctx);
-    let resp = with_auth(naming_agent().put(&url), token).send_json(meta).with_context(|| format!("PUT {url}"))?;
+    let resp = with_auth(naming_agent().put(&url), token).send_json(body).with_context(|| format!("PUT {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
     }
     Ok(())
+}
+
+/// Writes `meta`'s naming fields only: the star is left as meter has it, so naming never undoes
+/// a star made meanwhile (here or on another device).
+pub fn put_meta(kagent_url: &str, token: Option<&str>, ctx: &str, meta: &Meta) -> anyhow::Result<()> {
+    patch_meta(kagent_url, token, ctx, &json!({"manual_name": meta.manual_name, "named_turns": meta.named_turns}))
+}
+
+/// Stars (or unstars) conversation `ctx`, and nothing else.
+pub fn put_starred(kagent_url: &str, token: Option<&str>, ctx: &str, on: bool) -> anyhow::Result<()> {
+    patch_meta(kagent_url, token, ctx, &json!({"starred": on}))
+}
+
+/// `GET /conversation-meta?ids=…` (at most 50, meter's cap): the [`Meta`] of each id meter showed
+/// (the person's own); others are absent.
+pub fn metas(kagent_url: &str, token: Option<&str>, ids: &[String]) -> anyhow::Result<std::collections::HashMap<String, Meta>> {
+    let url = format!("{}/conversation-meta?ids={}", base_url(kagent_url), ids.join(","));
+    let mut resp = with_auth(naming_agent().get(&url), token).call().with_context(|| format!("GET {}/conversation-meta?ids=", base_url(kagent_url)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
+    }
+    Ok(resp.body_mut().read_json()?)
 }
 
 /// The longest message sent to `/namer`, in characters (the first words carry the topic).

@@ -25,6 +25,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("secondary-1", "Jump to conversation 1–8 in the sidebar"),
             ("secondary-9", "Jump to the last conversation"),
             ("secondary-i", "Show or hide the conversation's Info"),
+            ("secondary-d", "Star or unstar the conversation"),
         ],
     ),
     ("Prompt", &[("enter", "Send"), ("shift-enter", "New line")]),

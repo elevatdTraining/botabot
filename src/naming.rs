@@ -147,7 +147,7 @@ pub fn auto_name(
         return Ok(None);
     }
     let named_turns = u8::try_from(turns_done).unwrap_or(u8::MAX).max(now.named_turns);
-    kagent::put_meta(kagent_url, token, lead_ctx, &Meta { manual_name: false, named_turns })?;
+    kagent::put_meta(kagent_url, token, lead_ctx, &Meta { manual_name: false, named_turns, ..now })?;
     Ok(Some(name))
 }
 
@@ -177,8 +177,8 @@ pub fn rename(
         }
     }
     if manual && let Some(lead) = lead_ctx {
-        // PUT replaces the whole Meta: keep its count when it can be read.
-        let meta = kagent::meta(kagent_url, token, lead).unwrap_or(Meta { manual_name: false, named_turns: 2 });
+        // The PUT writes both naming fields (never the star): keep the count when it can be read.
+        let meta = kagent::meta(kagent_url, token, lead).unwrap_or(Meta { manual_name: false, named_turns: 2, starred: false });
         if !meta.manual_name
             && let Err(e) = kagent::put_meta(kagent_url, token, lead, &Meta { manual_name: true, ..meta })
         {
@@ -189,18 +189,18 @@ pub fn rename(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    type Log = Arc<Mutex<Vec<(String, String, Value)>>>;
+    pub(crate) type Log = Arc<Mutex<Vec<(String, String, Value)>>>;
 
     /// A one-connection-at-a-time HTTP server: records (method, path, JSON body) and answers
     /// with `respond`'s (status, body).
-    fn mock(respond: impl Fn(&str, &str, &Value) -> (u16, String) + Send + 'static) -> (String, Log) {
+    pub(crate) fn mock(respond: impl Fn(&str, &str, &Value) -> (u16, String) + Send + 'static) -> (String, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let log: Log = Arc::default();
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn should_name_table() {
-        let m = |manual_name, named_turns| Meta { manual_name, named_turns };
+        let m = |manual_name, named_turns| Meta { manual_name, named_turns, starred: false };
         assert!(should_name(&m(false, 0), 1), "turn 1");
         assert!(should_name(&m(false, 1), 2), "turn 2");
         assert!(should_name(&m(false, 0), 2), "turn 2, turn 1 never named");
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn rename_marks_manual() {
-        let (url, log) = meter(Meta { manual_name: false, named_turns: 1 }, None);
+        let (url, log) = meter(Meta { manual_name: false, named_turns: 1, starred: false }, None);
         rename(&url, None, &msgs(&["c1", "c2"]), Some("c1"), "Quarterly report", true).unwrap();
         let log = log.lock().unwrap();
         let renames: Vec<&Value> = log.iter().filter(|(m, p, _)| m == "POST" && p == "/mcp").map(|(_, _, b)| b).collect();
@@ -290,6 +290,26 @@ mod tests {
         let put = log.iter().find(|(m, _, _)| m == "PUT").expect("meta PUT");
         assert_eq!(put.1, "/conversation-meta/c1");
         assert_eq!(put.2, json!({"manual_name": true, "named_turns": 1}));
+    }
+
+    #[test]
+    fn naming_writes_leave_the_star_alone() {
+        let (url, log) = meter(Meta { manual_name: false, named_turns: 1, starred: true }, Some("Trip"));
+        assert_eq!(auto_name(&url, None, "c1", 2, &msgs(&["a", "b"]), false).unwrap().as_deref(), Some("Trip"));
+        rename(&url, None, &msgs(&["c1"]), Some("c1"), "Mine", true).unwrap();
+        let (url2, log2) = meter(Meta { manual_name: false, named_turns: 0, starred: true }, None);
+        auto_name(&url2, None, "c1", 1, &msgs(&["a"]), true).unwrap();
+        let puts: Vec<Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(log2.lock().unwrap().iter())
+            .filter(|(m, _, _)| m == "PUT")
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(puts.len(), 3, "{puts:?}");
+        // Only the naming fields: meter keeps the star as it is.
+        assert!(puts.iter().all(|b| b.get("starred").is_none()), "{puts:?}");
     }
 
     #[test]
@@ -308,7 +328,7 @@ mod tests {
 
     #[test]
     fn auto_name_names_and_records_the_turn() {
-        let (url, log) = meter(Meta { manual_name: false, named_turns: 1 }, Some("  Trip\u{202E} to Lisbon\n"));
+        let (url, log) = meter(Meta { manual_name: false, named_turns: 1, starred: false }, Some("  Trip\u{202E} to Lisbon\n"));
         let long = "x".repeat(5000);
         let name = auto_name(&url, None, "c1", 2, &[long, "second".into(), "third".into()], false).unwrap();
         assert_eq!(name.as_deref(), Some("Trip to Lisbon"));
@@ -324,7 +344,7 @@ mod tests {
 
     #[test]
     fn manual_meta_is_never_named() {
-        let (url, log) = meter(Meta { manual_name: true, named_turns: 0 }, Some("Nope"));
+        let (url, log) = meter(Meta { manual_name: true, named_turns: 0, starred: false }, Some("Nope"));
         assert_eq!(auto_name(&url, None, "c1", 1, &msgs(&["hi"]), false).unwrap(), None);
         assert_eq!(suggest(&url, None, "c1", &msgs(&["hi"])).unwrap(), None);
         assert!(!calls(&log).iter().any(|(_, p)| p == "/namer"));
@@ -438,7 +458,7 @@ mod tests {
         let (url, log) = mock(move |method, path, _| match (method, path) {
             ("GET", _) => {
                 let manual = g.fetch_add(1, Ordering::SeqCst) > 0;
-                (200, serde_json::to_string(&Meta { manual_name: manual, named_turns: 0 }).unwrap())
+                (200, serde_json::to_string(&Meta { manual_name: manual, named_turns: 0, starred: false }).unwrap())
             }
             ("POST", "/namer") => (200, json!({"name": "Trip to Lisbon"}).to_string()),
             _ => (204, String::new()),

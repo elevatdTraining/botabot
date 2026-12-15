@@ -13,6 +13,7 @@ mod naming;
 mod server;
 mod session;
 mod settings;
+mod stars;
 mod store;
 mod theme;
 

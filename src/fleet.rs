@@ -16,7 +16,7 @@ use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use crate::commands::{self, Parsed};
-use crate::{auth, store, theme};
+use crate::{auth, stars, store, theme};
 
 #[path = "schedules_view.rs"]
 mod schedules_view;
@@ -29,7 +29,7 @@ mod naming_view;
 #[path = "info_view.rs"]
 mod info_view;
 
-actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo, GoTo1, GoTo2, GoTo3, GoTo4, GoTo5, GoTo6, GoTo7, GoTo8, GoToLast]);
+actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo, ToggleStar, GoTo1, GoTo2, GoTo3, GoTo4, GoTo5, GoTo6, GoTo7, GoTo8, GoToLast]);
 
 /// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
 macro_rules! secondary {
@@ -48,6 +48,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new(secondary!("/"), ShowShortcuts, None),
         KeyBinding::new(secondary!("i"), ToggleInfo, None),
+        KeyBinding::new(secondary!("d"), ToggleStar, None),
         KeyBinding::new(secondary!("1"), GoTo1, None),
         KeyBinding::new(secondary!("2"), GoTo2, None),
         KeyBinding::new(secondary!("3"), GoTo3, None),
@@ -132,6 +133,8 @@ pub struct Fleet {
     naming: naming_view::Naming,
     /// The conversation's Info pane (⌘I).
     info: info_view::Info,
+    /// Starred conversations (meter keeps them; ⌘D).
+    stars: stars::Stars,
     /// The account epoch last taken in ([`Self::sync_account`]).
     account_seen: u64,
     _subs: Vec<Subscription>,
@@ -318,6 +321,7 @@ impl Fleet {
             _hint_task: None,
             naming: naming_view::Naming::default(),
             info: info_view::Info::default(),
+            stars: stars::Stars::new(auth::account_epoch()),
             account_seen: auth::account_epoch(),
             _subs: subs,
             _ticker: ticker,
@@ -332,6 +336,7 @@ impl Fleet {
             fleet.add_session(config, cx);
         }
         fleet.refresh_past(cx);
+        fleet.load_stars(cx);
         if fleet.sessions.is_empty() {
             fleet.new_conversation(window, cx);
         } else {
@@ -480,6 +485,8 @@ impl Fleet {
         session.update(cx, |s, cx| s.start(cx));
         self.save(cx);
         self.select(self.sessions.len() - 1, window, cx);
+        // Its star, if it has one (from another device).
+        self.load_stars(cx);
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -534,10 +541,12 @@ impl Fleet {
         // Names and Info on their way back were asked for by the previous account: dropped.
         self.naming.reset();
         self.info.reset();
+        self.stars.reset(now);
         self.clear_confirmations();
         if self.account.is_some() {
             self.refresh_m365(cx);
             self.poll_confirmations(cx);
+            self.load_stars(cx);
         } else {
             // The agents' questions were the signed-out person's: the next person never sees them.
             for session in self.sessions.clone() {
@@ -716,15 +725,102 @@ impl Fleet {
         self.selected.and_then(|i| self.sessions.get(i))
     }
 
-    /// The first session of each conversation (and every session that isn't in one), in order.
+    /// The first session of each conversation (and every session that isn't in one), in sidebar
+    /// order: starred conversations first, then the rest, each in the fleet's order. The sidebar
+    /// rows, their number hints and ⌘1–9 all come from here.
     fn leads(&self, cx: &App) -> Vec<usize> {
         let mut seen = std::collections::HashSet::new();
-        (0..self.sessions.len())
+        let leads: Vec<usize> = (0..self.sessions.len())
             .filter(|&i| match &self.sessions[i].read(cx).config.conversation {
                 Some(c) => seen.insert(c.clone()),
                 None => true,
             })
-            .collect()
+            .collect();
+        stars::starred_first(&leads, |i| self.is_starred(i, cx))
+    }
+
+    /// Where session `ix`'s conversation keeps its star; None when it can't be starred (a
+    /// read-only view, a local session, or no kagent context yet).
+    fn star_ctx(&self, ix: usize, cx: &App) -> Option<String> {
+        stars::star_context(self.members(ix, cx).into_iter().map(|i| &self.sessions[i].read(cx).config))
+    }
+
+    fn is_starred(&self, ix: usize, cx: &App) -> bool {
+        self.star_ctx(ix, cx).is_some_and(|c| self.stars.is_starred(&c))
+    }
+
+    /// Asks meter which conversations in the fleet are starred (at startup, on sign-in, and when
+    /// one is opened from kagent). Nothing when signed out; answers for another account are dropped.
+    fn load_stars(&mut self, cx: &mut Context<Self>) {
+        if self.auth_configured && self.account.is_none() {
+            return;
+        }
+        let mut by_url: Vec<(String, Vec<String>)> = Vec::new();
+        for i in 0..self.sessions.len() {
+            let Some(ctx) = self.star_ctx(i, cx) else { continue };
+            let url = self.sessions[i].read(cx).config.kagent_url.clone();
+            match by_url.iter_mut().find(|(u, _)| *u == url) {
+                Some((_, ids)) if !ids.contains(&ctx) => ids.push(ctx),
+                Some(_) => {}
+                None => by_url.push((url, vec![ctx])),
+            }
+        }
+        for (url, ids) in by_url {
+            let ticket = self.stars.ticket();
+            cx.spawn(async move |this, cx| {
+                let asked = ids.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let token = crate::backend::kagent::bearer("")?;
+                        stars::load(&url, token.as_deref(), &ids, std::thread::sleep)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(starred) => {
+                        if this.stars.loaded(ticket, auth::account_epoch(), &starred, &asked) {
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => log::info!("loading stars: {e:#}"),
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Stars or unstars session `ix`'s conversation: shown at once, saved in meter, put back
+    /// (with a quiet note) if meter doesn't take it.
+    fn toggle_star(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(ctx) = self.star_ctx(ix, cx) else { return };
+        let url = self.sessions[ix].read(cx).config.kagent_url.clone();
+        let toggle = self.stars.toggle(&ctx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (c, on) = (toggle.ctx.clone(), toggle.on);
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let token = crate::backend::kagent::bearer("")?;
+                    crate::backend::kagent::put_starred(&url, token.as_deref(), &c, on)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = &result {
+                    log::info!("starring conversation {}: {e:#}", toggle.ctx);
+                }
+                if this.stars.toggled(&toggle, auth::account_epoch(), result.is_ok()) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling) {
+            self.toggle_star(sel, cx);
+        }
     }
 
     /// The sessions in session `ix`'s conversation (just `ix` when it isn't in one).
@@ -1216,12 +1312,17 @@ impl Fleet {
         let mut waiting = 0;
         let count = leads.len();
         let show_hints = hints_visible(self.modifier_since.map(|t| t.elapsed().as_millis()), cfg!(target_os = "macos"));
+        let starred_rows = leads.iter().take_while(|&&ix| self.is_starred(ix, cx)).count();
         // One row per conversation: its name, and a dot only for a status that matters (the one
-        // that most needs you). Nothing about agents, backends or money.
-        let cards: Vec<AnyElement> = leads
+        // that most needs you), and a star (shown on hover, filled when starred). Nothing about
+        // agents, backends or money.
+        let mut cards: Vec<AnyElement> = leads
             .into_iter()
             .enumerate()
             .map(|(pos, ix)| {
+                let starred = pos < starred_rows;
+                let can_star = self.star_ctx(ix, cx).is_some();
+                let row_group = SharedString::from(format!("session-row-{ix}"));
                 let group = self.members(ix, cx);
                 let s = self.sessions[ix].read(cx);
                 let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
@@ -1236,6 +1337,7 @@ impl Fleet {
                 let target = self.selected.filter(|sel| group.contains(sel)).unwrap_or(ix);
                 div()
                     .id(("session", ix))
+                    .group(row_group.clone())
                     .min_w(px(0.))
                     .overflow_hidden()
                     .px_3()
@@ -1258,12 +1360,43 @@ impl Fleet {
                             .child(s.config.name.clone()),
                     )
                     .children(row_status(status).map(|st| dot(status_color(st))))
+                    .when(can_star, |d| {
+                        d.child(
+                            div()
+                                .id(("star", ix))
+                                .flex_none()
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(if starred { theme::yellow() } else { theme::text_faint() })
+                                .hover(|st| st.text_color(theme::yellow()))
+                                .when(!starred, |d| d.invisible().group_hover(row_group.clone(), |st| st.visible()))
+                                .child(if starred { "★" } else { "☆" })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_star(ix, cx);
+                                })),
+                        )
+                    })
                     .children(row_hint(pos, count).filter(|_| show_hints).map(|n| {
                         div().flex_none().text_xs().text_color(theme::text_faint()).child(shortcut_label(&n.to_string()))
                     }))
                     .into_any_element()
             })
             .collect();
+        // Starred conversations sit in their own section at the top.
+        if starred_rows > 0 {
+            let label = |text: &'static str| {
+                div().px_3().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_faint()).child(text)
+            };
+            let rest = cards.split_off(starred_rows);
+            let any_rest = !rest.is_empty();
+            cards.insert(0, label("Starred").into_any_element());
+            if any_rest {
+                cards.push(label("Conversations").pt_2().into_any_element());
+            }
+            cards.extend(rest);
+        }
+        let star_note = self.stars.note.as_ref().filter(|(_, at)| at.elapsed() < STAR_NOTE_FOR).map(|(n, _)| n.clone());
 
         div()
             .w(px(280.))
@@ -1289,6 +1422,7 @@ impl Fleet {
                 div().px_4().pb_3().text_xs().text_color(theme::yellow()).child(line)
             }))
             .when(waiting == 0, |d| d.child(div().pb_1()))
+            .children(star_note.map(|note| div().px_4().pb_2().text_xs().text_color(theme::text_muted()).child(note)))
             .child(
                 div()
                     .id("session-list")
@@ -1723,6 +1857,7 @@ impl Fleet {
         let read_only = s.config.read_only;
         // Model, id and usage are in the conversation's Info, not here.
         let shown = row_status(s.status);
+        let star = self.selected.filter(|&sel| self.star_ctx(sel, cx).is_some()).map(|sel| (sel, self.is_starred(sel, cx)));
 
         let header = div()
             .px_5()
@@ -1774,6 +1909,10 @@ impl Fleet {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_rename(window, cx))),
                 )
             })
+            .children(star.map(|(ix, starred)| {
+                button("star", if starred { "★ Unstar" } else { "☆ Star" }, Kind::Ghost)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_star(ix, cx)))
+            }))
             .child(
                 button("remove", "Remove", Kind::Danger)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.remove_current(window, cx))),
@@ -2273,6 +2412,9 @@ fn hover_copy(id: &SharedString, text: SharedString) -> impl IntoElement {
         .child(Clipboard::new(SharedString::from(format!("{id}-copy"))).value(text))
 }
 
+/// How long the sidebar says a star didn't save.
+const STAR_NOTE_FOR: Duration = Duration::from_secs(8);
+
 /// A tool call: status, name and summary on one line; click to show its result.
 /// Three small dots in the green accent that rise and fall like an equalizer, each on its own
 /// phase (a sine, 120° apart, one cycle a second), before a running step's title. Animated only
@@ -2418,6 +2560,7 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_shortcuts))
             .on_action(cx.listener(Self::on_name_conversations))
             .on_action(cx.listener(Self::on_toggle_info))
+            .on_action(cx.listener(Self::on_toggle_star))
             .on_action(cx.listener(Self::on_go_1))
             .on_action(cx.listener(Self::on_go_2))
             .on_action(cx.listener(Self::on_go_3))
@@ -2560,6 +2703,23 @@ mod tests {
         let twelve: Vec<usize> = (10..22).collect();
         assert_eq!(number_target(&twelve, 8), Some(17));
         assert_eq!(number_target(&twelve, 9), Some(21));
+    }
+
+    #[test]
+    fn number_shortcuts_follow_the_starred_order() {
+        // Sessions 0..5 in today's order; 2 and 4 starred: the sidebar (and ⌘1–9) go 2, 4, 0, 1, 3.
+        let starred = [false, false, true, false, true];
+        let order = crate::stars::starred_first(&[0, 1, 2, 3, 4], |i| starred[i]);
+        assert_eq!(order, vec![2, 4, 0, 1, 3]);
+        assert_eq!(number_target(&order, 1), Some(2));
+        assert_eq!(number_target(&order, 2), Some(4));
+        assert_eq!(number_target(&order, 3), Some(0));
+        assert_eq!(number_target(&order, 9), Some(3));
+        // The hint on each row is the number that goes to it.
+        for (pos, &ix) in order.iter().enumerate() {
+            let n = row_hint(pos, order.len()).unwrap();
+            assert_eq!(number_target(&order, n), Some(ix));
+        }
     }
 
     #[test]
