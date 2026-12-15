@@ -59,6 +59,10 @@ pub const PENDING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const SUMMARY_CHARS: usize = 200;
 /// The most calls one batch may list.
 pub const MAX_BATCH_CALLS: usize = 20;
+/// The most characters of a call shown in full; a batch call longer than this is refused.
+pub const FULL_CHARS: usize = 4000;
+/// The most unanswered batches one session may have.
+pub const MAX_OPEN_BATCHES: usize = 5;
 /// The longest an approval's long-poll waits.
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
 
@@ -71,6 +75,8 @@ pub(crate) struct Held {
     pub person: String,
     pub tool: String,
     pub summary: String,
+    full: String,
+    full_cut: bool,
     /// RFC 3339.
     pub created_at: String,
     fingerprint: String,
@@ -84,7 +90,11 @@ pub(crate) struct HeldView {
     id: String,
     session: String,
     tool: String,
+    /// One line, at most [`SUMMARY_CHARS`]; ends with `…` when cut.
     summary: String,
+    /// The whole call (canonical JSON), at most [`FULL_CHARS`]; `full_cut` when that cut it.
+    full: String,
+    full_cut: bool,
     created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<String>,
@@ -216,6 +226,8 @@ impl Taints {
                 person: person.to_string(),
                 tool: call.tool.clone(),
                 summary: call.summary.clone(),
+                full: call.full.clone(),
+                full_cut: call.full_cut,
                 created_at: rfc3339_now(),
                 fingerprint: call.fingerprint.clone(),
                 until: now + PENDING_TTL,
@@ -260,6 +272,8 @@ impl Taints {
                     session: h.session.clone(),
                     tool: h.tool.clone(),
                     summary: h.summary.clone(),
+                    full: h.full.clone(),
+                    full_cut: h.full_cut,
                     created_at: h.created_at.clone(),
                     batch: None,
                     reason: None,
@@ -275,6 +289,8 @@ impl Taints {
                     session: b.session.clone(),
                     tool: c.tool.clone(),
                     summary: c.summary.clone(),
+                    full: c.full.clone(),
+                    full_cut: c.full_cut,
                     created_at: b.created_at.clone(),
                     batch: Some(b.id.clone()),
                     reason: Some(b.reason.clone()),
@@ -288,8 +304,16 @@ impl Taints {
     }
 
     /// Holds `calls` as one batch for `person`, or finds the unanswered batch of this session that
-    /// lists the same calls. Returns its id. Repeated calls in `calls` count once.
-    pub(crate) fn ask(&self, session: &str, person: &str, mut calls: Vec<Call>, reason: &str, now: Instant) -> String {
+    /// lists the same calls. Returns its id, or `None` when the session already has
+    /// [`MAX_OPEN_BATCHES`] unanswered. Repeated calls in `calls` count once.
+    pub(crate) fn ask(
+        &self,
+        session: &str,
+        person: &str,
+        mut calls: Vec<Call>,
+        reason: &str,
+        now: Instant,
+    ) -> Option<String> {
         let mut seen = HashSet::new();
         calls.retain(|c| seen.insert(c.fingerprint.clone()));
         let mut st = self.state.lock().unwrap();
@@ -310,11 +334,15 @@ impl Taints {
             .values()
             .find(|b| b.answer.is_none() && b.session == session && b.person == person && b.key() == batch.key())
         {
-            return same.id.clone();
+            return Some(same.id.clone());
+        }
+        let open = st.batches.values().filter(|b| b.answer.is_none() && b.session == session).count();
+        if open >= MAX_OPEN_BATCHES {
+            return None;
         }
         let id = batch.id.clone();
         st.batches.insert(id.clone(), batch);
-        id
+        Some(id)
     }
 
     /// Answers `person`'s unanswered batch `id`: allowed, each of its calls passes once. Returns
@@ -326,6 +354,9 @@ impl Taints {
         let b = st.batches.get_mut(id).filter(|b| b.person == person && b.answer.is_none())?;
         b.answer = Some(allow);
         let (batch, waiting) = (b.clone(), b.waiters > 0);
+        // The same calls held by the gate are answered with the batch: no second card.
+        let listed: HashSet<&str> = batch.calls.iter().map(|c| c.fingerprint.as_str()).collect();
+        st.held.retain(|_, h| !listed.contains(h.fingerprint.as_str()));
         if allow {
             for c in &batch.calls {
                 st.approved.insert(c.fingerprint.clone(), now + PENDING_TTL);
@@ -400,6 +431,9 @@ fn rfc3339_now() -> String {
 pub(crate) struct Call {
     pub tool: String,
     pub summary: String,
+    /// The whole call as the person may read it, at most [`FULL_CHARS`].
+    pub full: String,
+    pub full_cut: bool,
     pub fingerprint: String,
 }
 
@@ -414,11 +448,12 @@ impl Call {
             h.update((part.len() as u64).to_be_bytes());
             h.update(part.as_bytes());
         }
-        let summary = match args {
-            Value::String(s) => one_line(s),
-            _ => one_line(&canonical),
+        let text = match args {
+            Value::String(s) => s.as_str(),
+            _ => canonical.as_str(),
         };
-        Call { tool: one_line(tool), summary, fingerprint: hex::encode(h.finalize()) }
+        let (full, full_cut) = shown(text, FULL_CHARS);
+        Call { tool: one_line(tool), summary: one_line(text), full, full_cut, fingerprint: hex::encode(h.finalize()) }
     }
 
     fn message(&self) -> String {
@@ -462,9 +497,33 @@ fn canonical(v: &Value) -> String {
     out
 }
 
-/// No line breaks or other control characters, and at most [`SUMMARY_CHARS`] characters.
+/// No line breaks or other control characters, and at most [`SUMMARY_CHARS`] characters, the last
+/// of them `…` when it was cut. Format characters (bidi controls, zero-width, tags) are dropped
+/// too, so nothing invisible reaches the person.
 fn one_line(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(SUMMARY_CHARS).collect()
+    let (mut line, cut) = shown(s, SUMMARY_CHARS);
+    if cut {
+        line = line.chars().take(SUMMARY_CHARS - 1).collect();
+        line.push('…');
+    }
+    line
+}
+
+/// `s` without control or format characters, cut to `max` characters; and whether it was cut.
+fn shown(s: &str, max: usize) -> (String, bool) {
+    let mut kept = s.chars().filter(|c| !c.is_control() && !is_format(*c));
+    let out: String = kept.by_ref().take(max).collect();
+    (out, kept.next().is_some())
+}
+
+/// Unicode General_Category Cf (format): bidi embeddings, overrides and isolates, zero-width
+/// joiners and spaces, word joiners, the BOM, interlinear annotation and tag characters.
+pub(crate) fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// A JSON value that refuses duplicate object keys: different parsers keep different duplicates
@@ -749,9 +808,23 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
             axum::Json(json!({ "status": "not_needed" })).into_response()
         }
         Ok(true) => {
-            let calls =
+            let calls: Vec<Call> =
                 req.calls.iter().map(|c| Call::new(session, &c.tool, &Value::Object(c.arguments.clone()))).collect();
-            let id = b.taints.ask(session, &person, calls, &req.reason, Instant::now());
+            if let Some(c) = calls.iter().find(|c| c.full_cut) {
+                return bad(&format!(
+                    "a {} call is too long to show the person in full (at most {FULL_CHARS} characters of arguments): make it shorter",
+                    c.tool
+                ));
+            }
+            let Some(id) = b.taints.ask(session, &person, calls, &req.reason, Instant::now()) else {
+                audit(session, &person, &tools, "approval-refused-too-many");
+                return error_json(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &format!(
+                        "{MAX_OPEN_BATCHES} requests are already waiting for the person's answer in this conversation: wait for their answer before asking again"
+                    ),
+                );
+            };
             log::info!("audit session={session} person={person} tool={tools} batch={id} decision=approval-asked");
             axum::Json(json!({ "id": id })).into_response()
         }
@@ -874,8 +947,9 @@ mod tests {
     fn a_batch_lists_each_call_once() {
         let t = Taints::default();
         let now = Instant::now();
-        let id =
-            t.ask("s", "oid-a", vec![call(json!({"q": 1})), call(json!({"q": 1})), call(json!({"q": 2}))], "r", now);
+        let id = t
+            .ask("s", "oid-a", vec![call(json!({"q": 1})), call(json!({"q": 1})), call(json!({"q": 2}))], "r", now)
+            .unwrap();
         let mine = t.held_for("oid-a", now);
         assert_eq!(mine.len(), 2);
         assert!(mine.iter().all(|v| v.batch.as_deref() == Some(id.as_str())));

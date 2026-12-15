@@ -141,4 +141,4 @@ The build context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
 members' `Cargo.toml`.
 
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.3
+    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.3.1 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.3.1

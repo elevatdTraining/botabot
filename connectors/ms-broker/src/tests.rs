@@ -1656,3 +1656,143 @@ async fn wait_returns_on_answer_and_times_out() {
         StatusCode::NOT_FOUND
     );
 }
+
+// --- D2 review fixes ---
+
+#[tokio::test]
+async fn summaries_mark_truncation_and_carry_the_full_call() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let long = format!("https://example.com/{}zz-tail-secret", "a".repeat(400));
+    assert_eq!(lab.tool("assist", "web_fetch_exa", json!({"url": long})).await.status, StatusCode::FORBIDDEN);
+    let p = &lab.pending("oid-a").await[0];
+    let summary = p["summary"].as_str().unwrap();
+    assert_eq!(summary.chars().count(), 200, "{summary}");
+    assert!(summary.ends_with('…'), "a cut summary is marked: {summary}");
+    assert!(!summary.contains("zz-tail-secret"));
+    // The whole call, to show before allowing.
+    let full = p["full"].as_str().unwrap();
+    assert_eq!(full, format!("{{\"url\":\"{long}\"}}"));
+    assert_eq!(p["full_cut"], false);
+    // A short call: no mark.
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "short"})).await.status, StatusCode::FORBIDDEN);
+    let pending = lab.pending("oid-a").await;
+    let short = pending.iter().find(|p| p["tool"] == "web_search_exa").unwrap();
+    assert_eq!(short["summary"], "{\"query\":\"short\"}");
+    // A batch call too long to show in full is refused, never half shown.
+    let huge = json!([{"tool": "save_issue", "arguments": {"description": "x".repeat(5000)}}]);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", huge, "r").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.json()["error"].as_str().unwrap().contains("too long"), "{}", r.body);
+    // A batch entry carries its full call.
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("zz-full")]), "r").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let pending = lab.pending("oid-a").await;
+    let b = pending.iter().find(|p| !p["batch"].is_null()).unwrap();
+    assert_eq!(b["full"], "{\"numResults\":1,\"query\":\"zz-full\"}");
+    assert_eq!(b["full_cut"], false);
+}
+
+#[tokio::test]
+async fn format_characters_are_stripped_from_what_the_person_sees() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let sneaky = "safe\u{202E}txt.exe\u{200B}\u{2066}\u{FEFF}\u{E0041}end";
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": sneaky})).await.status, StatusCode::FORBIDDEN);
+    let r =
+        lab.ask_approval("session-assist", "kagent/assistant", json!([search("q")]), "why\u{202E}evil\u{200D}").await;
+    assert_eq!(r.status, StatusCode::OK);
+    for p in lab.pending("oid-a").await {
+        for k in ["summary", "full", "reason"] {
+            let v = p[k].as_str().unwrap_or("");
+            assert!(
+                !v.chars()
+                    .any(|c| matches!(c, '\u{202E}' | '\u{200B}' | '\u{200D}' | '\u{2066}' | '\u{FEFF}' | '\u{E0041}')),
+                "{k}: {v:?}"
+            );
+        }
+    }
+    let pending = lab.pending("oid-a").await;
+    let held = pending.iter().find(|p| p["batch"].is_null()).unwrap();
+    assert_eq!(held["summary"], "{\"query\":\"safetxt.exeend\"}");
+    let b = pending.iter().find(|p| !p["batch"].is_null()).unwrap();
+    assert_eq!(b["reason"], "whyevil");
+}
+
+#[tokio::test]
+async fn open_batches_are_capped_per_session() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search(&format!("cap{i}"))]), "r").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        ids.push(r.json()["id"].as_str().unwrap().to_string());
+    }
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("cap5")]), "r").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.json()["error"].as_str().unwrap().contains("already waiting"), "{}", r.body);
+    // Asking again for one already open is still that one, not a new one.
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("cap0")]), "r").await;
+    assert_eq!(r.json()["id"], ids[0].as_str());
+    // Another session has its own room; an answer makes room here.
+    lab.taint("session-assist-b").await;
+    let r = lab.ask_approval("session-assist-b", "kagent/assistant", json!([search("cap5")]), "r").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(lab.answer_batch("oid-a", &ids[0], false).await.status, StatusCode::OK);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("cap5")]), "r").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn batch_answer_drops_matching_held_calls() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let args = json!({"query": "dup", "numResults": 1});
+    assert_eq!(lab.tool("assist", "web_search_exa", args.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "other"})).await.status, StatusCode::FORBIDDEN);
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("dup")]), "r").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.pending("oid-a").await.len(), 3);
+    assert_eq!(lab.answer_batch("oid-a", &batch, true).await.status, StatusCode::OK);
+    // The held copy of the listed call is gone (no second card); the unlisted one stays.
+    let left = lab.pending("oid-a").await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0]["summary"], "{\"query\":\"other\"}");
+    // Once.
+    assert_eq!(lab.tool("assist", "web_search_exa", args.clone()).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "web_search_exa", args).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_waiter_that_hangs_up_no_longer_counts() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let r = lab.ask_approval("session-assist", "kagent/assistant", json!([search("gone")]), "why").await;
+    let batch = r.json()["id"].as_str().unwrap().to_string();
+    // A real listener: the client's connection closing must end the wait on the broker's side.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::taint_router(lab.broker.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://{addr}/approval/{batch}?session=session-assist&wait=60");
+    let client = tokio::spawn(async move { reqwest::get(url).await.map(|_| ()) });
+    let waiting = |want: bool| {
+        let lab = &lab;
+        async move {
+            for _ in 0..150 {
+                if lab.pending("oid-a").await.iter().all(|p| p["waiting"] == want) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+    };
+    assert!(waiting(true).await, "the wait never started");
+    client.abort();
+    assert!(waiting(false).await, "the hung-up wait still counts");
+    // So the person's answer says nobody got it (and the app sends its message).
+    let r = lab.answer_batch("oid-a", &batch, true).await;
+    assert_eq!(r.json(), json!({"waiting": false}), "{}", r.body);
+}
