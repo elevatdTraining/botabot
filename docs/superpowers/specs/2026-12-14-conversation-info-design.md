@@ -102,3 +102,24 @@ Design:
 5. **Manual names.** Rename uses kagent's own session rename (`rename_session` over kagent `/mcp`, `go/core/internal/mcp/sessions.go:205`; the spike confirms 1.0.1 exposes it). The "set by hand" flag is stored server-side in `meter`'s per-conversation metadata, so it holds across devices. Info-pane rename uses the same call and sets the flag.
 6. **Activity, held calls, accounts.** *My call:* derived from data that survives restarts and other devices: activity and accounts from the conversation's stored history (`load_history`, `src/backend/kagent.rs:357`), held calls and decisions from the broker's taint records for that session. The Info pane works for old and resumed conversations, not only live ones.
 7. **Retention.** `meter` keeps counts only. Deleting usage when a conversation is deleted or archived is deferred to BOT-18 and noted there.
+
+## Spike result
+
+Details in `2026-12-14-conversation-info-spike.md`.
+
+- **`INGEST = otlp`**: the `llm` gateway's access-log OTLP export (`frontend.accessLog.otlp`,
+  protocol `HTTP`, `POST /v1/logs`, OTLP protobuf) is pushed to `meter :9101`, with
+  `filter: has(llm.outputTokens)` so only usage records are sent. No ext_proc hop is needed, and
+  model calls never wait on `meter`.
+- Each record carries the validated `jwt.sub` (`actor/kagent/session-<id>`) together with
+  `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.id`,
+  and the int attributes `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+  `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_creation.input_tokens`.
+  `gen_ai.usage.input_tokens` is the **total** (uncached plus cache read plus cache write), so
+  uncached input = input − cache_read − cache_creation. Streaming output counts are the final ones.
+- `count_tokens` is `gen_ai.operation.name=count_tokens` with no usage fields, and isn't metered.
+- If `meter` is down, model calls are unaffected, but the gateway drops the batch after 3 retries.
+  The stdout access log keeps every record for audit and backfill. `meter` de-duplicates on
+  `gen_ai.response.id`.
+- The session id is the contextId, both lowercase (`sub` matches the app's stored `resume`).
+- kagent 1.0.1 `/mcp` has `rename_session {session_id, name}`, where an empty name clears it.
