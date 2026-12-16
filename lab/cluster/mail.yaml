@@ -33,7 +33,7 @@
 # Images, built on the VM from a `git archive` of the repo root and loaded into kind
 # (see connectors/*/README.md):
 #   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.2
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.4
+#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.6 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.4
 #
 # Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
@@ -175,7 +175,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.4.4
+          image: botabot/ms-broker:0.4.6
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
@@ -189,10 +189,10 @@ spec:
             # /link/taint/summary asks kagent here, with the caller's own token, whose conversation it is.
             - {name: KAGENT_GATEWAY_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
             # Who may call show_chart on the tools gateway's charts route (charts.yaml): the
-            # assistant, and the coder, which shows the charts it makes itself (delegate-mcp passes
+            # assistant, and Forge, which shows the charts it makes itself (delegate-mcp passes
             # them back by reference). Not the probe: it holds the tools gateway's origin (Exa,
             # Polygon, Linear) and is the agent the isolation check proves refused.
-            - {name: CHARTS_FROM, value: "kagent/assistant,kagent/coder"}
+            - {name: CHARTS_FROM, value: "kagent/assistant,kagent/forge"}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
           securityContext:

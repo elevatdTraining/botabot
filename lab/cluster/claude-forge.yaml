@@ -1,0 +1,23 @@
+# Forge's Claude Code harness: claude-locked (lab/harness/) plus Nix 2.36.1, offline, with the lab's
+# Attic cache `forge` as its only substituter (lab/harness-forge/). Used by `forge` (forge.yaml); the
+# probes and the mail probe stay on claude-locked, so their reach is unchanged. The sandbox reaches
+# Attic only through its EgressPolicy forge-nix-cache (forge.yaml) and holds no cache token.
+#
+# Image: built on the VM from a `git archive` of the repo root and pushed to the lab registry (see
+# claude-locked.yaml):
+#   docker build -f lab/harness-forge/Dockerfile -t localhost:5001/botabot/claude-forge:0.2 .
+#   docker push localhost:5001/botabot/claude-forge:0.2   # prints the digest to use below
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: claude-forge
+  namespace: kagent
+spec:
+  claude: {}
+  workload:
+    image: 172.18.0.250:5000/botabot/claude-forge@sha256:9b4d9626b3feecb34cb2f248270bc40bc2abdcab30935803eefb6cb12ddd00c6
+  substrate:
+    snapshotPolicy:
+      location: s3://ate-snapshots/kagent/
+    workerPoolRef:
+      name: kagent-default

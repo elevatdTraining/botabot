@@ -1,4 +1,4 @@
-# Agent delegation: the assistant asks another agent (mail for the person's email, the coder for
+# Agent delegation: the assistant asks another agent (mail for the person's email, Forge for
 # code, scripts, queries, data and git) and gets its answer, as the same person. Design: docs/superpowers/specs/2026-12-14-agent-delegation-design.md.
 #
 #   assistant sandbox ──MCP ask_agent──▶ Substrate egress (+ actor token) ──▶ agentgateway "delegate"
@@ -14,8 +14,8 @@
 #                                        ──▶ kagent controller ──▶ the target agent's session
 #         after a mail answer ──▶ ms-broker :8083 POST /taint (D1: outbound tools then need the
 #         person's confirmation)
-#         asking the coder ──▶ ms-broker :8083 POST /taint/status: has the parent seen mail? If so
-#         (or unknown) the coder's answer gets mail's strict rules and its own conversation is
+#         asking Forge ──▶ ms-broker :8083 POST /taint/status: has the parent seen mail? If so
+#         (or unknown) Forge's answer gets mail's strict rules and its own conversation is
 #         tainted before it can run anything: a new one is made first (kagent MCP create_session,
 #         the person's token, no message), marked (POST /taint, must succeed), and only then sent
 #         the task, in it; a remembered one is checked as the person's (get_session) and marked
@@ -37,7 +37,7 @@
 # API, meter's internal port and the Kubernetes API (egress.py).
 #
 # Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.8.1 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.8.1
+#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.8.2 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.8.1
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and meter.yaml (meter, and the meter-child-token
@@ -102,23 +102,23 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.8.1
+          image: botabot/delegate-mcp:0.8.2
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
           env:
             # Who may ask whom (caller=target[,target];...). The broker's DELEGATE_FROM
             # (default kagent/assistant,kagent/probe) decides who may use the gateway at all.
-            # The coder is no caller: a delegate can't delegate further.
-            - {name: DELEGATE_TARGETS, value: "kagent/assistant=kagent/mail,kagent/coder;kagent/probe=kagent/mail,kagent/coder"}
+            # Forge is no caller: a delegate can't delegate further.
+            - {name: DELEGATE_TARGETS, value: "kagent/assistant=kagent/mail,kagent/forge;kagent/probe=kagent/mail,kagent/forge"}
             - {name: TAINTING_TARGETS, value: "kagent/mail"}
             # Answer rules (target=chars[,keep-links]); unlisted targets, mail, and every target
-            # once the parent has seen mail: 6000 characters, links removed. The coder's answers
+            # once the parent has seen mail: 6000 characters, links removed. Forge's answers
             # are reports of work done (what it ran, what changed, test output, a branch or pull
             # request link), which 6000 characters cut short; 12000 (about 3000 tokens, ~2 pages)
             # holds a full report without letting one answer flood the assistant's context, and
             # its links are the person's own (a PR, a repo), so they're kept while it's safe to.
-            - {name: ANSWER_LIMITS, value: "kagent/coder=12000,keep-links"}
+            - {name: ANSWER_LIMITS, value: "kagent/forge=12000,keep-links"}
             # Child conversations' ids in ConfigMaps here, so a restart continues them (ids only;
             # a parent idle 7 days, kagent's own idle limit, is swept).
             - {name: CHILDREN_STORE, value: kubernetes}
@@ -295,7 +295,7 @@ metadata:
   name: delegate
   namespace: kagent
 spec:
-  description: Ask another of your agents (mail, the coder) and get its answer, as the same person.
+  description: Ask another of your agents (mail, Forge) and get its answer, as the same person.
   protocol: STREAMABLE_HTTP
   url: http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
   # A tool call here runs long: ask_agent up to DELEGATE_TIMEOUT_SECS (300 s), request_approval up

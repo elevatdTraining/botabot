@@ -4,7 +4,7 @@
 # call is refused without asking (dontAsk, bypass off), every built-in tool is denied by name and so
 # never offered to the model, only its MCP servers load, HTTP hooks may only reach loopback (kagent's
 # own, which park AskUserQuestion for the app's question card), and an MCP tool call may run 330 s.
-# Code, scripts, queries, data and git go to kagent/coder through ask_agent (delegate.yaml).
+# Code, scripts, queries, data and git go to kagent/forge through ask_agent (delegate.yaml).
 #
 # Used by `assistant` (assistant.yaml). The isolation proof's assistant_no_shell check reads this
 # image's managed settings, the tools a live assistant session offered the model, and the image

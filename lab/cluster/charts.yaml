@@ -1,4 +1,4 @@
-# Native charts: the assistant's and the coder's `show_chart` tool, and nothing else. Our own tiny MCP server
+# Native charts: the assistant's and Forge's `show_chart` tool, and nothing else. Our own tiny MCP server
 # (connectors/charts/, Rust) checks a chart against the v1 schema (connectors/chart-spec/) and
 # answers "shown" or "invalid: ..."; the desktop app draws the call's arguments from the
 # conversation's history. The server holds nothing and calls nothing: no key, no upstream, no
@@ -9,11 +9,11 @@
 #                                                    (only CHARTS_FROM's agents), then
 #                                                    Authorization removed
 #
-# Only the assistant and the coder may call it: the actor token's session is resolved by the
-# broker, whose CHARTS_FROM (set in mail.yaml) lists those two. The coder shows the charts it
+# Only the assistant and Forge may call it: the actor token's session is resolved by the
+# broker, whose CHARTS_FROM (set in mail.yaml) lists those two. Forge shows the charts it
 # makes itself; delegate-mcp passes them back to the assistant as `chart:` lines (the
 # conversation and call ids, from kagent), the assistant shows each with `{"ref": ...}`, and the
-# app loads the chart from the coder's history only when that conversation is one of the
+# app loads the chart from Forge's history only when that conversation is one of the
 # asking conversation's own children. kagent/probe holds the tools gateway's origin too (Exa,
 # Polygon, Linear) but is not on CHARTS_FROM: the isolation check proves it refused. show_chart
 # sends nothing outside the cluster, so it is not an outbound tool: after mail it is never held
@@ -149,7 +149,7 @@ spec:
 # Who may call it: the broker (ext_authz on :8084, the D1 listener) asked on the fixed path
 # /charts, whatever the request's own path, reads the JSON-RPC body (forwardBody) and passes a
 # tools/call only from a session of an agent on its CHARTS_FROM (kagent/assistant,
-# kagent/coder; mail.yaml); any other agent's actor token (kagent/probe's included) gets 403 "<agent> may not use show_chart". It never
+# kagent/forge; mail.yaml); any other agent's actor token (kagent/probe's included) gets 403 "<agent> may not use show_chart". It never
 # holds a call: show_chart isn't outbound. Housekeeping (initialize, tools/list) passes, and a body
 # the broker can't read is refused. Fail-closed: charts depend on broker uptime, as Exa does.
 apiVersion: agentgateway.dev/v1alpha1

@@ -26,8 +26,14 @@
           # node_modules built from package-lock.json: every package is a pinned, hash-checked
           # download (fetched by the trusted builder, then served from Attic). No install scripts
           # run (`npmFlags` below), which is npm's main supply-chain risk.
+          # npmRoot is only the two npm files, not the whole directory: a project that copies them
+          # next to its own sources gets the same node_modules (and the same store path, so it comes
+          # from the cache) whatever else the directory holds.
           node_modules = pkgs.importNpmLock.buildNodeModules {
-            npmRoot = ./.;
+            npmRoot = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [ ./package.json ./package-lock.json ];
+            };
             inherit nodejs;
             derivationArgs = {
               npmFlags = [ "--ignore-scripts" ];

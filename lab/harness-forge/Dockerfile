@@ -11,8 +11,8 @@
 #   holds (lab/attic/push.sh), to copy from.
 #
 # Built on the VM from a `git archive` of the repo root (never lab/out):
-#   docker build -f lab/harness-forge/Dockerfile -t localhost:5001/botabot/claude-forge:0.1 .
-#   docker push localhost:5001/botabot/claude-forge:0.1
+#   docker build -f lab/harness-forge/Dockerfile -t localhost:5001/botabot/claude-forge:0.2 .
+#   docker push localhost:5001/botabot/claude-forge:0.2
 FROM nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS nix
 # nixos/nix:2.36.1. Nix's closure and its store registration, nothing else of that image.
 RUN set -eu; top=$(readlink -f /root/.nix-profile/bin/nix); top=${top%/bin/nix}; \

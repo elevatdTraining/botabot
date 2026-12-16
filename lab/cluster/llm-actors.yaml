@@ -7,7 +7,7 @@
 #                                                                        llm-guard; WIF token added
 #
 # Without this, any pod in the cluster could spend the lab's Anthropic budget. The ModelConfigs
-# (llm-gateway.yaml, coder.yaml) ask for the token with `actorJwt`; for Anthropic models kagent
+# (llm-gateway.yaml, forge.yaml) ask for the token with `actorJwt`; for Anthropic models kagent
 # puts it in x-api-key with no prefix (kagent 1.0.1 translator/credentials.go).
 #
 # The issuer's JWKS is served over HTTPS with a certificate from Substrate's service-DNS CA, so the

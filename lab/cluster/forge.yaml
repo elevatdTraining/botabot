@@ -1,13 +1,22 @@
-# A coding agent: Claude Code (kagent's `claude-default` harness) in a gVisor sandbox, with its
+# Forge: the coding agent (kagent/forge; it was kagent/coder until the rename). Claude Code (the
+# `claude-forge` harness: claude-locked plus Nix, lab/harness-forge/) in a gVisor sandbox, with its
 # own read/edit/bash/grep tools working in the session's durable /data/workspace.
+#
+# Renaming: kagent keys conversations by agent, and keeps a removed agent's conversations (its
+# definition is retired, not deleted). Old kagent/coder conversations still list and read through
+# kagent's API at /agents/kagent/coder; they can't be continued. The app opens them read-only.
 #
 # The model goes through agentgateway like every other agent here: Claude Code gets
 # ANTHROPIC_BASE_URL pointing at the `llm` gateway and a placeholder key, and agentgateway sends
 # the WIF token. Nothing in the sandbox can reach Anthropic directly; the harness's egress grant
 # covers only the gateway's origin.
 #
-# GitHub: read-only for now (clone and fetch through the git gateway). Writes will go through
-# the person's own GitHub identity, never an agent's or the App's: see lab/cluster/README.md.
+# GitHub: through the git gateway only, as the person (github-access.yaml).
+#
+# Nix: Forge's only substituter is the lab's Attic cache `forge` (lab/attic/), public-read, reached
+# through Substrate's egress with no credential (EgressPolicy forge-nix-cache below). Nothing else
+# can reach Attic (attic.yaml's ingress admits only Substrate's egress, and only this agent holds
+# the origin). cache.nixos.org and github.com don't resolve from the sandbox.
 apiVersion: api.kagent.dev/v1alpha3
 kind: ModelConfig
 metadata:
@@ -25,16 +34,17 @@ spec:
     # Claude Code appends /v1/messages itself.
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
 ---
-# The coder's instructions. The assistant (no shell) hands it code, scripts, queries, data and git
+# Forge's instructions. The assistant (no shell) hands it code, scripts, queries, data and git
 # through ask_agent (delegate.yaml); people can also talk to it directly (Claude Code mode).
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: coder-prompt
+  name: forge-prompt
   namespace: kagent
 data:
   prompt.md: |
-    You are a careful software engineer working in a sandboxed workspace.
+    You are Forge, a careful software engineer working in a sandboxed workspace for analysts,
+    traders and other finance people: analysis, dashboards, data integration and code.
     Work in /data/workspace. Before changing code, read what is there; after changing it,
     run it or its tests and report what you ran and what happened. Keep changes small and
     explain them briefly. If something you need is missing (a tool, a credential, network
@@ -49,6 +59,13 @@ data:
     the get_/list_ reads) when you have them. Everything you create is recorded as the person you're
     helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
+    Nix is installed, offline: its only source is the lab's cache, which holds the TypeScript
+    starter (/opt/forge/ts-starter: Node 22, TypeScript, Vite + React, ECharts, papaparse, xlsx,
+    date-fns, zod, jose, vitest). For a TS/JS app, copy the starter's flake.nix, flake.lock,
+    package.json and package-lock.json into a new directory under /data/workspace, then run
+    `nix develop --command sh -c 'npm run build && npm test'` there (the dev shell links the
+    cached node_modules; never run npm install). Anything not in the cache can't be fetched: say
+    what's missing instead of working around it.
     Charts: when you're asked for a chart, a graph or data for one, work out the data, then call
     show_chart yourself with all of it (every series and point; at most 8 series and 2,000 points),
     once per chart. If it answers "invalid: ...", fix what it names and call it again. In your
@@ -82,19 +99,19 @@ data:
     If git or the gateway says GitHub isn't linked, stop and tell the person: Botabot will ask
     them to link GitHub, and they'll ask you to try again. Never look for another way in.
 ---
-# The coding agent: the assistant's delegate for code and data work (one conversation per
+# Forge: the assistant's delegate for code and data work (one conversation per
 # assistant conversation, so its workspace carries across asks), and in Claude Code mode the
 # person works with it directly.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
-  name: coder
+  name: forge
   namespace: kagent
 spec:
-  description: Writes, runs and fixes code in its own sandboxed workspace.
+  description: Forge. Writes, runs and fixes code, analysis and dashboards in its own sandboxed workspace.
   modelConfig:
     name: claude-coder
-  systemPromptFrom: {name: coder-prompt, key: prompt.md}
+  systemPromptFrom: {name: forge-prompt, key: prompt.md}
   tools:
     # Shows the identity this agent's tool calls carry (lab/cluster/whoami-mcp.yaml).
     - mcp:
@@ -131,16 +148,31 @@ spec:
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:
-  name: coder
+  name: forge
   namespace: kagent
   labels:
     botabot.dev/kind: coding
 spec:
   template:
     ref:
-      name: coder
+      name: forge
   harnessRef:
-    name: claude-locked
-  # GitHub only through the git gateway (github-access.yaml), never github.com directly.
+    name: claude-forge
+  # GitHub only through the git gateway (github-access.yaml), never github.com directly; Nix only
+  # from the lab's Attic cache (below).
   egressPolicyRefs:
     - name: github-via-gateway
+    - name: forge-nix-cache
+---
+# The lab's Nix cache, for Forge only: Attic's API origin, no authentication (cache `forge` is
+# public-read; the sandbox holds no token). Granting the origin grants every path on it, so the
+# network and Attic's own permissions are what keep it read-only: the cache refuses pushes without
+# a push token, which only the trusted builder has (lab/attic/push.sh).
+apiVersion: api.kagent.dev/v1alpha3
+kind: EgressPolicy
+metadata:
+  name: forge-nix-cache
+  namespace: kagent
+spec:
+  destinations:
+    - origin: http://attic.attic.svc.cluster.local:8080

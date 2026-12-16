@@ -18,7 +18,10 @@ dir=${1:?usage: lab/attic/push.sh <flake dir>}
 case "$dir" in lab/out*|*/lab/out*) echo "refusing lab/out" >&2; exit 1;; esac
 name=$(basename "$dir")
 VM=${VM:-botabot@botabot-lab}
-NIX_IMAGE=${NIX_IMAGE:-nixos/nix:latest}
+# The same Nix as Forge's harness (lab/harness-forge/Dockerfile): `nix develop`'s environment
+# derivation embeds Nix's own get-env script, so another Nix version makes a different derivation
+# that Forge would have to build instead of substituting.
+NIX_IMAGE=${NIX_IMAGE:-nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90}
 
 tar -C "$dir" -czf - --exclude node_modules --exclude result . | ssh "$VM" "rm -rf ~/attic-src/$name && mkdir -p ~/attic-src/$name && tar -C ~/attic-src/$name -xzf -"
 
@@ -29,7 +32,7 @@ pf=$!; trap 'kill $pf 2>/dev/null' EXIT
 for _ in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:8080/ 2>/dev/null && break; sleep 1; done
 docker run --rm --network host --add-host attic.attic.svc.cluster.local:127.0.0.1 \
   -v "$HOME/attic-src/$NAME:/src:ro" -v "$HOME/.attic/builder.token:/run/attic.token:ro" \
-  -v attic-builder-nix:/nix "$NIX_IMAGE" sh -euc '
+  -v attic-builder-nix-2.36.1:/nix "$NIX_IMAGE" sh -euc '
     export NIX_CONFIG="experimental-features = nix-command flakes
 accept-flake-config = false"
     cp -r /src /work && cd /work

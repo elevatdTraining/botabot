@@ -4,7 +4,7 @@
 # off; the only allow rules are the mail agent's three tools), every built-in tool (shells, file
 # reads and writes, subagents, skills, the web, schedules) is denied and so never offered to the
 # model, only the `mail` and `kagent_hitl` MCP servers load, no hooks run, and an MCP tool call
-# may run 330 s. Used by the `mail` agent (mail.yaml); the probes, coder and assistant stay on
+# may run 330 s. Used by the `mail` agent (mail.yaml); the probes, Forge and assistant stay on
 # `claude-locked`. Same Substrate placement and snapshots as `claude-default`. The isolation
 # proof's mail_no_shell check reads this image's managed settings, the tools the live mail session
 # offered the model, and the image atelet ran for it (lab/isolation.sh).
