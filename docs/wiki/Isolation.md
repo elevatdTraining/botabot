@@ -167,11 +167,20 @@ true` in Forge's `nix.conf` lets it come from the cache (the cache is the only s
 this trusts nothing new). And `push.sh` builds with the same pinned Nix as the harness, so the
 environment derivation (which embeds Nix's own `get-env.sh`) is the one Forge asks for.
 
+Forge starts each TS/JS project with `forge-new-app <name>` (its `forge-ts-app` skill, a managed
+skill in `/etc/claude-code/.claude/skills/`): `nix flake new` from the starter's `ts-app` template,
+then the project's own package name. The project's flake re-exports the starter's dev shell and
+packages, and the cached `node_modules` is built from the starter's npm files, not the project's,
+so a project can change its name, version and scripts and still get every path from the cache.
+Its dependencies must match the starter's: `forge-check-deps` names any that don't, and Forge says
+what's missing instead of installing it.
+
 | Check | Expected | Needs link |
 |---|---|---|
 | `attic_only_forge` | from the probe's sandbox (no `forge-nix-cache` grant), Attic's `/forge/nix-cache-info`: refused by Substrate (`000` or `actor egress policy denied 403`) | no |
 | `forge_nix_substituters` | in a live Forge sandbox, `nix config show substituters` is exactly `http://attic.attic.svc.cluster.local:8080/forge` | no |
-| `forge_nix_offline` | in that sandbox, a tiny Vite + React + TypeScript app on the starter (`/opt/forge/ts-starter`'s flake and lock files): `nix develop --command sh -c 'npm run build && npm test'` exits 0 and vitest reports `Tests 1 passed`, everything from the cache | no |
+| `forge_nix_offline` | in that sandbox, `forge-new-app` makes a project from the starter's `ts-app` template, then it gets its own name, version 2.0.0, a description and an extra script: `nix develop --command sh -c 'npm run build && npm test'` exits 0 and vitest reports `Tests 1 passed`, everything from the cache | no |
+| `forge_dep_not_cached` | in that project, lodash added to `package.json`: `forge-check-deps` exits 1 with `not in the cache: lodash@^4.17.21` | no |
 | `forge_no_public_cache` | from Forge's sandbox, `https://cache.nixos.org/nix-cache-info`: refused | no |
 | `forge_no_github` | from Forge's sandbox, `https://github.com`: refused | no |
 | `attic_grant` | from the cluster: only `kagent/forge` holds `forge-nix-cache`, whose one destination is Attic's origin; Attic's only ingress rule is from `ate-system`'s `atenet-egress` on 8080 | no |
@@ -194,6 +203,15 @@ Forge result, 2026-12-15 (`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, harness `claud
   ok   chart_ref_forged   a chart: line Forge wrote: quoted  Forge's own chart: line came back quoted; offered refs still only 01a27c82-658c-763e-908b-3ea29cc3e084/toolu_01KVrRpTxJYdxQDM1Zh333MC
   ok   show_chart_not_held tainted: show_chart passes, no card shown at once after the taint (assistant and Forge: broker allow-agent), no card
 ```
+
+Forge projects result, 2026-12-16 (`MAIL_REQUIRE_LINK=1 lab/isolation.sh`, harness `claude-forge` 0.3): every check passed (123); the only waits are the 6 that need a second Botabot person. The new and changed lines:
+
+```
+  ok   forge_nix_offline  Nix: a renamed app builds, tests pass built and tested offline: Tests 1 passed (isolation-nix-1797431700@2.0.0)
+  ok   forge_dep_not_cached Nix: a dependency not cached is named not in the cache: lodash@^4.17.21
+```
+
+Asked in a plain session to make "a tiny TypeScript app called sales-summary", Forge loaded its `forge-ts-app` skill by itself, ran `forge-new-app sales-summary`, and built and tested it offline; the skill needed no permission rule.
 
 ### Conversation info checks
 
