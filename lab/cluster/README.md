@@ -9,7 +9,7 @@ agentgateway v1.8:
 | `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here with `actorJwt`, so each call carries the agent session's token, never a key. |
 | `llm-actors.yaml` | Only agent sessions may call `llm`: every request must carry a Substrate-signed session token (audience `llm-gateway`) in `x-api-key`, checked against Substrate's JWKS. Any other pod gets 401. Copy Substrate's CA first (head comment). |
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
-| `coder.yaml` | The coding agent on `claude-locked` (label `botabot.dev/kind=coding`), with whoami, Exa, Polygon and Linear: the assistant's delegate for code, scripts, queries, data and git (`ask_agent`), and the person's own in Claude Code mode. |
+| `forge.yaml` + `claude-forge.yaml` | Forge, the coding agent (renamed from `coder`; old conversations stay readable), on `claude-forge` (`claude-locked` plus Nix, offline, the lab's Attic cache its only substituter) (label `botabot.dev/kind=coding`), with whoami, Exa, Polygon and Linear: the assistant's delegate for code, scripts, queries, data and git (`ask_agent`), and the person's own in Claude Code mode. |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
 | `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
 | `kagent-auth.yaml` | Multi-user: Entra sign-in checked at that gateway, each person sees only their own sessions, and nothing else can reach the controller. |
@@ -24,7 +24,7 @@ agentgateway v1.8:
 | `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows the create/update/comment/read tools only (`save_issue`, `save_comment`, all `get_*`/`list_*`), and refuses deletes/admin. Needs the `linear-api-key` Secret (see the file). |
 | `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` (see the file); the link and confirmation routes are in `kagent-gateway.yaml`, the callback in `lab/vm.sh tailnet`. |
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
-| `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/coder` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
+| `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
 | `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount JWKS (head comment). |
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every namespace we run, in-cluster traffic allowed, HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls) and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod except `ms-broker`, whose managed identity is the Agent ID credential (host-network kube-system pods are the accepted exception: NetworkPolicy can't apply to them). kube-system, kube-public and kube-node-lease are default-deny too, CoreDNS keeping its upstream. Check with `lab/egress-check.sh`. |
@@ -157,7 +157,7 @@ agent sandbox ──▶ Substrate egress ──▶ agentgateway "git" ──▶ 
   GitHub (GitHub's browser sign-in; the token goes from GitHub to the broker, which keeps it in a
   Secret in its own namespace). Settings → GitHub lists links, with Unlink (revokes it).
 
-`coder`'s prompt sets the `insteadOf` URL and placeholder header, then runs `/whoami`'s
+`forge`'s prompt sets the `insteadOf` URL and placeholder header, then runs `/whoami`'s
 `git config` commands.
 
 **One GitHub App per organization**, created under the organization (Settings → Developer
@@ -218,7 +218,7 @@ session id, and the exact config revision the session runs.
 ## Demo: same tool, two agents, different answers
 
 Open Botabot with the tunnel up (`lab/vm.sh tunnel`), and in New Session pick the kagent
-backend and both agents, `kagent/coder` and `kagent/k8s-helper`. Keep a terminal on the VM with
+backend and both agents, `kagent/forge` and `kagent/k8s-helper`. Keep a terminal on the VM with
 the audit log running:
 
 ```sh
@@ -227,12 +227,12 @@ kubectl -n kagent logs -f deploy/whoami-mcp
 
 1. **Every agent has an identity.** Ask both sessions:
    *"Call your whoami tool and tell me in two lines who the tools think you are."*
-   Each gets its own verified identity: `kagent/coder` or `kagent/k8s-helper`, its labels, its
+   Each gets its own verified identity: `kagent/forge` or `kagent/k8s-helper`, its labels, its
    session.
 
 2. **The tool decides by identity.** Ask both:
    *"Request deploy approval for the checkout service (reason: fixes the cart total bug)."*
-   `coder` is approved with an approval id; `k8s-helper` is denied, and the denial names it.
+   `forge` is approved with an approval id; `k8s-helper` is denied, and the denial names it.
    The decision comes from the verified identity, not from anything the agent says.
 
 3. **Policy changes live.** In the terminal:
@@ -254,7 +254,7 @@ kubectl -n kagent logs -f deploy/whoami-mcp
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_deploy_approval","arguments":{"service":"checkout"}}}'
    ```
    kagent rejects it ("Invalid Agent identity credential"), and the call is refused. Asking
-   `coder` to forge a token gets nowhere either: the model declines before the platform has to.
+   `forge` to forge a token gets nowhere either: the model declines before the platform has to.
 
 5. **The audit trail.** The log has one line per call: tool, agent, session, config revision,
    decision, approval id, including the forged attempt as `unverified`.

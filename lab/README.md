@@ -49,7 +49,7 @@ lab/vm.sh stop               # done for the day (deallocates: compute isn't bill
 ```
 
 In Botabot: sign in with Entra ID, add a **kagent** session pointing at `http://botabot-lab:8083`,
-and pick an agent (`kagent/assistant`, `kagent/coder`, `kagent/k8s-helper`, `kagent/mail`). Mail needs a one-time "Connect Microsoft 365" in the app (Settings).
+and pick an agent (`kagent/assistant`, `kagent/forge`, `kagent/k8s-helper`, `kagent/mail`). Mail needs a one-time "Connect Microsoft 365" in the app (Settings).
 
 Over ssh: `ssh botabot@botabot-lab kubectl ...`. Your local kubectl context is not the lab.
 

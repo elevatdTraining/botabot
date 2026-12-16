@@ -48,7 +48,7 @@ for Botabot. Microsoft services (Graph, WorkIQ) then see *which agent*, and opti
 
 ```mermaid
 flowchart TB
-    bp[Agent identity blueprint<br/>holds the only credential] --> ai1[Agent identity<br/>kagent/coder]
+    bp[Agent identity blueprint<br/>holds the only credential] --> ai1[Agent identity<br/>kagent/forge]
     bp --> ai2[Agent identity<br/>kagent/k8s-helper]
     fic[Federated credential:<br/>cluster's OIDC issuer] --> bp
 ```
@@ -64,12 +64,12 @@ sequenceDiagram
     participant G as Microsoft API
     SB->>EG: call Graph (placeholder)
     EG->>KC: actor JWT → which agent?
-    KC-->>EG: kagent/coder → agent identity client id
+    KC-->>EG: kagent/forge → agent identity client id
     EG->>E: 1. blueprint: client_credentials<br/>assertion = cluster token<br/>scope = api://AzureADTokenExchange/.default<br/>fmi_path = agent identity
     E-->>EG: T1
     EG->>E: 2. agent identity: client_assertion = T1<br/>scope = Graph
     E-->>EG: agent's token
-    EG->>G: call as kagent/coder
+    EG->>G: call as kagent/forge
 ```
 
 ### Acting for a user (mail, delegation; WorkIQ and files next)
@@ -81,7 +81,7 @@ flowchart LR
     u[User signs in<br/>to Botabot] --> tc[User token<br/>aud = blueprint]
     tc --> obo[Step 2 + user token<br/>on_behalf_of]
     t1[T1 from blueprint] --> obo
-    obo --> tok[Token: agent kagent/coder<br/>acting for user]
+    obo --> tok[Token: agent kagent/forge<br/>acting for user]
 ```
 
 ### What it takes

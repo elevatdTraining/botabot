@@ -111,13 +111,13 @@ The icon is `assets/icon.svg`. After editing it, run `scripts/make-icons.sh` to 
 
 When an agent shows a chart (`show_chart`), the app draws it itself in the transcript:
 line, area, bar, candlestick and pie, with a y axis and tooltips. Both `assistant`
-and `coder` can show charts. The data lives in the tool call, so a chart is still there when
+and `forge` can show charts. The data lives in the tool call, so a chart is still there when
 you reopen the conversation. A chart the app can't draw shows "This chart couldn't be drawn",
 with a toggle that shows its values as a table.
 
-The `coder` makes charts from computed or large data. It passes them to the assistant as a
+Forge makes charts from computed or large data. It passes them to the assistant as a
 chart reference (a conversation id and a call id, never the numbers), and the assistant shows
-the reference. The app loads a reference only from one of the conversation's own coder
+the reference. The app loads a reference only from one of the conversation's own Forge
 conversations, with your own sign-in, and checks the chart again; anything else shows "This
 chart couldn't be loaded". The tool and its limits are in
 [`connectors/charts/README.md`](connectors/charts/README.md).
@@ -136,15 +136,15 @@ Then create a session with backend *kagent*, URL `http://127.0.0.1:8083`, and ag
 
 **Conversations.** A conversation can hold several agents, each its own kagent session, shown as
 one transcript. Pick several agents in New Session, or use **+ Add agent** (or `/add ns/name`) in a
-conversation. Click an agent's chip, or start a message with `@coder`, to choose who you're talking
+conversation. Click an agent's chip, or start a message with `@forge`, to choose who you're talking
 to.
 
 **Slash commands** expand into a prompt for the agent that has them: type `/` to see them.
-Built in: `/clone <org>/<repo>` and `/status` for `coder`, and `/kubectx <namespace>` for
+Built in: `/clone <org>/<repo>` and `/status` for `forge`, and `/kubectx <namespace>` for
 `k8s-helper`. Add your own per agent in `commands.json` in Botabot's config folder:
 
 ```json
-{ "kagent/coder": [ { "name": "review", "usage": "<pr url>",
+{ "kagent/forge": [ { "name": "review", "usage": "<pr url>",
     "description": "Review a pull request",
     "prompt": "Review {args}: correctness first, then tests." } ] }
 ```

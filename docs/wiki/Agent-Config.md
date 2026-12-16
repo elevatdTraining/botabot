@@ -1,6 +1,6 @@
 # Agent config
 
-> ✅ Now running: `assistant` (Exa + a `coder` subagent) and `coder`, both on the `claude-locked`
+> ✅ Now running: `assistant` (Exa + `ask_agent` to Forge) and `forge` (the coding agent, on `claude-forge`), both on Claude Code
 > harness; Exa behind the `tools` gateway; `llm-guard` at the model gateway. See
 > `lab/cluster/assistant.yaml`, `exa.yaml`, `llm-guard.yaml`, `claude-locked.yaml`.
 
@@ -10,7 +10,7 @@ One coding agent, wired for model access, tools, identity and egress. Fields are
 
 ```mermaid
 flowchart LR
-    agent[Agent coder] --> tpl[AgentTemplate coder]
+    agent[Agent forge] --> tpl[AgentTemplate forge]
     agent --> h[Harness claude-default]
     agent --> ep[EgressPolicy github-via-gateway]
     ep --> gw[agentgateway git: two orgs, App tokens]
@@ -88,7 +88,7 @@ spec:
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
-  name: coder
+  name: forge
   namespace: kagent
 spec:
   description: Writes, runs and fixes code in its own sandboxed workspace.
@@ -122,7 +122,7 @@ spec:
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:
-  name: coder
+  name: forge
   namespace: kagent
   labels:
     botabot.dev/kind: coding                             # ✅ tools decide by this, live
@@ -130,7 +130,7 @@ metadata:
     botabot.dev/entra-agent-id: <agent identity client id>   # 🔜 Entra Agent ID mapping
 spec:
   template:
-    ref: {name: coder}
+    ref: {name: forge}
   harnessRef:
     name: claude-default                                 # ✅ Claude Code in gVisor
   egressPolicyRefs:
