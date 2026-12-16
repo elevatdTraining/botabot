@@ -76,5 +76,19 @@
           '';
         };
       });
+
+      # Projects start from a template, not a copy of this directory: the template's flake
+      # re-exports this flake's devShells and packages, so a project's own package.json (name,
+      # version, scripts) never changes a cached derivation. `forge-new-app <name>` uses it.
+      templates.ts-app = {
+        path = ./templates/ts-app;
+        description = "Vite + React + TypeScript app on the starter's cached toolchain and node_modules";
+        welcomeText = ''
+          Build and test (offline, from the lab's cache):
+            nix develop --command sh -c 'npm run build && npm test'
+          Never run npm install. Dependencies must stay the starter's: check with forge-check-deps.
+        '';
+      };
+      templates.default = self.templates.ts-app;
     };
 }

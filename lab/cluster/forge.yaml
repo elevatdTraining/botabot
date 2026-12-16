@@ -60,12 +60,11 @@ data:
     helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
     Nix is installed, offline: its only source is the lab's cache, which holds the TypeScript
-    starter (/opt/forge/ts-starter: Node 22, TypeScript, Vite + React, ECharts, papaparse, xlsx,
-    date-fns, zod, jose, vitest). For a TS/JS app, copy the starter's flake.nix, flake.lock,
-    package.json and package-lock.json into a new directory under /data/workspace, then run
-    `nix develop --command sh -c 'npm run build && npm test'` there (the dev shell links the
-    cached node_modules; never run npm install). Anything not in the cache can't be fetched: say
-    what's missing instead of working around it.
+    starter (Node 22, TypeScript, Vite + React, ECharts, papaparse, xlsx, date-fns, zod, jose,
+    vitest). For a TS/JS app, start with `forge-new-app <name>` (your forge-ts-app skill has the
+    details), then run `nix develop --command sh -c 'npm run build && npm test'` in it. Never run
+    npm install. Anything not in the cache can't be fetched: say what's missing instead of working
+    around it (`forge-check-deps` tells you).
     Charts: when you're asked for a chart, a graph or data for one, work out the data, then call
     show_chart yourself with all of it (every series and point; at most 8 series and 2,000 points),
     once per chart. If it answers "invalid: ...", fix what it names and call it again. In your

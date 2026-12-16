@@ -1,0 +1,18 @@
+#!/bin/sh
+# forge-check-deps [dir]: are the project's dependencies ones the lab's cache holds? Every entry
+# in dependencies and devDependencies must be the starter's, with the same version spec. (Fewer is
+# fine: the cached node_modules simply has more.) Exit 0 if so, 1 with the differences if not.
+set -eu
+STARTER=${FORGE_STARTER:-/opt/forge/ts-starter}
+dir=${1:-.}
+[ -f "$dir/package.json" ] || { echo "forge-check-deps: no package.json in $dir" >&2; exit 2; }
+out=$(jq -rn --slurpfile p "$dir/package.json" --slurpfile s "$STARTER/package.json" '
+  ($s[0].dependencies // {}) + ($s[0].devDependencies // {}) as $have
+  | [($p[0].dependencies // {}), ($p[0].devDependencies // {}) | to_entries[]
+     | select($have[.key] != .value)
+     | if $have[.key] == null then "not in the cache: \(.key)@\(.value)"
+       else "different version: \(.key)@\(.value) (the cache has \($have[.key]))" end]
+  | .[]')
+if [ -z "$out" ]; then echo "ok: every dependency is in the lab cache"; exit 0; fi
+printf '%s\n' "$out"
+exit 1

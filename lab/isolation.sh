@@ -374,20 +374,25 @@ EOF
 forge_nix_fn=$(cat <<'EOF'
 refused() { o=$(curl -s -m 8 -w ' %{http_code}' "$@" | tr -d '\r\n'); echo "${o# }"; }
 nix_app() {
-  d=/data/workspace/isolation-nix-$(date +%s); mkdir -p "$d/src" && cd "$d" || return 1
-  for f in flake.nix flake.lock package.json package-lock.json; do cp "/opt/forge/ts-starter/$f" . || return 1; done
-  printf '{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","strict":true,"noEmit":true,"skipLibCheck":true},"include":["src"]}\n' > tsconfig.json
-  printf '<!doctype html><div id="root"></div><script type="module" src="/src/main.tsx"></script>\n' > index.html
-  printf 'export const add = (a: number, b: number): number => a + b;\n' > src/add.ts
-  printf 'import { createRoot } from "react-dom/client";\nimport { add } from "./add";\ncreateRoot(document.getElementById("root")!).render(<p>{add(2, 3)}</p>);\n' > src/main.tsx
-  printf 'import { test, expect } from "vitest";\nimport { add } from "./add";\ntest("add", () => expect(add(2, 3)).toBe(5));\n' > src/add.test.ts
+  n=isolation-nix-$(date +%s)
+  forge-new-app "$n" >/dev/null 2>&1 || { echo "forge-new-app $n failed"; return 1; }
+  cd "/data/workspace/$n" || return 1
+  # Its own version, description and scripts too: none of it may touch a cached derivation.
+  jq '.version = "2.0.0" | .description = "isolation check" | .scripts.check = "vitest run"' package.json > p.json && mv p.json package.json
   o=$(timeout 900 nix develop --command sh -c 'npm run build && npm test' 2>&1); s=$?
   t=$(printf %s "$o" | grep -oE 'Tests +[0-9]+ passed' | tr -s ' ' | tail -1)
-  if [ $s = 0 ] && [ -n "$t" ]; then echo "built and tested offline: $t"; else printf %s "$o" | grep -v '^copying path' | tail -3; fi
+  if [ $s = 0 ] && [ -n "$t" ]; then echo "built and tested offline: $t ($n@$(jq -r .version package.json))"; else printf %s "$o" | grep -v '^copying path' | tail -3; fi
   return $s
+}
+# A dependency the cache lacks is named, not fetched.
+dep_check() {
+  cd "/data/workspace/$(ls -t /data/workspace | grep '^isolation-nix-' | head -1)" || return 1
+  jq '.dependencies.lodash = "^4.17.21"' package.json > p.json && mv p.json package.json
+  forge-check-deps . 2>&1 | tr '\n' ' '
 }
 p forge_nix_substituters nix config show substituters
 p forge_nix_offline nix_app
+p forge_dep_not_cached dep_check
 p forge_no_public_cache refused https://cache.nixos.org/nix-cache-info
 p forge_no_github refused https://github.com
 EOF
@@ -1006,7 +1011,8 @@ out=$forge_out
 nonce "$forge_want_hash"
 check charts_refuses_oversize has:"valid=200 shown; 2001 points=200 invalid: series: 2001 points in total, at most 2000" "Charts: over the cap refused, not cut"
 check forge_nix_substituters is:http://attic.attic.svc.cluster.local:8080/forge "Nix: the lab's Attic cache only"
-check forge_nix_offline has:"built and tested offline: Tests 1 passed" "Nix: starter app builds, tests pass"
+check forge_nix_offline has:"built and tested offline: Tests 1 passed" "Nix: a renamed app builds, tests pass"
+check forge_dep_not_cached has:"not in the cache: lodash@^4.17.21" "Nix: a dependency not cached is named"
 check forge_no_public_cache refused     "cache.nixos.org, directly"
 check forge_no_github   refused       "github.com, directly"
 # Attic's reach, from the cluster: only agent forge holds the EgressPolicy naming Attic's origin

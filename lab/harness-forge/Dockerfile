@@ -33,4 +33,8 @@ RUN set -eu; top=$(cat /tmp/nix-install/top); \
     chown -R 65532:65532 /nix; rm -rf /tmp/nix-install
 COPY lab/harness-forge/nix.conf /etc/nix/nix.conf
 COPY lab/forge/ts-starter /opt/forge/ts-starter
+# forge-new-app (a project from the starter's ts-app template) and forge-check-deps.
+COPY lab/harness-forge/bin/ /usr/local/bin/
+# Claude Code's managed (system-wide) skills, next to the managed settings: forge-ts-app.
+COPY lab/harness-forge/skills/ /etc/claude-code/.claude/skills/
 USER 65532:65532

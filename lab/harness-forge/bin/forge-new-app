@@ -1,0 +1,21 @@
+#!/bin/sh
+# forge-new-app <name>: a new TS/JS app in /data/workspace/<name>, from the starter's `ts-app`
+# template (lab/forge/ts-starter/templates/ts-app). The project gets its own name; its toolchain
+# and node_modules stay the starter's cached ones, so it builds offline.
+set -eu
+STARTER=${FORGE_STARTER:-/opt/forge/ts-starter}
+WORKSPACE=${FORGE_WORKSPACE:-/data/workspace}
+name=${1:-}
+case "$name" in
+  ""|-*) echo "usage: forge-new-app <name>   (lowercase letters, digits, - . _)" >&2; exit 2 ;;
+esac
+if ! printf %s "$name" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+  echo "forge-new-app: '$name' isn't a valid package name (lowercase letters, digits, - . _)" >&2; exit 2
+fi
+dir=$WORKSPACE/$name
+[ -e "$dir" ] && { echo "forge-new-app: $dir already exists" >&2; exit 1; }
+nix flake new "$dir" -t "path:$STARTER#ts-app"
+tmp=$(mktemp)
+jq --arg n "$name" '.name = $n' "$dir/package.json" > "$tmp" && mv "$tmp" "$dir/package.json"
+echo "created $dir (package \"$name\")"
+echo "next: cd $dir && nix develop --command sh -c 'npm run build && npm test'"
