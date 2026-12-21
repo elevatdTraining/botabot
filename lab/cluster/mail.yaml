@@ -84,7 +84,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: mail-mcp
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/mail-mcp@sha256:0b3310c36bb1865749e4c72f68a1d6ae74c40d211cd201affc6a54657cf920b1
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/mail-mcp@sha256:7d7f54dd588ac572296a300ef7aa137582594450ec964e105547bdf2b49ba35c
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -229,9 +229,8 @@ spec:
             - {name: spire-jwt, mountPath: /run/spire/jwt}
       containers:
         - name: broker
-          # Before applying on anvil-lab, the SPIRE change must be on main and built by Lab images; re-run
-          # pin-images.sh <that commit>. The image pinned before then ignores BLUEPRINT_ASSERTION_FILE.
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:e3b85f10db599647052b05077e6a7c52d47ed7a32f4b560773a3c2e861db5047
+          # Pinned to b9a9313 (the first build with the SPIRE FileCredential, BLUEPRINT_ASSERTION_FILE).
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:dbbadbcb163274a9dd937856eb133b49ae1b5e97be8426d2b6fa6ad00063deb7
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
             - {name: authz, containerPort: 8081}     # ext_authz, for the mail gateway

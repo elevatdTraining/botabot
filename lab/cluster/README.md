@@ -32,7 +32,7 @@ agentgateway v1.8:
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
 
-Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then, once the ms-broker change is on main and built by Lab images, re-run `lab/cluster/pin-images.sh <that commit>`: before then, the pinned ms-broker image ignores `BLUEPRINT_ASSERTION_FILE` and would still use IMDS, which is closed on EKS. On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
+Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then `mail.yaml` (its ms-broker is pinned to b9a9313, the first build that reads `BLUEPRINT_ASSERTION_FILE`; an older image would use IMDS, which is closed on EKS). On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
 
 ## Model access without a key (Anthropic WIF)
 

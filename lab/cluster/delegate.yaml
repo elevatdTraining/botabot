@@ -101,7 +101,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/delegate-mcp@sha256:1e8bfb89d6683e137cf6ee4aca4aa2a458be48efd160eeda348fd9e5cbc684cc
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/delegate-mcp@sha256:e76a643a435c7f15770ffd5b8f05f0749cf610468e019ec01d3fe2a08ad0dba3
           ports:
             - {name: http, containerPort: 8080}
           env:
