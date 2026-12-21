@@ -1,0 +1,26 @@
+[package]
+name = "event-broker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The event broker: drains the webhook queue into SQLite (deduped on id) and serves the events over HTTP"
+license = "Apache-2.0"
+
+[dependencies]
+events = { path = "../events" }
+connector-core = { path = "../core" }
+# Bundled SQLite: no system library in the container image.
+rusqlite = { version = "0.37", features = ["bundled"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio-util = "0.7"
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+time = { version = "0.3", features = ["parsing"] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

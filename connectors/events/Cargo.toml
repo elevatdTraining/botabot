@@ -1,0 +1,18 @@
+[package]
+name = "events"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The Botabot event format: a CloudEvents 1.0 envelope with validation and title cleaning"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+http = "1"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+# Titles: strip by Unicode general category (Cc, Cf, Zl, Zp).
+unicode-general-category = "1.1"

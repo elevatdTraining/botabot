@@ -143,6 +143,7 @@ impl Fleet {
         cx: &mut Context<Self>,
     ) {
         self.scheduling = true;
+        self.eventing = false;
         self.composing = false;
         self.board.error = None;
         if agent.is_some() {

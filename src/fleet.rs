@@ -28,6 +28,8 @@ mod m365_view;
 mod naming_view;
 #[path = "info_view.rs"]
 mod info_view;
+#[path = "events_view.rs"]
+mod events_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo, ToggleStar, GoTo1, GoTo2, GoTo3, GoTo4, GoTo5, GoTo6, GoTo7, GoTo8, GoToLast]);
 
@@ -118,6 +120,9 @@ pub struct Fleet {
     adding: bool,
     /// The Schedules page is showing (instead of a session or the form).
     scheduling: bool,
+    /// The Events page is showing (admins only; it asks the event broker).
+    eventing: bool,
+    events: events_view::Events,
     board: schedules_view::Board,
     github: github_view::Links,
     m365: m365_view::M365Link,
@@ -306,6 +311,8 @@ impl Fleet {
             shortcuts_open: false,
             adding: false,
             scheduling: false,
+            eventing: false,
+            events: Default::default(),
             board,
             github: github_view::Links::default(),
             m365: m365_view::M365Link::default(),
@@ -340,6 +347,7 @@ impl Fleet {
         }
         fleet.refresh_past(cx);
         fleet.load_stars(None, cx);
+        fleet.check_events(cx);
         if fleet.sessions.is_empty() {
             fleet.new_conversation(window, cx);
         } else {
@@ -540,6 +548,7 @@ impl Fleet {
         }
         self.account_seen = now;
         self.account = auth::account();
+        self.reset_events();
         // A different person may have signed in: their account, not the last one's.
         self.m365 = Default::default();
         // Names and Info on their way back were asked for by the previous account: dropped.
@@ -551,6 +560,7 @@ impl Fleet {
             self.refresh_m365(cx);
             self.poll_confirmations(cx);
             self.load_stars(None, cx);
+            self.check_events(cx);
         } else {
             // The agents' questions were the signed-out person's: the next person never sees them.
             for session in self.sessions.clone() {
@@ -894,7 +904,7 @@ impl Fleet {
     }
 
     fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling) {
+        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling && !self.eventing) {
             self.toggle_star(sel, cx);
         }
     }
@@ -1014,6 +1024,7 @@ impl Fleet {
         self.selected = Some(ix);
         self.composing = false;
         self.scheduling = false;
+        self.eventing = false;
         self.renaming = false;
         if switching {
             self.adding = false;
@@ -1029,6 +1040,7 @@ impl Fleet {
     fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
         self.scheduling = false;
+        self.eventing = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
             // Start from the default agent (assistant, or Forge in Claude Code mode) each time.
@@ -1403,7 +1415,7 @@ impl Fleet {
                 let s = self.sessions[ix].read(cx);
                 let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
                 let selected =
-                    !self.composing && !self.scheduling && self.selected.is_some_and(|sel| group.contains(&sel));
+                    !self.composing && !self.scheduling && !self.eventing && self.selected.is_some_and(|sel| group.contains(&sel));
                 let status = all.iter().map(|m| m.status).max_by_key(|st| status_rank(*st)).unwrap_or(s.status);
                 if matches!(status, Status::NeedsInput | Status::Asked) {
                     waiting += 1;
@@ -1546,6 +1558,23 @@ impl Fleet {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_schedules(None, None, window, cx))),
                 ),
             )
+            .when(self.events.available, |d| {
+                d.child(
+                    div().px_2().pb_2().child(
+                        div()
+                            .id("events")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .bg(if self.eventing { theme::selected_bg() } else { theme::sidebar_bg() })
+                            .hover(|st| st.bg(theme::hover_bg()))
+                            .child("Events")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_events(window, cx))),
+                    ),
+                )
+            })
             // Sign-in sits at the very bottom. Settings (⌘,) and shortcuts (⌘/) are in the app menu.
             .when(self.auth_configured, |d| d.child(self.render_account(cx)))
     }
@@ -2644,6 +2673,7 @@ fn relative_w() -> gpui::DefiniteLength {
 impl Render for Fleet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main: AnyElement = match (self.scheduling, self.composing, self.current().cloned()) {
+            _ if self.eventing => self.render_events(cx).into_any_element(),
             (true, ..) => self.render_schedules(cx).into_any_element(),
             (false, false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
             _ => self.render_composer(cx).into_any_element(),

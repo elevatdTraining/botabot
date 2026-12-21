@@ -1647,6 +1647,151 @@ if [[ -z $other_token ]]; then wait_person taint_summary_cross "held-call counts
 elif [[ $(jwt_oid "$other_token") == "$(jwt_oid "$person_token")" ]]; then fail taint_summary_cross "held-call counts: another's is 404" "the second sign-in is the same person"
 else host taint_summary_cross "held-call counts: another's is 404" taint_summary_cross_person; fi
 
+# The event broker's AWS side (lab/aws/events): the receiver's public URL refuses anything unsigned,
+# stale or misrouted without queueing it, and neither role can do more than its job. Values come
+# from `tofu output` in lab/aws/events (EVENTS_RECEIVER_URL / EVENTS_QUEUE_URL / EVENTS_QUEUE_ARN
+# override them); AWS_PROFILE defaults to lyzrd (sign in with `aws login --profile lyzrd`). The
+# aws CLI is used from PATH, else through `nix shell nixpkgs#awscli2`. Nothing here creates or
+# changes an AWS resource, and no validly signed fresh event is ever sent.
+echo
+echo "The event broker's AWS side: forged, stale and misrouted deliveries are refused; roles are narrow"
+EV_REGION=us-east-2
+ev_aws() {
+  if command -v aws >/dev/null 2>&1; then AWS_PROFILE=${AWS_PROFILE:-lyzrd} aws --region "$EV_REGION" "$@"
+  else AWS_PROFILE=${AWS_PROFILE:-lyzrd} nix shell nixpkgs#awscli2 -c aws --region "$EV_REGION" "$@"; fi
+}
+ev_tofu() {
+  if command -v tofu >/dev/null 2>&1; then tofu -chdir=lab/aws/events output -raw "$1"
+  else nix develop -c tofu -chdir=lab/aws/events output -raw "$1"; fi 2>/dev/null
+}
+ev_url=${EVENTS_RECEIVER_URL:-$(ev_tofu receiver_url || true)}
+ev_queue=${EVENTS_QUEUE_URL:-$(ev_tofu queue_url || true)}
+ev_queue_arn=${EVENTS_QUEUE_ARN:-$(ev_tofu queue_arn || true)}
+ev_url=${ev_url%/}
+ev_account=$(cut -d: -f5 <<<"$ev_queue_arn")
+ev_dlq_arn=${EVENTS_DLQ_ARN:-${ev_queue_arn}-dlq}
+ev_ready() {
+  [[ $ev_url == https://* && $ev_queue == https://* && $ev_queue_arn == arn:* ]] ||
+    { echo "no receiver_url/queue_url/queue_arn (tofu output in lab/aws/events, or EVENTS_* variables)"; return 1; }
+}
+# The approximate message count, visible plus in flight.
+ev_depth() {
+  ev_aws sqs get-queue-attributes --queue-url "$ev_queue" --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
+    --query 'Attributes.[ApproximateNumberOfMessages,ApproximateNumberOfMessagesNotVisible]' --output text 2>/dev/null | awk '{print $1 + $2}'
+}
+ev_post() { # <path> <header> <body>: the status code
+  curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "$2" -H 'content-type: application/json' -H 'Linear-Delivery: isolation-probe' \
+    -H 'X-GitHub-Delivery: isolation-probe' -H 'X-GitHub-Event: ping' --data-binary "$3" "$ev_url$1"
+}
+events_forged() {
+  ev_ready || return 1
+  local before after a b zeros
+  zeros=$(printf '0%.0s' {1..64})
+  before=$(ev_depth); [[ -n $before ]] || { echo "can't read the queue depth (aws login --profile ${AWS_PROFILE:-lyzrd})"; return 1; }
+  a=$(ev_post /linear "Linear-Signature: $zeros" '{"action":"create","type":"Issue","organizationId":"o","data":{"id":"i"},"webhookTimestamp":'"$(( $(date +%s) * 1000 ))"'}')
+  b=$(ev_post /github "X-Hub-Signature-256: sha256=$zeros" '{"zen":"isolation probe"}')
+  sleep 5
+  after=$(ev_depth)
+  if [[ $a == 401 && $b == 401 && $before == "$after" ]]; then echo "ok /linear $a, /github $b; queue depth $before -> $after"
+  else echo "/linear $a, /github $b (want 401); queue depth $before -> $after (want unchanged)"; fi
+}
+# A correctly signed Linear body, 5 minutes old: only the timestamp can refuse it. The signing
+# secret goes from Secrets Manager into a shell variable, then to python over a pipe (a shell
+# builtin, so never in any process's argv), and is unset at once; it is never printed or written.
+events_replay() {
+  ev_ready || return 1
+  local secret body sig code seen='' i sent_ms
+  secret=$(ev_aws secretsmanager get-secret-value --secret-id botabot-events/linear --query SecretString --output text 2>/dev/null) || secret=''
+  [[ -n $secret && $secret != None ]] || { unset secret; echo "can't read botabot-events/linear (empty, or not signed in)"; return 1; }
+  body='{"action":"create","type":"Issue","organizationId":"o","data":{"id":"i"},"webhookTimestamp":'"$(( ($(date +%s) - 300) * 1000 ))"'}'
+  sig=$(printf %s "$secret" | python3 -I -c 'import sys,hmac,hashlib; k=sys.stdin.buffer.read(); print(hmac.new(k, sys.argv[1].encode(), hashlib.sha256).hexdigest())' "$body")
+  unset secret
+  sent_ms=$(( $(date +%s) * 1000 ))
+  code=$(ev_post /linear "Linear-Signature: $sig" "$body"); unset sig
+  [[ $code == 401 ]] || { echo "got $code, want 401"; return 1; }
+  # A 401 alone doesn't say why (an unset secret or a bad signature gives 401 too), so the
+  # receiver's log line, from this probe's own send time on, is required.
+  for i in 1 2 3 4 5 6; do
+    seen=$(ev_aws logs filter-log-events --log-group-name /aws/lambda/botabot-event-receiver --start-time "$sent_ms" \
+      --filter-pattern '"stale or untimed"' --query 'events[].message' --output text 2>&1) ||
+      { echo "401, but the receiver's log can't be read, so the reason isn't confirmed: ${seen:0:80}"; return 1; }
+    grep -q 'stale or untimed' <<<"$seen" && { echo "ok 401, the receiver logged: stale or untimed delivery"; return 0; }
+    sleep 5
+  done
+  echo "401, but no 'stale or untimed' line in the receiver's log (a bad signature or empty secret?)"; return 1
+}
+events_unknown_path() {
+  ev_ready || return 1
+  local code; code=$(ev_post /other "X-Probe: 1" '{}')
+  if [[ $code == 404 ]]; then echo "ok /other $code"; else echo "got $code, want 404"; fi
+}
+# <role> <action> <resource>: "implicitDeny" or why not. The policy simulator is asked first. In this
+# account it can't say: an organization policy answers explicitDeny for sqs and secretsmanager
+# actions even where the role is allowed (the simulator can't evaluate its conditions), which would
+# make this check prove nothing. Then the role's own policy documents are read instead: no Allow
+# statement may cover the action on the resource (any managed policy attached to the role fails it,
+# as it isn't read).
+ev_role_decision() {
+  local role=$1 action=$2 arn=$3 r d org
+  r=$(ev_aws iam simulate-principal-policy --policy-source-arn "arn:aws:iam::$ev_account:role/$role" --action-names "$action" --resource-arns "$arn" \
+    --query 'EvaluationResults[0].[EvalDecision,OrganizationsDecisionDetail.AllowedByOrganizations]' --output text 2>&1 | tail -1)
+  read -r d org <<<"$r"
+  if [[ $d == implicitDeny ]]; then echo implicitDeny; return; fi
+  if [[ $org != False ]]; then echo "${d:-nothing}"; return; fi
+  local names n doc rows row act res lower hit='' attached
+  attached=$(ev_aws iam list-attached-role-policies --role-name "$role" --query 'length(AttachedPolicies)' --output text 2>&1 | tail -1)
+  [[ $attached == 0 ]] || { echo "explicitDeny from an organization policy, and the role's attached policies (${attached}) aren't read"; return; }
+  names=$(ev_aws iam list-role-policies --role-name "$role" --query 'PolicyNames[]' --output text 2>&1) || { echo "can't read the role's policies"; return; }
+  lower=$(tr 'A-Z' 'a-z' <<<"$action")
+  for n in $names; do
+    doc=$(ev_aws iam get-role-policy --role-name "$role" --policy-name "$n" --query PolicyDocument --output json 2>&1) || { echo "can't read the role's policies"; return; }
+    # One row per Allow statement and action/resource pair, "|" separated; NotAction/NotResource
+    # statements are rows of their own, which always count as a hit.
+    rows=$(jq -r '.Statement | (if type == "array" then . else [.] end)[] | select(.Effect == "Allow") |
+      if (has("NotAction") or has("NotResource")) then "NOT|NOT"
+      else (.Action | if type == "array" then .[] else . end) as $a | (.Resource | if type == "array" then .[] else . end) as $r | "\($a)|\($r)" end' <<<"$doc" 2>&1) ||
+      { echo "can't read policy $n: ${rows:0:60}"; return; }
+    while IFS='|' read -r act res; do
+      [[ -n $act ]] || continue
+      if [[ $act == NOT ]]; then hit="$n has an Allow with NotAction/NotResource"; continue; fi
+      # shellcheck disable=SC2053
+      [[ $lower == $(tr 'A-Z' 'a-z' <<<"$act") && $arn == $res ]] && hit="$n allows $act on $res"
+    done <<<"$rows"
+    [[ -z $hit ]] || { echo "$hit"; return; }
+  done
+  echo implicitDeny
+}
+# A resource policy on the queue could grant the role access with no identity policy: none may exist.
+ev_decision() {
+  local d p q
+  d=$(ev_role_decision "$@")
+  [[ $d == implicitDeny ]] || { echo "$d"; return; }
+  for q in "$ev_queue" "${ev_queue}-dlq"; do
+    p=$(ev_aws sqs get-queue-attributes --queue-url "$q" --attribute-names Policy --query 'Attributes.Policy' --output text 2>&1 | tail -1) ||
+      { echo "can't read the queue policy of ${q##*/}"; return; }
+    [[ -z $p || $p == None ]] || { echo "${q##*/} has a resource policy"; return; }
+  done
+  echo implicitDeny
+}
+events_receiver_cannot_read() {
+  ev_ready || return 1
+  local d; d=$(ev_decision botabot-event-receiver sqs:ReceiveMessage "$ev_queue_arn")
+  if [[ $d == implicitDeny ]]; then echo "ok the receiver role: ReceiveMessage on the queue is $d"; else echo "got ${d:-nothing}, want implicitDeny"; fi
+}
+events_consumer_narrow() {
+  ev_ready || return 1
+  local d1 d2
+  d1=$(ev_decision botabot-event-broker sqs:SendMessage "$ev_queue_arn")
+  d2=$(ev_decision botabot-event-broker sqs:ReceiveMessage "$ev_dlq_arn")
+  if [[ $d1 == implicitDeny && $d2 == implicitDeny ]]; then echo "ok the broker role: SendMessage on the queue and ReceiveMessage on the DLQ are $d1"
+  else echo "SendMessage queue: ${d1:-nothing}; ReceiveMessage DLQ: ${d2:-nothing} (want implicitDeny)"; fi
+}
+host events_forged               "events: forged signature is 401, queues nothing" events_forged
+host events_replay               "events: 5-minute-old signed Linear is 401"       events_replay
+host events_unknown_path         "events: an unknown path is 404"                  events_unknown_path
+host events_receiver_cannot_read "events: receiver role can't read the queue"      events_receiver_cannot_read
+host events_consumer_narrow      "events: broker role can't send, or read the DLQ" events_consumer_narrow
+
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi

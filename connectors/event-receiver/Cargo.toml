@@ -1,0 +1,25 @@
+[package]
+name = "event-receiver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The public webhook receiver Lambda: verifies Linear and GitHub deliveries and queues CloudEvents"
+license = "Apache-2.0"
+
+[dependencies]
+events = { path = "../events" }
+lambda_http = { version = "0.14", default-features = false, features = ["apigw_http"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+http = "1"
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
