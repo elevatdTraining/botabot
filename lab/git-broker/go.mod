@@ -1,4 +1,4 @@
-module github.com/samilton/botabot/lab/git-broker
+module github.com/elevatdTraining/botabot/lab/git-broker
 
 go 1.25.0
 
