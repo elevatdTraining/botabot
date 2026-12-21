@@ -10,7 +10,7 @@ here = pathlib.Path(__file__).parent
 # (kube-system, kube-public, kube-node-lease, spire-*, cert-manager) belong to the anvil platform and
 # are neither policed nor reachable from here (see UNPOLICED). podcertificate-controller-system is
 # Substrate's, but we policed it on kind and it needs only the API server, so it stays.
-NAMESPACES = ["agentgateway-system", "ate-system", "attic", "charts", "default", "delegate", "git-broker", "kagent",
+NAMESPACES = ["agentgateway-system", "ate-system", "attic", "attic-push", "charts", "default", "delegate", "git-broker", "kagent",
               "llm-guard", "mail", "meter", "podcertificate-controller-system", "polygon", "tailscale"]
 UNPOLICED = ["cert-manager", "kube-node-lease", "kube-public", "kube-system", "spire-mgmt", "spire-server",
              "spire-system"]
@@ -68,6 +68,11 @@ NARROW = {
     # meter (and namer, namer.yaml): only the kagent gateway (ownership checks with the caller's
     # own token). namer's extra reach (the llm gateway's namer route, meter :9102) is its own
     # policy in namer.yaml, for that pod only.
+    # attic-push (lab/attic/push-job.yaml): the trusted builder's Job. Attic on its port and
+    # nothing else in the cluster (no API server: its token isn't mounted); the internet on 443 for
+    # the build is its own policy below.
+    "attic-push": [DNS,
+                   {"to": [pods("attic", {"app": "attic"})], "ports": [{"protocol": "TCP", "port": 8080}]}],
     "meter": [DNS,
               {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
                "ports": [{"protocol": "TCP", "port": 8083}]}],
@@ -92,6 +97,8 @@ INTERNET = [
        "ports": HTTPS}]),
     # The API server keeps its state in S3 (Pod Identity again).
     ("ate-system", {"matchLabels": {"app": "ate-api-server"}}, HTTPS, [POD_IDENTITY]),
+    # The builder fetches sources and substitutes from cache.nixos.org and GitHub (HTTPS only).
+    ("attic-push", {"matchLabels": {"app": "attic-push"}}, HTTPS, []),
     ("tailscale", {}, HTTPS + [{"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478},
                                {"protocol": "UDP", "port": 41641}], []),
 ]

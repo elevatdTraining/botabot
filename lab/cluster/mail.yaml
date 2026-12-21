@@ -16,8 +16,8 @@
 #
 # Linking (once per person, Connect Microsoft 365): Botabot ──Entra token──▶ agentgateway "kagent"
 # (/link/m365, /link/m365/status, /link/m365/unlink, /link/taint/*; kagent-gateway.yaml) ──▶
-# ms-broker :8080, and Entra's redirect comes back on https://<vm>.<tailnet>.ts.net/link/m365/callback
-# (lab/vm.sh tailnet). Links are Secrets m365-link-* in `mail`.
+# ms-broker :8080, and Entra's redirect comes back on https://botabot.<tailnet>.ts.net/link/m365/callback
+# (the Tailscale Ingress, tailnet.yaml). Links are Secrets m365-link-* in `mail`.
 #
 # ms-broker's listeners: :8080 linking and confirmations (kagent gateway), :8081 ext_authz for
 # mail, :8082 ext_authz for delegate (delegate.yaml), :8083 the internal taint API (delegate-mcp,
@@ -34,9 +34,9 @@
 #
 # Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 #
-# Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
+# Nothing in this file is templated: kubectl --context anvil-lab apply -f lab/cluster/mail.yaml.
 #
-# One Secret, made from the Mac over ssh, never committed and never printed. After applying the
+# One Secret, made from the Mac, never committed and never printed. After applying the
 # namespace (the broker refuses to start without it):
 #   ms-broker (namespace mail): lab/out/agents.env (tofu-managed: BLUEPRINT_APP_ID, TENANT_ID,
 #   AGENT_IDS, SERVER_SCOPE, CALLBACK_URL, LINK_APP_ID), plus the Botabot sign-in
@@ -47,9 +47,9 @@
 #       jq -r '"PERSON_CLIENTS=\(.botabot_client_id),04b07795-8ddb-461a-bbee-02f9e1bf7b46"' lab/out/lab.json
 #       echo KAGENT_URL=http://kagent-controller.kagent.svc.cluster.local:8083
 #       echo STORE_NAMESPACE=mail
-#     } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
-#           --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
-#   Then: kubectl -n mail rollout restart deploy/ms-broker
+#     } | kubectl --context anvil-lab -n mail create secret generic ms-broker \
+#           --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl --context anvil-lab apply -f -
+#   Then: kubectl --context anvil-lab -n mail rollout restart deploy/ms-broker
 #   agents.env still carries UAMI_CLIENT_ID: ignored while BLUEPRINT_ASSERTION_FILE is set (until Task 9).
 # (Before Agent ID the Secret held MAIL_* from lab/out/mail.env, and agentgateway-system had a
 # mail-obo Secret for the gateway's OBO; neither is used now.)

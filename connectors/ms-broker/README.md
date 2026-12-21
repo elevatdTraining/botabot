@@ -116,7 +116,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `UAMI_CLIENT_ID` | the VM's user-assigned managed identity: its IMDS token is the credential of the blueprint and of the link app (required) |
 | `LINK_APP_ID` | the link app (`botabot-lab-link`), the authorization-code client (required) |
 | `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required; must be `api://<appId>/<scope name>`, one scope, no spaces) |
-| `CALLBACK_URL` | `https://<vm>/link/m365/callback`, the link app's redirect URI (required, https) |
+| `CALLBACK_URL` | `https://botabot.<tailnet>.ts.net/link/m365/callback` (the Tailscale Ingress, `lab/cluster/tailnet.yaml`), the link app's redirect URI (required, https) |
 | `PERSON_CLIENTS` | the appIds a person's own sign-in comes from, comma-separated: the Botabot desktop app (`botabot_client_id` in `lab/out/lab.json`) and Azure CLI (`04b07795-8ddb-461a-bbee-02f9e1bf7b46`, for `lab/isolation.sh` and `lab/mail-link.sh`). The person-only routes refuse any other token's `azp`/`appid`; it may never name an agent identity or the blueprint (required) |
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |

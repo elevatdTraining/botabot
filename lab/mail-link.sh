@@ -2,7 +2,7 @@
 # Link your Outlook mailbox to Botabot's `mail` agent, once (docs/wiki/Mail-Architecture.md).
 #
 #   lab/mail-link.sh                     # as the person signed in to az
-#   KAGENT=http://botabot-lab:8083 lab/mail-link.sh
+#   KAGENT=https://botabot.snowy-geological.ts.net lab/mail-link.sh
 #
 # Gets a Botabot token from az (the same account you then sign in with in the browser), asks the
 # broker for a sign-in link (POST /mail/link, through the kagent gateway), opens it, and waits up
@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-KAGENT=${KAGENT:-http://botabot-lab:8083}
+KAGENT=${KAGENT:-https://botabot.snowy-geological.ts.net}
 KAGENT=${KAGENT%/}
 WAIT=${MAIL_LINK_WAIT:-120}
 OPEN=${MAIL_LINK_OPEN:-$(command -v open || command -v xdg-open || echo echo)}

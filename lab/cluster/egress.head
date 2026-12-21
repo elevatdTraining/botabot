@@ -11,7 +11,10 @@
 #     Who may talk to whom inside the cluster is the job of
 #     the ingress policies (kagent-auth.yaml, git-broker.yaml, mail.yaml, Substrate's own) and
 #     of Substrate's egress for sandboxes; this file does not loosen or replace them.
-#   - nothing at all, not even DNS, for `charts`: charts-mcp only answers the tools gateway.
+#   - nothing at all, not even DNS, for `charts` and `attic`: charts-mcp only answers the tools
+#     gateway, Attic serves from its own disk.
+#   - `attic-push` (the trusted builder's Job, lab/attic/push-job.yaml): DNS and Attic on 8080 only
+#     in the cluster (no Kubernetes API), plus the internet below.
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:
 #       agentgateway-system: the gateways and the WIF refresher (Anthropic, Exa, Linear,
 #                            Entra's signing keys, the EKS service-account issuer's keys). Which
@@ -25,6 +28,7 @@
 #                            ECR's VPC endpoints (ecr.api, ecr.dkr: private addresses, so named
 #                            here) and Pod Identity (169.254.170.23:80)
 #       ate-system/ate-api-server: S3, with Pod Identity
+#       attic-push/attic-push: cache.nixos.org, GitHub (the flake's inputs), for the build only
 #       tailscale:           the operator and its proxies (Tailscale's control plane, DERP, STUN)
 #   - no pod reaches the instance metadata service (IMDS, 169.254.169.254): PUBLIC excludes
 #     169.254.0.0/16, and the platform's deny-instance-metadata ClusterNetworkPolicy drops it

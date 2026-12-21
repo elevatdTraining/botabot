@@ -1,0 +1,92 @@
+# The trusted builder: a Job that builds a flake's `cache` package (and its dev shell and inputs)
+# for x86_64-linux and pushes it all to the lab's Attic cache `forge`. lab/attic/push.sh runs it;
+# don't apply this file by hand (it needs the source ConfigMap push.sh makes, and a Job can't be
+# re-applied while the previous one exists).
+#
+# - Namespace attic-push, its own: egress.py gives it DNS, Attic's pods on 8080, and the internet
+#   on 443 for the build (cache.nixos.org, GitHub for the flake's inputs). Nothing else in the
+#   cluster, not the Kubernetes API (no ServiceAccount token is mounted). Attic admits it on 8080
+#   (attic-from-push, attic.yaml). No agent sandbox reaches this namespace.
+# - The image is the same Nix as Forge's harness (lab/harness-forge/Dockerfile, nixos/nix 2.36.1):
+#   `nix develop`'s environment derivation embeds Nix's own get-env script, so another Nix version
+#   makes a different derivation that Forge would have to build instead of substituting.
+# - The source comes from the ConfigMap attic-push-src (a tarball of the flake directory, made by
+#   push.sh; nothing from lab/out). The push token from the Secret attic-push-token (key `token`),
+#   made by hand (push.sh's head comment); it is read from a mounted file and never printed.
+# - Runs as root inside the container (single-user Nix), with the runtime's default capabilities
+#   minus NET_RAW, no privilege escalation, RuntimeDefault seccomp: as the VM's `docker run` did.
+#   The Nix store is the container's own filesystem and goes with the pod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: attic-push
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: attic-push, namespace: attic-push}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: attic-push, namespace: attic-push}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app: attic-push}
+    spec:
+      serviceAccountName: attic-push
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext: {seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: push
+          image: nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
+          command: [sh, -euc]
+          args:
+            - |
+              export NIX_CONFIG="experimental-features = nix-command flakes
+              accept-flake-config = false"
+              mkdir /work && tar -C /work -xzf /src/src.tgz && cd /work
+              { [ -d .git ] || { git init -q && git add -A; }; } 2>/dev/null || true
+              attic() { nix run nixpkgs#attic-client -- "$@"; }
+              attic login lab http://attic.attic.svc.cluster.local:8080 "$(cat /run/attic/token)" >/dev/null
+              attic cache info lab:forge >/dev/null 2>&1 || attic cache create lab:forge
+              # Public-read: Forge sandboxes hold no credentials (agents hold no secrets). Who can
+              # read it is the network: only Forge's sandboxes reach Attic (forge.yaml, attic.yaml).
+              attic cache configure lab:forge --public >/dev/null
+              attic cache info lab:forge | grep -i "public key:" || true
+              out=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.cache)
+              echo "built $out"
+              # The dev shell too: `nix develop` builds its environment (the <name>-env derivation,
+              # from stdenv) and starts bashInteractive from the flake's own locked nixpkgs. Pushing
+              # the environment's profile and bashInteractive lets Forge substitute both.
+              nix develop .#devShells.x86_64-linux.default --profile /tmp/dev-profile --command true
+              dev=$(readlink -f /tmp/dev-profile)
+              bash=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#legacyPackages.x86_64-linux.bashInteractive)
+              echo "dev shell $dev, bash $bash"
+              # The flake inputs (nixpkgs source) too, so Forge can evaluate the flake offline.
+              inputs=$(nix flake archive --json | nix run nixpkgs#jq -- -r ".path, (.inputs[]?.path // empty)")
+              # Everything, even what cache.nixos.org also has: Forge can't reach any upstream cache
+              # (by default attic skips paths its upstream key signs, which would leave holes).
+              attic push --ignore-upstream-cache-filter lab:forge $out $dev $bash $inputs
+              echo "pushed to lab:forge"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [NET_RAW]}
+          resources:
+            requests: {cpu: "2", memory: 4Gi, ephemeral-storage: 20Gi}
+            limits: {memory: 12Gi, ephemeral-storage: 60Gi}
+          volumeMounts:
+            - {name: src, mountPath: /src, readOnly: true}
+            - {name: token, mountPath: /run/attic, readOnly: true}
+      volumes:
+        - name: src
+          configMap: {name: attic-push-src}
+        - name: token
+          secret: {secretName: attic-push-token, defaultMode: 0400}

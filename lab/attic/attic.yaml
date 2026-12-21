@@ -2,10 +2,13 @@
 # internet); a trusted builder outside every agent sandbox pushes what may be used (push.sh).
 #
 # - No egress at all (default-deny in egress.py; storage is local, SQLite + a PVC).
-# - Ingress: only from Substrate's egress on 8080 (Forge's pulls; attic-from-substrate-egress below).
-#   Pushing goes through `kubectl port-forward` from the VM, which isn't a pod-network path.
-# - Tokens are JWTs signed with an RS256 key in the `attic-token-key` Secret (created on the VM, never
-#   in git); `atticadm make-token` issues push and pull-only tokens per cache.
+# - Ingress on 8080 only: from Substrate's egress (Forge's pulls; attic-from-substrate-egress below)
+#   and from the trusted builder's Job in namespace attic-push (push.sh, attic-from-push below).
+# - Tokens are JWTs signed with an RS256 key in the `attic-token-key` Secret (made by hand, never in
+#   git; lab/attic/push.sh's head comment has the commands); `atticadm make-token` issues push and
+#   pull-only tokens per cache.
+# - Storage: the PVC takes the cluster's default StorageClass (on anvil-lab `ebs-csi-default-sc`,
+#   an EBS gp3 volume, WaitForFirstConsumer), so Attic's pod and its disk stay in one zone.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -37,6 +40,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: {name: attic-data, namespace: attic}
 spec:
+  # No storageClassName: the default class (EBS gp3 on anvil-lab).
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 40Gi}}
 ---
@@ -83,7 +87,7 @@ spec:
 ---
 # Only Substrate's egress may connect, on 8080: sandboxes are not pods, and their traffic reaches
 # Attic from atenet-egress. Which sandbox gets that far is Substrate's EgressPolicy: only Forge
-# holds Attic's origin (forge-nix-cache, lab/cluster/forge.yaml). Port-forward (push.sh) still works.
+# holds Attic's origin (forge-nix-cache, lab/cluster/forge.yaml).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: attic-from-substrate-egress, namespace: attic}
@@ -96,5 +100,21 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: ate-system}
           podSelector:
             matchLabels: {app: atenet-egress}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+# The trusted builder (lab/attic/push.sh, push-job.yaml) pushes from its Job in attic-push, on 8080.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: attic-from-push, namespace: attic}
+spec:
+  podSelector: {matchLabels: {app: attic}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: attic-push}
+          podSelector:
+            matchLabels: {app: attic-push}
       ports:
         - {port: 8080, protocol: TCP}

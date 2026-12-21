@@ -189,7 +189,7 @@
           lab = pkgs.mkShell {
             packages = with pkgs; [ azure-cli jq git ] ++ labTools pkgs;
             shellHook = ''
-              echo "botabot lab shell: az login → lab/vm.sh start → lab/vm.sh tailnet (see lab/README.md)"
+              echo "botabot lab shell: kubectl --context anvil-lab, kagent at https://botabot.snowy-geological.ts.net (see lab/README.md)"
             '';
           };
         });

@@ -10,16 +10,17 @@
 # Read-only is still Entra's and Graph's doing: the mail agent identity's only Graph grant is
 # delegated Mail.Read (agents.tf), which covers only the signed-in person's own mailbox.
 
-# The VM's tailnet name: the broker's link callback is served there (tailscale serve, lab/vm.sh).
-variable "vm_tailnet_host" {
-  description = "Tailnet DNS name of the lab VM; the broker's link callback is https://<this>/link/m365/callback (link client, link.tf)."
+# The lab's tailnet name: the Tailscale Ingress `botabot` on anvil-lab (lab/cluster/tailnet.yaml)
+# serves the kagent gateway there, the broker's link callback and GitHub's callback included.
+variable "tailnet_host" {
+  description = "Tailnet DNS name of the lab's kagent gateway (Tailscale Ingress botabot, lab/cluster/tailnet.yaml); the broker's link callback is https://<this>/link/m365/callback (link client, link.tf)."
   type        = string
-  default     = "botabot-lab.snowy-geological.ts.net"
+  default     = "botabot.snowy-geological.ts.net"
 }
 
 locals {
   # People link once, to the Agent ID blueprint, through the link client (link.tf).
-  link_callback_url = "https://${var.vm_tailnet_host}/link/m365/callback"
+  link_callback_url = "https://${var.tailnet_host}/link/m365/callback"
 }
 
 # ---------------------------------------------------------------------------

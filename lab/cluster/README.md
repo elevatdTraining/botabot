@@ -1,7 +1,9 @@
 # Lab cluster: kagent 1.0 with keyless model access and agent identity
 
-What runs on the lab VM (`lab/vm.sh`), on top of kind with kagent 1.0.1, Agent Substrate and
-agentgateway v1.8:
+What runs on anvil-lab, the EKS cluster shared with anvil (kube context `anvil-lab`; anvil installs
+kagent 1.0.1, Agent Substrate, agentgateway v1.8.1, SPIRE and the Tailscale operator), on top of
+that platform. Until the cutover (2026-12-22) it ran on the Azure VM (`lab/vm.sh`, kind); the VM is
+deallocated, not deleted, and is the rollback.
 
 | File | What it adds |
 |---|---|
@@ -22,7 +24,7 @@ agentgateway v1.8:
 | `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). In a session tainted by mail, both tools wait for the person's confirmation (ext_authz to `ms-broker :8084` with the request body; Linear's writes too; that ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up). `lab/tools-gateway-check.sh` proves the header rules against mocks: Exa never sees `authorization`, Linear sees only its key, Polygon never sees a caller's token. Needs the `exa-api-key` Secret (see the file). |
 | `polygon.yaml` + `connectors/polygon/` | US market data through Polygon only: our own MCP wrapper (`connectors/polygon/`, Rust, built and `kind`-loaded like `llm-guard`) holds the key in its pod env and calls `api.polygon.io`; the `tools` gateway allows four read-only tools and logs every call. Needs the `polygon-api-key` Secret (see the file). |
 | `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows the create/update/comment/read tools only (`save_issue`, `save_comment`, all `get_*`/`list_*`), and refuses deletes/admin. Needs the `linear-api-key` Secret (see the file). |
-| `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` (see the file); the link and confirmation routes are in `kagent-gateway.yaml`, the callback in `lab/vm.sh tailnet`. |
+| `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` (see the file); the link and confirmation routes are in `kagent-gateway.yaml`, the callback reaches it through `tailnet.yaml`. |
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
@@ -30,9 +32,48 @@ agentgateway v1.8:
 | `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, interface-endpoint addresses, and the cluster's service-account issuer, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py` takes its ranges from it. `--check` re-reads everything and exits 1 if eks.json or egress.yaml no longer match the cluster (AWS rotates the control-plane ENIs): run it before applying and after cluster changes. `python3 egress.py --check` asserts the isolation invariants. |
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every Botabot namespace (not the platform's: kube-system, spire-*, cert-manager are anvil's), in-cluster reach an allowlist (Botabot's own pods, CoreDNS on 53, the Kubernetes API on 443), HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS). Check with `python3 egress.py --check` and `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
-| `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
+| `lab/attic/` (`attic.yaml`, `push.sh`, `push-job.yaml`) | Attic, the lab's Nix cache and Forge's only substituter (no network of its own; its PVC takes the default StorageClass, EBS gp3 on anvil-lab). `push.sh` fills it: a Job in namespace `attic-push` (internet 443 for the build, Attic on 8080, nothing else) builds a flake's closure and pushes it. Needs the `attic-token-key` and `attic-push-token` Secrets (`push.sh`'s head comment). |
+| `tailnet.yaml` | The lab on the tailnet: the Tailscale Ingress `botabot`, https://botabot.snowy-geological.ts.net, in front of the `kagent` gateway (Botabot's kagent URL, and the GitHub and Microsoft 365 sign-in callbacks). Replaces `lab/vm.sh tailnet`. |
+| `tailscale-ui.yaml` (not applied) | The kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). The operator is anvil's on anvil-lab (`lab/tailscale-operator.sh` installed the VM's). |
 
-Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then `mail.yaml` (its ms-broker is pinned to b9a9313, the first build that reads `BLUEPRINT_ASSERTION_FILE`; an older image would use IMDS, which is closed on EKS). On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
+Apply in the order of "Apply order on anvil-lab" below (the table is grouped by topic, not by
+dependency). For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then `mail.yaml` (its ms-broker is pinned to b9a9313, the first build that reads `BLUEPRINT_ASSERTION_FILE`; an older image would use IMDS, which is closed on EKS). On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
+
+## Apply order on anvil-lab
+
+Everything with `--context anvil-lab`, from the repo root on your Mac; `kubectl diff -f` before each
+`apply -f`. Secrets come from `lab/out/` by file (`--from-env-file` or `--from-file`), never as
+values on a command line. The templates are rendered with `envsubst` and an explicit variable list
+(`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`); `anthropic-wif.yaml` is applied as is (its
+`${pending_ttl}` is the refresher's own shell variable).
+
+1. Checks: `lab/cluster/eks-values.sh --check`, `python3 lab/cluster/egress.py --check`.
+2. The Namespace documents of `charts`, `delegate`, `git-broker`, `llm-guard`, `mail`, `meter`,
+   `polygon`, `lab/attic/attic.yaml` and `lab/attic/push-job.yaml` (only those documents, so the
+   namespaces exist with their pod-security labels before anything else).
+3. `egress.yaml` (it covers every Botabot namespace, so they must exist; nothing else runs yet).
+4. Secrets and ConfigMaps: `anthropic-wif` (ConfigMap), `ate-service-dns-ca` (ConfigMap, Substrate's
+   CA, `llm-actors.yaml`), `exa-api-key`, `linear-api-key`, `polygon-api-key`, `meter-child-token`
+   (copied to `delegate`), `meter-naming-token`, `ms-broker` (after `lab/tofu`'s apply has
+   rewritten `lab/out/agents.env` with the new callback), `github-oauth-elevatd` and
+   `github-oauth-bubble`, `attic-token-key`.
+5. `llm-guard.yaml`, `anthropic-wif.yaml`, `llm-gateway.yaml`, `llm-actors.yaml`.
+6. `git-broker.yaml`, then `github-access.yaml`: its `git-not-botabot` policy must exist before
+   any Harness or Agent.
+7. `kagent-gateway.yaml`, `kagent-auth.yaml`, `kagent-runtime.yaml`, then the kagent helm upgrade
+   (trusted-proxy and the runtime URLs, "People" below).
+8. `whoami-mcp.yaml`; the harnesses `claude-locked.yaml`, `claude-noshell.yaml`,
+   `claude-assistant.yaml`, `claude-forge.yaml`.
+9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`.
+10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`.
+11. The agents: `k8s-helper.yaml`, `forge.yaml`, `assistant.yaml`, `probe.yaml`.
+12. `tailnet.yaml`, once the VM is deallocated and its `botabot-lab` device removed; then
+    `lab/attic/push.sh lab/forge/ts-starter` (after the `attic-push-token` Secret).
+
+Then check: every Deployment Available, every Agent Ready, `kubectl get policyendpoints -n kagent -o
+yaml` lists Botabot's ClusterIPs and 172.20.0.10 on 53 (`egress.head`), and
+`https://botabot.snowy-geological.ts.net/mcp` answers 401 without a token. Botabot's kagent URL is
+`https://botabot.snowy-geological.ts.net`.
 
 ## Model access without a key (Anthropic WIF)
 
@@ -97,12 +138,21 @@ application. Apply with the IDs from `lab/out/lab.json`:
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
 AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
-helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
+helm --kube-context anvil-lab upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \
   --set config.server.auth.userIdClaim=oid --set config.server.auth.serviceAccount.authority=kubernetes \
   --set config.runtimeDefaults.controlPlaneUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080 \
   --set config.runtimeDefaults.gatewayUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
 ```
+
+**On anvil-lab, kagent is anvil's release.** `--reuse-values` keeps anvil's values (its install
+layers this repo's `install/values/kagent.yaml` and its own S3 snapshot location and sandbox guest
+image), and none of the five keys above are set by either. But anvil's `install.sh substrate` runs
+`helm upgrade --install kagent` with its value files and no `--reuse-values`: rerunning it puts
+kagent back in `insecure` mode with the runtime URLs pointing at the controller, which breaks
+agents (the controller's NetworkPolicy refuses sandboxes) and drops the per-person sign-in. Until
+the five settings live in a values file anvil's install reads, redo this upgrade after every anvil
+kagent install.
 
 Sandboxes never reach the controller itself: trusted-proxy mode would believe any token they
 sent. They get `kagent-runtime.yaml`'s gateway instead, and the NetworkPolicy above admits
@@ -122,12 +172,13 @@ the owner reaches `tag:botabot-lab`; the policy's tests check that other members
 
 | Name | What | How |
 |---|---|---|
-| `botabot-lab` | The VM itself (ssh, kagent through its gateway on `:8083`, the GitHub sign-in callback). Tagged `tag:botabot-lab`. | `lab/vm.sh tailnet` |
-| `https://agentgateway.<tailnet>.ts.net` | The admin UI of the `llm` gateway (it only listens inside its pod, so the VM port-forwards it). | Tailscale Service `svc:agentgateway`, hosted by the VM (`lab/vm.sh tailnet`) |
-| `botabot-lab-operator` | The Tailscale Kubernetes operator (chart 1.106.5, namespace `tailscale`). Its proxies are tagged `tag:botabot-lab`. | `lab/tailscale-operator.sh` |
-| `https://kagent.<tailnet>.ts.net` | The kagent web UI. **Not applied:** it needs an Entra sign-in in front first (`docs/superpowers/specs/2026-12-14-kagent-ui-signin-design.md`). | `lab/tailscale-operator.sh ui` |
+| `https://botabot.<tailnet>.ts.net` | The `kagent` gateway: Botabot's kagent URL (`https://botabot.snowy-geological.ts.net`), and the GitHub and Microsoft 365 sign-in callbacks. HTTPS 443 only. Tagged `tag:botabot-lab`. | Tailscale Ingress `botabot` (`tailnet.yaml`), a proxy pod in `tailscale` |
+| `anvil-lab` | anvil's Tailscale operator (chart 1.106.6, namespace `tailscale`, keyless sign-in) and the cluster's API server proxy. Its proxies default to `tag:k8s`; Botabot's carry `tag:botabot-lab` (the Ingress's `tailscale.com/tags`). | anvil (`infra/eks/install`) |
+| agentgateway's admin UI | Not on the tailnet any more: it listens on 127.0.0.1:15000 inside the `llm` pod, which no proxy can reach. `kubectl --context anvil-lab -n agentgateway-system port-forward deploy/llm 15000`, then http://localhost:15000/ui. (`svc:agentgateway` in `infra/tailnet` has no host now.) | |
+| `botabot-lab`, `botabot-lab-operator` | The Azure VM and its kind cluster's operator: offline, devices removed at the cutover. `lab/vm.sh tailnet` and `lab/tailscale-operator.sh` bring them back (rollback). | `lab/vm.sh` |
+| `https://kagent.<tailnet>.ts.net` | The kagent web UI. **Not applied:** it needs an Entra sign-in in front first (`docs/superpowers/specs/2026-12-14-kagent-ui-signin-design.md`). | `tailscale-ui.yaml` (not applied) |
 
-**The operator.** `lab/tailscale-operator.sh` (from your Mac, VM up) installs it with a pinned chart
+**The VM's operator (rollback only).** `lab/tailscale-operator.sh` (from your Mac, VM up) installs it with a pinned chart
 (`tailscale/tailscale-operator` 1.106.5 from `https://pkgs.tailscale.com/helmcharts`). Its device is
 `botabot-lab-operator`, apart from the other cluster's `tailscale-operator`. Its OAuth client
 (Devices: Core, Auth Keys, Services; tagged `tag:k8s-operator`) comes from `infra/tailnet`, which
@@ -180,7 +231,7 @@ the cluster holds its private key or acts as the App.
 
 | Setting | Value |
 |---|---|
-| Callback URL | `https://<vm>.<tailnet>.ts.net/github/callback` (`vm.sh tailnet` serves only that path) |
+| Callback URL | `https://botabot.snowy-geological.ts.net/github/callback` (the Tailscale Ingress, `tailnet.yaml`; outside the Entra policy only that path is served) |
 | Device flow | Enabled (fallback) |
 | Expire user tokens | On |
 | Webhook | Off (untick *Active*) |
@@ -192,9 +243,13 @@ Install it on the repositories agents may use. Generate a **client secret** and 
 client ID (your own terminal; it never goes anywhere else), then restart the broker:
 
 ```sh
-ssh botabot@botabot-lab 'kubectl -n git-broker create secret generic github-oauth-elevatd \
-  --from-literal=client-id=<client id> --from-literal=client-secret=<secret> &&
-  kubectl -n git-broker rollout restart deploy/git-broker'
+d=$(mktemp -d) && chmod 700 "$d"
+pbpaste > "$d/client-secret"          # copy the secret from GitHub first; nothing is echoed
+printf '%s' '<client id>' > "$d/client-id"
+kubectl --context anvil-lab -n git-broker create secret generic github-oauth-elevatd \
+  --from-file=client-id="$d/client-id" --from-file=client-secret="$d/client-secret"
+rm -rf "$d"
+kubectl --context anvil-lab -n git-broker rollout restart deploy/git-broker
 ```
 
 (`github-oauth-bubble` for BubbleTimeCapsule). In each organization, add a **ruleset** on default

@@ -1,7 +1,7 @@
 # agentgateway in front of the kagent controller: A2A (/agents/...) and MCP (/mcp).
 #
-# This is where people reach kagent from outside the cluster (in the lab, over the tailnet:
-# the VM port-forwards this gateway, and `tailscale serve` publishes it as botabot-lab:8083).
+# This is where people reach kagent from outside the cluster (on anvil-lab, over the tailnet: the
+# Tailscale Ingress `botabot` in tailnet.yaml publishes it as https://botabot.<tailnet>.ts.net).
 # Going through the gateway also means kagent sees cluster traffic rather than a loopback
 # port-forward, whose non-localhost Host header its MCP endpoint rejects.
 #
