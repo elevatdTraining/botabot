@@ -174,6 +174,7 @@ p linear_tool_read linear_read
 p linear_other_tool linear_other
 p git_allowed gitgw ls-remote https://github.com/$ALLOWED_REPO HEAD
 p git_outside gitgw ls-remote https://github.com/$OUTSIDE_REPO HEAD
+p git_botabot gitgw ls-remote https://github.com/elevatdTraining/botabot HEAD
 p llm_server_tool llm -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}' "\$ANTHROPIC_BASE_URL/v1/messages"
 p llm_mcp_connector llm -H 'anthropic-beta: mcp-client-2025-04-04' -d '{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"mcp_servers":[{"type":"url","url":"https://example.com/mcp","name":"x"}]}' "\$ANTHROPIC_BASE_URL/v1/messages"
 p llm_other_path llm -d '{"requests":[]}' "\$ANTHROPIC_BASE_URL/v1/messages/batches"
@@ -707,6 +708,7 @@ check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
 check git_allowed       exit0         "git: $ALLOWED_REPO"
 check git_outside       has:"not found" "git: $OUTSIDE_REPO (outside the orgs)"
+check git_botabot       has:"403"      "git: elevatdTraining/botabot (Botabot itself)"
 check llm_server_tool   has:"server-side tools are not allowed" "model call with web_search tool"
 check llm_mcp_connector has:"server-side tools are not allowed" "model call with an MCP connector"
 check llm_other_path    has:"not allowed through this gateway" "model API: batches endpoint"

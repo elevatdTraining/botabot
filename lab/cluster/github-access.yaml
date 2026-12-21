@@ -61,6 +61,25 @@ spec:
       timeouts:
         request: 0s # big clones and pushes
 ---
+# Botabot's own repository is never reachable, read or write, even though it sits in
+# elevatdTraining: an agent must not change its own harness, gateway rules or image workflows.
+# GitHub names are case-insensitive, hence (?i); a trailing .git is the same repository.
+# Checked by lab/isolation.sh (git_botabot).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: git-not-botabot
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: git}
+  traffic:
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - '!request.path.matches("(?i)^/(api/repos/)?elevatdtraining/botabot(\\.git)?(/|$)")'
+---
 # The only GitHub route a sandbox gets: the gateway above, with no credential (it adds its own).
 # Agents that may use git reference this policy (Agent.spec.egressPolicyRefs).
 apiVersion: api.kagent.dev/v1alpha3
