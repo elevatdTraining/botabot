@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
-use crate::agentid::{AgentIds, BlueprintCredential as _, ImdsCredential, StaticCredential};
+use crate::agentid::{AgentIds, BlueprintCredential as _, FileCredential, ImdsCredential, StaticCredential};
 use crate::identity::Identity;
 use crate::store::{Link, LinkStore, MemoryStore};
 use crate::testutil::{self, BLUEPRINT, CALLBACK, FakeEntra, FakeSession, ISSUER, LINK_APP, creator_id, jwt};
@@ -81,6 +81,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         server_scope: SERVER_SCOPE.into(),
         agent_ids: agent_ids(),
         uami_client_id: testutil::UAMI.into(),
+        assertion_file: None,
         imds_url: entra_url.into(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
         kagent_gateway_url: "http://127.0.0.1:9".into(),
@@ -2485,4 +2486,54 @@ async fn hung_count_writes_never_delay_decisions() {
         within(call(link_router(b.clone()), "GET", "/link/taint/summary?context=session-assist", Some(&token))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(b.taints.counts_in_flight() > 0, "the hung writes were started");
+}
+
+// --- FileCredential ----------------------------------------------------------------------------
+
+fn scratch_file(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ms-broker-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("token")
+}
+
+#[tokio::test]
+async fn file_credential_reads_each_time() {
+    let path = scratch_file("each");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, "a\n").unwrap();
+    assert_eq!(cred.assertion().await.unwrap().expose_secret(), "a");
+    std::fs::write(&path, "b").unwrap();
+    assert_eq!(cred.assertion().await.unwrap().expose_secret(), "b");
+}
+
+#[tokio::test]
+async fn missing_file_is_an_error() {
+    let path = scratch_file("missing");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, "a").unwrap();
+    cred.assertion().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let e = cred.assertion().await.unwrap_err();
+    assert!(matches!(e, TokenError::Unreachable(_)), "{e:?}: never a cached value");
+    assert!(format!("{e:?}").contains(path.to_str().unwrap()), "{e:?}");
+}
+
+#[tokio::test]
+async fn empty_file_is_an_error() {
+    let path = scratch_file("empty");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, " \n").unwrap();
+    let e = cred.assertion().await.unwrap_err();
+    assert!(format!("{e:?}").contains("empty"), "{e:?}");
+}
+
+#[test]
+fn assertion_file_replaces_uami_setting() {
+    let c = Config::from_lookup(env(&[
+        ("UAMI_CLIENT_ID", None),
+        ("BLUEPRINT_ASSERTION_FILE", Some("/run/spire/jwt/token")),
+    ]))
+    .unwrap();
+    assert_eq!(c.assertion_file.as_deref(), Some(std::path::Path::new("/run/spire/jwt/token")));
+    assert!(Config::from_lookup(env(&[("UAMI_CLIENT_ID", None)])).is_err());
 }

@@ -12,7 +12,7 @@
 #   ──▶ mail-mcp (Authorization: Bearer <Graph token>, nothing else) ──▶ graph.microsoft.com /me/...
 #
 # The gateway does no token exchange of its own any more: the broker does the Agent ID exchange
-# (blueprint T1 with the VM's managed identity, then OBO as the mail agent's identity).
+# (blueprint T1 with its SPIRE JWT-SVID, then OBO as the mail agent's identity).
 #
 # Linking (once per person, Connect Microsoft 365): Botabot ──Entra token──▶ agentgateway "kagent"
 # (/link/m365, /link/m365/status, /link/m365/unlink, /link/taint/*; kagent-gateway.yaml) ──▶
@@ -22,8 +22,10 @@
 # ms-broker's listeners: :8080 linking and confirmations (kagent gateway), :8081 ext_authz for
 # mail, :8082 ext_authz for delegate (delegate.yaml), :8083 the internal taint API (delegate-mcp,
 # git-broker), :8084 ext_authz for the tools gateway's Exa and Linear routes (exa.yaml, linear.yaml).
-# Only ms-broker may reach the VM's metadata service (IMDS, egress.py): its managed identity is
-# the Agent ID blueprint's credential.
+# ms-broker's credential for Entra (the blueprint's and the link app's) is a SPIRE JWT-SVID,
+# spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker, audience api://AzureADTokenExchange: a
+# spiffe-helper sidecar fetches it from the SPIFFE CSI driver's agent socket and keeps
+# /run/spire/jwt/token fresh. Only this pod mounts csi.spiffe.io in `mail`; mail-mcp must not.
 #
 # Two halves: the workloads (namespace mail: mail-mcp, ms-broker and who may reach them), then the
 # gateway. The gateway's behaviour is proven against mocks, in a throwaway namespace, by
@@ -37,7 +39,7 @@
 # One Secret, made from the Mac over ssh, never committed and never printed. After applying the
 # namespace (the broker refuses to start without it):
 #   ms-broker (namespace mail): lab/out/agents.env (tofu-managed: BLUEPRINT_APP_ID, TENANT_ID,
-#   UAMI_CLIENT_ID, AGENT_IDS, SERVER_SCOPE, CALLBACK_URL, LINK_APP_ID), plus the Botabot sign-in
+#   AGENT_IDS, SERVER_SCOPE, CALLBACK_URL, LINK_APP_ID), plus the Botabot sign-in
 #   (ENTRA_* from lab/out/lab.json, as git-broker), PERSON_CLIENTS (the Botabot app and Azure CLI:
 #   the only clients whose sign-in counts as the person), KAGENT_URL and STORE_NAMESPACE:
 #     { cat lab/out/agents.env
@@ -151,6 +153,24 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ms-broker-links
 subjects:
   - {kind: ServiceAccount, name: ms-broker, namespace: mail}
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spiffe-helper
+  namespace: mail
+data:
+  helper.conf: |
+    agent_address = "/run/spire/agent-sockets/spire-agent.sock"
+    # Only the JWT-SVID: no svid_file_name, so no X.509 files. cert_dir is where JWT files go.
+    cert_dir = "/run/spire/jwt"
+    daemon_mode = true
+    jwt_svids = [
+      {
+        jwt_audience = "api://AzureADTokenExchange"
+        jwt_svid_file_name = "token"
+      }
+    ]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -169,6 +189,28 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # A native sidecar: it starts, and is ready, before the broker does, so the token file
+        # exists when the first Entra call is made. It writes only the JWT-SVID (no X.509 files:
+        # spiffe-helper writes none unless svid_file_name is set; cert_dir is only the directory
+        # for the JWT files) and renews it at half its life.
+        # ghcr.io/spiffe/spiffe-helper v0.12.4 (the latest release, 2026-12-22); the digest is the
+        # multi-arch index: crane digest ghcr.io/spiffe/spiffe-helper:0.12.4
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          args: ["-config", "/etc/spiffe-helper/helper.conf"]
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: spiffe-helper-config, mountPath: /etc/spiffe-helper, readOnly: true}
+            - {name: spire-agent-socket, mountPath: /run/spire/agent-sockets, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt}
       containers:
         - name: broker
           image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:e3b85f10db599647052b05077e6a7c52d47ed7a32f4b560773a3c2e861db5047
@@ -183,6 +225,8 @@ spec:
           env:
             # /link/taint/summary asks kagent here, with the caller's own token, whose conversation it is.
             - {name: KAGENT_GATEWAY_URL, value: "http://kagent.agentgateway-system.svc.cluster.local:8083"}
+            # The blueprint's and the link app's client assertion: re-read on every use.
+            - {name: BLUEPRINT_ASSERTION_FILE, value: /run/spire/jwt/token}
             # Who may call show_chart on the tools gateway's charts route (charts.yaml): the
             # assistant, and Forge, which shows the charts it makes itself (delegate-mcp passes
             # them back by reference). Not the probe: it holds the tools gateway's origin (Exa,
@@ -199,7 +243,14 @@ spec:
             limits: {memory: 256Mi}
           volumeMounts:
             - {name: kagent-token, mountPath: /var/run/secrets/kagent, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt, readOnly: true}
       volumes:
+        - name: spire-jwt
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: spire-agent-socket   # a directory holding spire-agent.sock
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        - name: spiffe-helper-config
+          configMap: {name: spiffe-helper}
         # The broker's own kagent credential: it reads session owners (kagent-invocation audience).
         - name: kagent-token
           projected:

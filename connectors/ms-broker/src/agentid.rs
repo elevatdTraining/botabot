@@ -1,8 +1,9 @@
 //! The Entra Agent ID exchange: a token for one agent, acting for one person.
 //!
-//! 1. The blueprint's credential: the broker's managed identity token from IMDS
-//!    ([`ImdsCredential`]), audience `api://AzureADTokenExchange`. The link app trusts the same
-//!    identity, so the link's redemption and refreshes use it too.
+//! 1. The blueprint's credential: a SPIRE JWT-SVID that spiffe-helper keeps in a file
+//!    ([`FileCredential`]), or the broker's managed identity token from IMDS
+//!    ([`ImdsCredential`], until the Azure VM is gone), audience `api://AzureADTokenExchange`.
+//!    The link app trusts the same identity, so the link's redemption and refreshes use it too.
 //! 2. **T1**: the blueprint's `client_credentials` grant with that credential as its assertion,
 //!    `scope=api://AzureADTokenExchange/.default` and `fmi_path=<agent identity>`. Cached per
 //!    agent identity.
@@ -17,6 +18,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -129,6 +131,47 @@ impl BlueprintCredential for ImdsCredential {
     }
 }
 
+/// An assertion kept in a file by something else (spiffe-helper writing a SPIRE JWT-SVID). Read
+/// on every call, never cached: the file is replaced before the token expires, and a missing or
+/// empty file is an error, not a reason to reuse an old token.
+pub struct FileCredential {
+    pub path: PathBuf,
+}
+
+impl FileCredential {
+    pub fn new(path: impl Into<PathBuf>) -> FileCredential {
+        FileCredential { path: path.into() }
+    }
+}
+
+impl BlueprintCredential for FileCredential {
+    async fn assertion(&self) -> Result<Secret, TokenError> {
+        let raw = std::fs::read_to_string(&self.path)
+            .map_err(|e| TokenError::Unreachable(format!("assertion file {}: {}", self.path.display(), e.kind())))?;
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(TokenError::Unreachable(format!("assertion file {} is empty", self.path.display())));
+        }
+        Ok(Secret::new(token.to_string()))
+    }
+}
+
+/// The credential the broker runs with: the trait has an `impl Future` method, so it can't be a
+/// trait object; this picks one at startup.
+pub enum Credential {
+    File(FileCredential),
+    Imds(ImdsCredential),
+}
+
+impl BlueprintCredential for Credential {
+    async fn assertion(&self) -> Result<Secret, TokenError> {
+        match self {
+            Credential::File(c) => c.assertion().await,
+            Credential::Imds(c) => c.assertion().await,
+        }
+    }
+}
+
 /// The blueprint and the agent identity of each agent (`namespace/name` -> appId).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentIds {
@@ -200,8 +243,8 @@ impl<K: Eq + Hash> Slots<K> {
 /// caches.
 pub(crate) struct Agents {
     pub ids: AgentIds,
-    /// The managed identity's token: the blueprint's credential and the link app's.
-    pub credential: ImdsCredential,
+    /// The blueprint's credential, and the link app's.
+    pub credential: Credential,
     /// agent identity appId -> T1.
     t1: Slots<String>,
     /// (person oid, agent, scope) -> the agent's token for that person.
@@ -209,7 +252,7 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
-    pub(crate) fn new(ids: AgentIds, credential: ImdsCredential) -> Agents {
+    pub(crate) fn new(ids: AgentIds, credential: Credential) -> Agents {
         Agents { ids, credential, t1: Slots::new(), obo: Slots::new() }
     }
 }
