@@ -61,7 +61,7 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 6. `git-broker.yaml`, then `github-access.yaml`: its `git-not-botabot` policy must exist before
    any Harness or Agent.
 7. `kagent-gateway.yaml`, `kagent-auth.yaml`, `kagent-runtime.yaml`, then the kagent helm upgrade
-   (trusted-proxy and the runtime URLs, "People" below).
+   with `install/values/kagent.yaml` (trusted-proxy and the runtime URLs, "People" below).
 8. `whoami-mcp.yaml`; the harnesses `claude-locked.yaml`, `claude-noshell.yaml`,
    `claude-assistant.yaml`, `claude-forge.yaml`.
 9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`.
@@ -138,21 +138,18 @@ application. Apply with the IDs from `lab/out/lab.json`:
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
 AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
+# Trusted-proxy auth and the runtime URLs are in install/values/kagent.yaml (read by anvil's
+# install.sh too). After kagent-gateway.yaml, kagent-auth.yaml and kagent-runtime.yaml:
 helm --kube-context anvil-lab upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
-  --reuse-values --set config.server.auth.mode=trusted-proxy \
-  --set config.server.auth.userIdClaim=oid --set config.server.auth.serviceAccount.authority=kubernetes \
-  --set config.runtimeDefaults.controlPlaneUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080 \
-  --set config.runtimeDefaults.gatewayUrl=http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
+  --reuse-values -f lab/cluster/install/values/kagent.yaml \
+  --wait --wait-for-jobs --history-max 2 --timeout 5m
 ```
 
-**On anvil-lab, kagent is anvil's release.** `--reuse-values` keeps anvil's values (its install
-layers this repo's `install/values/kagent.yaml` and its own S3 snapshot location and sandbox guest
-image), and none of the five keys above are set by either. But anvil's `install.sh substrate` runs
-`helm upgrade --install kagent` with its value files and no `--reuse-values`: rerunning it puts
-kagent back in `insecure` mode with the runtime URLs pointing at the controller, which breaks
-agents (the controller's NetworkPolicy refuses sandboxes) and drops the per-person sign-in. Until
-the five settings live in a values file anvil's install reads, redo this upgrade after every anvil
-kagent install.
+**On anvil-lab, kagent is anvil's release.** anvil's `install.sh substrate` installs it with this
+repo's `install/values/kagent.yaml` (`LAB_VALUES`, default `~/botabot/lab/cluster/install/values`,
+the main checkout) and then its own values, without `--reuse-values`. That is why the five settings
+live in that file: an anvil rerun keeps them. Anything else kagent needs for Botabot goes there
+too, merged to main before anvil reruns its install.
 
 Sandboxes never reach the controller itself: trusted-proxy mode would believe any token they
 sent. They get `kagent-runtime.yaml`'s gateway instead, and the NetworkPolicy above admits

@@ -1,9 +1,26 @@
-# kagent 1.0.1, as `kagent install` set it for the lab. The Anthropic key is passed by
-# install.sh (--set-file), never written here. Trusted-proxy auth and the runtime gateway are
-# set afterwards (lab/cluster/README.md, "People").
+# kagent 1.0.1 for Botabot's lab. READ BY ANVIL'S INSTALL: on anvil-lab, ~/anvil/infra/eks/install/
+# install.sh (`substrate`) layers this file (LAB_VALUES, default ~/botabot/lab/cluster/install/values,
+# the main checkout) under its own values/kagent.yaml, and installs kagent with both and no
+# --reuse-values. So whatever kagent needs for Botabot lives here, or an anvil rerun drops it.
+# The Anthropic key is passed by install.sh (--set-file), never written here.
+#
+# Multi-user and the sandboxes' runtime gateway (lab/cluster/README.md, "People"): kagent takes
+# the person from the gateway-checked token's `oid` (kagent-auth.yaml must be applied, or the
+# controller is open to anyone who can reach it), and hands sandboxes kagent-runtime.yaml's
+# gateway instead of the controller. Both gateways must exist before kagent is installed with
+# these values; on a blank cluster apply kagent-gateway.yaml, kagent-auth.yaml and
+# kagent-runtime.yaml first (lab/cluster/README.md, "Apply order on anvil-lab").
 config:
   server:
     grpcReflection: true
+    auth:
+      mode: trusted-proxy
+      userIdClaim: oid
+      serviceAccount:
+        authority: kubernetes
+  runtimeDefaults:
+    controlPlaneUrl: http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
+    gatewayUrl: http://kagent-runtime.agentgateway-system.svc.cluster.local:8080
   substrate:
     apiEndpoint: dns:///api.ate-system.svc:443
     routerUrl: https://atenet-router.ate-system.svc:443
