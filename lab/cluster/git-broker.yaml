@@ -14,8 +14,10 @@
 #
 # Each organization's GitHub App gives the broker its client ID and a client secret (made by the
 # App's owner, loaded from their own machine; see lab/cluster/README.md):
-#   kubectl -n git-broker create secret generic github-oauth-elevatd \
-#     --from-literal=client-id=<Iv…> --from-literal=client-secret=<…>
+# (lab/cluster/README.md, "GitHub access": from files, never on the command line):
+#   kubectl --context anvil-lab -n git-broker create secret generic github-oauth-elevatd \
+#     --from-file=client-id="$d/client-id" --from-file=client-secret="$d/client-secret"
+# BubbleTimeCapsule has no App yet: without github-oauth-bubble the broker offers elevatdTraining only.
 apiVersion: v1
 kind: Namespace
 metadata:

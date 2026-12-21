@@ -20,11 +20,14 @@
 #   kubectl --context anvil-lab -n attic create secret generic attic-token-key --from-file=rs256="$d/rs256"
 #   rm -rf "$d"
 #   # After attic.yaml is applied and Attic is Ready:
+#   t=$(mktemp -d) && chmod 700 "$t"
 #   kubectl --context anvil-lab -n attic exec deploy/attic -- atticadm -f /config/server.toml \
 #       make-token --sub builder --validity 1y --pull forge --push forge --create-cache forge \
-#       --configure-cache forge |
-#     kubectl --context anvil-lab -n attic-push create secret generic attic-push-token \
-#       --from-file=token=/dev/stdin --dry-run=client -o yaml | kubectl --context anvil-lab apply -f -
+#       --configure-cache forge > "$t/token"
+#   [ -s "$t/token" ] && kubectl --context anvil-lab -n attic-push create secret generic \
+#       attic-push-token --from-file=token="$t/token"
+#   rm -rf "$t"
+#   (A failed make-token leaves the file empty and makes no Secret. To redo it, delete the Secret first.)
 #   (the attic-push namespace must exist first: kubectl apply -f lab/attic/push-job.yaml creates it,
 #    or kubectl create namespace attic-push)
 set -euo pipefail
@@ -35,8 +38,11 @@ CTX=${CTX:-anvil-lab}
 k() { kubectl --context "$CTX" "$@"; }
 here=$(cd "$(dirname "$0")" && pwd)
 
-k -n attic-push get secret attic-push-token >/dev/null || {
-  echo "no Secret attic-push/attic-push-token: see this script's head comment" >&2; exit 1; }
+# The token must be there and non-empty (its length is checked, never its value).
+len=$(k -n attic-push get secret attic-push-token -o jsonpath='{.data.token}' 2>/dev/null | wc -c | tr -d ' ')
+[ "${len:-0}" -gt 8 ] || {
+  echo "no usable Secret attic-push/attic-push-token (missing or empty): see this script's head comment;" \
+       "delete an empty one before making it again" >&2; exit 1; }
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 tar -C "$dir" -czf "$tmp/src.tgz" --exclude node_modules --exclude result --exclude .direnv .

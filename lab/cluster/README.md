@@ -51,12 +51,16 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 2. The Namespace documents of `charts`, `delegate`, `git-broker`, `llm-guard`, `mail`, `meter`,
    `polygon`, `lab/attic/attic.yaml` and `lab/attic/push-job.yaml` (only those documents, so the
    namespaces exist with their pod-security labels before anything else).
-3. `egress.yaml` (it covers every Botabot namespace, so they must exist; nothing else runs yet).
+3. `egress.yaml` (it covers every Botabot namespace, so they must exist; nothing else runs yet),
+   **except the `tailscale` namespace's three policies**: that namespace runs anvil's operator,
+   which is also the API server proxy your kubectl goes through. Those go last (step 13), once a
+   break-glass way into the cluster is confirmed (the EKS endpoint, or anvil's access).
 4. Secrets and ConfigMaps: `anthropic-wif` (ConfigMap), `ate-service-dns-ca` (ConfigMap, Substrate's
    CA, `llm-actors.yaml`), `exa-api-key`, `linear-api-key`, `polygon-api-key`, `meter-child-token`
    (copied to `delegate`), `meter-naming-token`, `ms-broker` (after `lab/tofu`'s apply has
-   rewritten `lab/out/agents.env` with the new callback), `github-oauth-elevatd` and
-   `github-oauth-bubble`, `attic-token-key`.
+   rewritten `lab/out/agents.env` with the new callback), `github-oauth-elevatd`
+   (BubbleTimeCapsule has no App yet, so no `github-oauth-bubble`: git-broker offers
+   elevatdTraining only), `attic-token-key`.
 5. `llm-guard.yaml`, `anthropic-wif.yaml`, `llm-gateway.yaml`, `llm-actors.yaml`.
 6. `git-broker.yaml`, then `github-access.yaml`: its `git-not-botabot` policy must exist before
    any Harness or Agent.
@@ -69,6 +73,10 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 11. The agents: `k8s-helper.yaml`, `forge.yaml`, `assistant.yaml`, `probe.yaml`.
 12. `tailnet.yaml`, once the VM is deallocated and its `botabot-lab` device removed; then
     `lab/attic/push.sh lab/forge/ts-starter` (after the `attic-push-token` Secret).
+13. The `tailscale` namespace's part of `egress.yaml`, on its own, watching that kubectl and
+    `https://botabot.snowy-geological.ts.net/mcp` still answer. Every Botabot egress policy carries
+    the label `botabot.dev/policy=egress`, so `kubectl delete netpol -A -l botabot.dev/policy=egress`
+    undoes them all.
 
 Then check: every Deployment Available, every Agent Ready, `kubectl get policyendpoints -n kagent -o
 yaml` lists Botabot's ClusterIPs and 172.20.0.10 on 53 (`egress.head`), and
@@ -249,7 +257,7 @@ rm -rf "$d"
 kubectl --context anvil-lab -n git-broker rollout restart deploy/git-broker
 ```
 
-(`github-oauth-bubble` for BubbleTimeCapsule). In each organization, add a **ruleset** on default
+(`github-oauth-bubble` for BubbleTimeCapsule, once it has an App; it has none yet). In each organization, add a **ruleset** on default
 branches: require a pull request, block force pushes and deletions.
 
 The broker image is built on the VM from `lab/git-broker/` (`docker build -t
