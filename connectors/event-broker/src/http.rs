@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
@@ -12,15 +13,21 @@ use axum::routing::get;
 use connector_core::ConnectorError;
 use serde_json::json;
 
+use crate::health::Health;
 use crate::store::{BadRequest, Store};
 
 const MAX_ID_LEN: usize = 200;
 
-pub fn router(store: Arc<Store>) -> Router {
+pub fn router(store: Arc<Store>, health: Arc<Health>) -> Router {
     Router::new()
         .route("/events", get(list))
         .route("/events/{id}", get(one))
-        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route(
+            "/healthz",
+            get(move || async move {
+                if health.healthy(Instant::now()) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        )
         .with_state(store)
 }
 
@@ -70,8 +77,16 @@ mod tests {
     use crate::store::Store;
     use events::CloudEvent;
     use std::sync::Arc;
+    use std::time::Duration;
 
     async fn serve() -> (tempfile::TempDir, String) {
+        let (d, base, _) = serve_with(Duration::from_secs(300)).await;
+        (d, base)
+    }
+
+    async fn serve_with(max_age: Duration) -> (tempfile::TempDir, String, Arc<Health>) {
+        let health = Arc::new(Health::new(max_age));
+        let served = health.clone();
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("e.db")).unwrap();
         for (id, t) in [("a", "2026-12-21T10:00:00Z"), ("b", "2026-12-21T11:00:00Z")] {
@@ -81,8 +96,19 @@ mod tests {
         }
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, router(Arc::new(s))).await });
-        (d, base)
+        tokio::spawn(async move { axum::serve(l, router(Arc::new(s), served)).await });
+        (d, base, health)
+    }
+
+    #[tokio::test]
+    async fn healthz_follows_the_consumer() {
+        let (_d, base, health) = serve_with(Duration::from_millis(200)).await;
+        let url = format!("{base}/healthz");
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 200, "startup grace");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 503);
+        health.record_ok();
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use events::CloudEvent;
 
+use crate::health::Health;
 use crate::store::Store;
 
 pub struct Message {
@@ -20,14 +21,15 @@ pub trait Queue {
 /// Receives one batch and handles each message in order; returns how many were handled.
 /// A malformed or invalid message is logged (never its body) and deleted. A store error leaves
 /// that message on the queue for redelivery, stops the batch and is returned.
-pub async fn drain_once<Q: Queue>(q: &Q, store: &Store) -> Result<usize> {
+pub async fn drain_once<Q: Queue>(q: &Q, store: &Store, health: &Health) -> Result<usize> {
     let batch = q.receive().await?;
+    health.record_ok();
     let mut handled = 0;
     for m in batch {
         match serde_json::from_str::<CloudEvent>(&m.body) {
             Err(e) => log::warn!("dropping message that is not a CloudEvent: {}", e.classify_name()),
             Ok(ev) => match ev.validate() {
-                Err(e) => log::warn!("dropping invalid event {} ({}): {}", ev.id, ev.r#type, e),
+                Err(e) => log::warn!("dropping invalid event: {e}"),
                 Ok(()) => {
                     let new = store.insert(&ev)?;
                     log::info!("{} {} ({})", if new { "stored" } else { "duplicate" }, ev.id, ev.r#type);
@@ -159,18 +161,20 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_message_is_dropped_not_retried() {
+        let h = Health::new(std::time::Duration::from_secs(300));
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("e.db")).unwrap();
         let mut bad = serde_json::from_str::<serde_json::Value>(&good(9)).unwrap();
         bad["specversion"] = "2.0".into();
         let q = Fake::with(vec!["not json".into(), bad.to_string(), good(1)]);
-        assert_eq!(drain_once(&q, &s).await.unwrap(), 3);
+        assert_eq!(drain_once(&q, &s, &h).await.unwrap(), 3);
         assert_eq!(s.list(None, None, 50).unwrap().len(), 1);
         assert_eq!(deletes(&q), 3);
     }
 
     #[tokio::test]
     async fn store_failure_leaves_message_on_queue() {
+        let h = Health::new(std::time::Duration::from_secs(300));
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("e.db");
         drop(Store::open(&p).unwrap());
@@ -179,18 +183,19 @@ mod tests {
         std::fs::set_permissions(&p, perm).unwrap();
         let s = Store::open(&p).unwrap();
         let q = Fake::with(vec![good(1), good(2)]);
-        assert!(drain_once(&q, &s).await.is_err());
+        assert!(drain_once(&q, &s, &h).await.is_err());
         assert_eq!(deletes(&q), 0);
     }
 
     #[tokio::test]
     async fn backlog_drains_completely() {
+        let h = Health::new(std::time::Duration::from_secs(300));
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("e.db")).unwrap();
         let q = Fake::with((0..250).map(good).collect());
         let mut total = 0;
         loop {
-            let n = drain_once(&q, &s).await.unwrap();
+            let n = drain_once(&q, &s, &h).await.unwrap();
             if n == 0 {
                 break;
             }

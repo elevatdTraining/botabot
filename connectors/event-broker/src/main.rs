@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use event_broker::{Sqs, Store, drain_once, router};
+use event_broker::{Health, Sqs, Store, drain_once, router};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -13,18 +13,31 @@ async fn main() -> anyhow::Result<()> {
     let listen = std::env::var("LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
 
     let store = Arc::new(Store::open(&db_path)?);
-    let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    // IMDS is blocked in the cluster, so nothing else supplies a region: default it, env still wins.
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(
+            aws_config::meta::region::RegionProviderChain::default_provider()
+                .or_else(aws_config::Region::new("us-east-2")),
+        )
+        // A dead long-poll connection must fail (the poll itself is 20 s) instead of hanging.
+        .timeout_config(
+            aws_config::timeout::TimeoutConfig::builder().operation_timeout(Duration::from_secs(30)).build(),
+        )
+        .load()
+        .await;
     let queue = Sqs::new(aws_sdk_sqs::Client::new(&config), queue_url);
+    // Healthy while a receive has succeeded in the last 5 minutes (also the startup grace).
+    let health = Arc::new(Health::new(Duration::from_secs(300)));
     let shutdown = CancellationToken::new();
 
     let consumer = tokio::spawn({
-        let (store, shutdown) = (store.clone(), shutdown.clone());
+        let (store, shutdown, health) = (store.clone(), shutdown.clone(), health.clone());
         async move {
             let mut backoff = Duration::from_secs(1);
             loop {
                 let step = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    r = drain_once(&queue, &store) => r,
+                    r = drain_once(&queue, &store, &health) => r,
                 };
                 match step {
                     Ok(_) => backoff = Duration::from_secs(1),
@@ -58,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let served = connector_core::serve("event-broker", &listen, router(store), shutdown.clone()).await;
+    let served = connector_core::serve("event-broker", &listen, router(store, health), shutdown.clone()).await;
     shutdown.cancel();
     let _ = tokio::join!(consumer, pruner);
     served
