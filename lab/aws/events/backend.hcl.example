@@ -1,0 +1,6 @@
+# Shared state bucket from lyzrd-infra/state (the anvil account may use only the anvil/ prefix).
+bucket       = "lyzrd-tofu-state-477904348222"
+key          = "anvil/botabot-lab-events/terraform.tfstate"
+region       = "us-east-2"
+use_lockfile = true
+encrypt      = true
