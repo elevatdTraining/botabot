@@ -82,6 +82,13 @@ resource "aws_lambda_function" "receiver" {
   }
 
   depends_on = [aws_cloudwatch_log_group.receiver]
+
+  lifecycle {
+    precondition {
+      condition     = fileexists(local.lambda_zip)
+      error_message = "Receiver zip not found at ${local.lambda_zip}. Build it first: nix develop -c cargo lambda build --release --arm64 -p event-receiver --output-format zip"
+    }
+  }
 }
 
 # Public by design: the receiver verifies each webhook's signature itself.
@@ -98,6 +105,15 @@ resource "aws_lambda_permission" "url_public" {
   function_url_auth_type = "NONE"
 }
 
+# Since late 2025 a public function URL also needs lambda:InvokeFunction, limited to calls made via the URL.
+resource "aws_lambda_permission" "url_invoke" {
+  statement_id             = "FunctionURLAllowInvokeAction"
+  action                   = "lambda:InvokeFunction"
+  function_name            = aws_lambda_function.receiver.function_name
+  principal                = "*"
+  invoked_via_function_url = true
+}
+
 # ---- Broker Pod Identity ----------------------------------------------------
 
 resource "aws_eks_pod_identity_association" "broker" {
@@ -107,13 +123,4 @@ resource "aws_eks_pod_identity_association" "broker" {
   namespace       = var.broker_namespace
   service_account = var.broker_service_account
   role_arn        = aws_iam_role.broker.arn
-}
-
-# Since late 2025 a public function URL also needs lambda:InvokeFunction, limited to calls made via the URL.
-resource "aws_lambda_permission" "url_invoke" {
-  statement_id             = "FunctionURLAllowInvokeAction"
-  action                   = "lambda:InvokeFunction"
-  function_name            = aws_lambda_function.receiver.function_name
-  principal                = "*"
-  invoked_via_function_url = true
 }

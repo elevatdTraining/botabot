@@ -17,6 +17,8 @@ provider "aws" {
   region  = var.aws_region
   profile = var.aws_profile
 
+  allowed_account_ids = ["676607241783"]
+
   default_tags {
     tags = {
       project    = "botabot"

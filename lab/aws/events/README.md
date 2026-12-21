@@ -22,12 +22,12 @@ Output: `target/lambda/event-receiver/bootstrap.zip` (override with `-var lambda
 
 Tofu only creates the secrets. Set the values by hand so they never reach state or shell history:
 
-    read -s LINEAR_SECRET
-    aws secretsmanager put-secret-value --profile lyzrd --region us-east-2 \
-      --secret-id botabot-events/linear --secret-string "$LINEAR_SECRET"
-    unset LINEAR_SECRET
+    read -rs S && printf %s "$S" | aws secretsmanager put-secret-value --profile lyzrd --region us-east-2 \
+      --secret-id botabot-events/linear --secret-string file:///dev/stdin; unset S
 
 Same for `botabot-events/github`.
+
+The secrets have a 7-day recovery window: after `tofu destroy`, re-creating them within 7 days fails on a name clash.
 
 ## EKS
 

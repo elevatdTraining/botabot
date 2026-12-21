@@ -58,6 +58,19 @@ data "aws_iam_policy_document" "broker_trust" {
       variable = "aws:SourceAccount"
       values   = [data.aws_caller_identity.current.account_id]
     }
+
+    dynamic "condition" {
+      for_each = var.eks_cluster_name == "" ? {} : {
+        "aws:SourceArn"                             = "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:cluster/${var.eks_cluster_name}"
+        "aws:RequestTag/kubernetes-namespace"       = var.broker_namespace
+        "aws:RequestTag/kubernetes-service-account" = var.broker_service_account
+      }
+      content {
+        test     = "StringEquals"
+        variable = condition.key
+        values   = [condition.value]
+      }
+    }
   }
 }
 
