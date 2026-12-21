@@ -109,7 +109,7 @@ Fields we use:
 | `time` | provider's event time | RFC 3339. |
 | `datacontenttype` | `application/json` | |
 | `data` | see below | Small and IDs first. |
-| `botabotactor` (extension) | `{kind: user\|app, id, name}` | Who did it at the provider. Used later to drop an ember's own events. |
+| `botabotactorkind`, `botabotactorid`, `botabotactorname` (extensions) | `user`, `9f9a…`, `Sam Hamilton` | Who did it at the provider. Used later to drop an ember's own events. Three string attributes, because CloudEvents extension values must be scalars (string, boolean, integer, URI, timestamp), not objects. |
 | `botabotuntrusted` (extension) | `true` | Always true for external sources. Consumers must treat `data` text as data. |
 
 `data` is deliberately small: the object's IDs, its URL, and a **title capped at 200 characters**.
@@ -235,7 +235,7 @@ session is working; it can move when Anvil owns the platform edge (BOT-6).
 
 ## Calls I made (Sam to check)
 
-- **CloudEvents 1.0** as the standard format, with two `botabot*` extensions.
+- **CloudEvents 1.0** as the standard format, with `botabot*` extensions (actor kind, id, name; untrusted).
 - `data` carries IDs, URL and a 200-character title only; raw payloads are never stored.
 - **Lambda function URL** rather than API Gateway: one fewer piece; signatures are the auth.
 - **SQS standard + dedupe** in the broker, rather than FIFO.
