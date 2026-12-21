@@ -43,13 +43,20 @@ In the Claude Console, under Workload identity (Connect workload, Custom OIDC):
    pasted inline and SPIRE's key rotation needs no follow-up. (Use "Verify issuer" to check it.)
 2. **Service account** for the cluster, with access to the workspace it should bill.
 3. **Rule:** subject `spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif`
-   (exact, no `*`), audience `https://api.anthropic.com`, targeting that service account. Leave
-   the token lifetime at 600 seconds or more.
+   (exact, no `*`), audience `https://api.anthropic.com`, targeting that service account. Token
+   lifetime (`token_lifetime_seconds`, a field of the rule in the wizard's last step; 60 to 86400,
+   API default 3600): 600 seconds is right. The refresher renews at 2/3 of the `expires_in`
+   Anthropic returns, about every 400s, and SPIRE's JWT-SVIDs live 1h with spiffe-helper
+   rewriting the file every ~30 minutes, so the JWT always has 30 minutes or more left;
+   Anthropic caps a token at 2x that remaining life, which never comes near 600s.
 
 The refresher's identity is the SPIRE entry for namespace `agentgateway-system`, service account
-`anthropic-wif`; the JWT-SVID reaches it from the spiffe-helper sidecar in the same pod. Each
-exchange presents a JWT-SVID that has not been exchanged before (details in the head of
-`anthropic-wif.yaml`).
+`anthropic-wif`; the JWT-SVID reaches it from the spiffe-helper sidecar in the same pod. It
+re-presents the same JWT-SVID for several exchanges, which Anthropic allows while the token has no
+`jti` (SPIRE adds none by default). Anthropic's failures are an opaque 401, so after the first
+exchange (watch `kubectl -n agentgateway-system logs deploy/anthropic-wif -c refresher`) open the
+Console's *Workload identity* page, *Authentication history* tab, and confirm the attempts show as
+allowed against the rule. Details in the head of `anthropic-wif.yaml`.
 
 Put the organization, rule, service account and workspace IDs in `lab/out/anthropic-wif.env`
 (git-ignored; they aren't secrets, but they identify your Anthropic account) and load them before
