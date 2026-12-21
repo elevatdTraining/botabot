@@ -14,7 +14,7 @@ Output: `target/lambda/event-receiver/bootstrap.zip` (override with `-var lambda
 ## Init and plan
 
     cp backend.hcl.example backend.hcl
-    aws sso login --profile lyzrd
+    aws login --profile lyzrd    # anvil account (676607241783)
     tofu init -backend-config=backend.hcl
     tofu plan
 
