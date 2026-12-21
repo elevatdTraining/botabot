@@ -56,6 +56,13 @@ design (BOT-28's open questions), and the plumbing shouldn't wait on it.
 - The broker runs on the **EKS lab** (the infra agent's work, `~/Desktop/eks-lab-brief.md`). It is
   not deployed to the Azure kind lab.
 - The lab VM is deallocated nightly (04:00 UTC). Events must wait, not be lost.
+- The org's guardrails (read 2026-12-21, `aws organizations describe-policy`): only the region policy
+  (`p-rdth2vkn`, us-east-2 open) is attached at the root. AWS's sign-up deny policies for compute,
+  Lambda, SQS, Secrets Manager, EKS, ECR and Bedrock (`p-6q6od7qp`, `p-tz28bcp7`, `p-9td5qu35`,
+  `p-jvoq7adv`) exist but are attached to nothing; attaching any of them to the anvil account or its
+  OU would break this design (and the EKS lab). The data perimeter RCP refuses only principals
+  outside the org (AWS services excepted), so the Lambda's and the broker's roles in anvil pass, and a
+  Lambda function URL with auth NONE is allowed (Lambda isn't in the RCP).
 - Rust for every service, built like the other connectors (`connectors/`, `connector-core`).
 - Linear signs webhooks with HMAC-SHA256 of the raw body in `Linear-Signature`, gives a
   `Linear-Delivery` id and a `webhookTimestamp` in the body (reject if more than a minute off).
