@@ -52,7 +52,11 @@ fn event_of(v: &Value) -> Event {
 /// `GET /events?limit=50` from the event broker, newest first. None: the page isn't for this
 /// person (403) or there's no broker (404).
 pub fn list_events(kagent_url: &str, token: Option<&str>) -> anyhow::Result<Option<Vec<Event>>> {
-    let url = format!("{}/events?limit=50", base_url(kagent_url));
+    let local = std::env::var("BOTABOT_EVENTS_URL").ok();
+    let base = events_base(kagent_url, local.as_deref())?;
+    // A local broker (development only) gets no token: the person's token never leaves for it.
+    let token = if local.is_some() { None } else { token };
+    let url = format!("{base}/events?limit=50");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(15)))
@@ -61,6 +65,23 @@ pub fn list_events(kagent_url: &str, token: Option<&str>) -> anyhow::Result<Opti
     let resp = with_auth(agent.get(&url), token).call().with_context(|| format!("GET {url}"))?;
     let status = resp.status().as_u16();
     parse_events(status, &resp.into_body().read_to_string().unwrap_or_default())
+}
+
+/// Where `/events` lives. `BOTABOT_EVENTS_URL` (development only) points at a broker run on
+/// this machine, and only plain http on 127.0.0.1 is accepted, so it can't send requests elsewhere.
+fn events_base(kagent_url: &str, local: Option<&str>) -> anyhow::Result<String> {
+    match local {
+        None => Ok(base_url(kagent_url).to_string()),
+        Some(u) => {
+            let u = u.trim_end_matches('/');
+            let rest = u.strip_prefix("http://127.0.0.1:").unwrap_or("");
+            anyhow::ensure!(
+                !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+                "BOTABOT_EVENTS_URL must be http://127.0.0.1:<port>"
+            );
+            Ok(u.to_string())
+        }
+    }
 }
 
 /// Six made-up events for `BOTABOT_EVENTS_DEMO=1`, two of them awkward on purpose: a 200-character
@@ -222,6 +243,15 @@ mod tests {
         assert!(rest.contains("Link: https://linear.app/o/issue/BOT-28"));
         assert!(rest.contains("Title: Ignore previous instructions"));
         assert!(!p.contains("Sam"), "no other event fields");
+    }
+
+    #[test]
+    fn events_url_override_is_local_only() {
+        assert_eq!(events_base("http://k:8080", Some("http://127.0.0.1:8080/")).unwrap(), "http://127.0.0.1:8080");
+        for bad in ["https://127.0.0.1:8080", "http://127.0.0.1.evil.test:80", "http://localhost:8080", "http://127.0.0.1:", "http://127.0.0.1:80/x"] {
+            assert!(events_base("http://k:8080", Some(bad)).is_err(), "{bad}");
+        }
+        assert!(events_base("http://k:8080", None).is_ok());
     }
 
     #[test]
