@@ -28,6 +28,10 @@ service_cidr=$(awk -F. '{print $1"."$2".0.0/16"}' <<<"$api_svc")
 # The EKS control plane's ENIs: where the Service address DNATs to.
 api_ips=$(k get endpoints kubernetes -n default -o json | jq -c '[.subsets[].addresses[].ip]')
 
+# Node addresses: the kubelet's readiness probes come from them (pods share the node subnet, so
+# the subnet itself would be far too wide for an ingress rule).
+node_ips=$(k get nodes -o json | jq -c '[.items[].status.addresses[] | select(.type == "InternalIP") | .address]')
+
 # VPC base address + 2 is the Route 53 resolver.
 dns_resolver=$(awk -F'[./]' '{print $1"."$2"."$3"."$4+2}' <<<"$vpc_cidr")
 
@@ -53,10 +57,10 @@ sa_jwks=$(k get --raw /openid/v1/jwks | jq -c .)
 
 mkdir -p "$here/../out"
 jq -n --arg vpc_cidr "$vpc_cidr" --argjson node_subnet_cidrs "$node_subnets" --arg service_cidr "$service_cidr" \
-  --arg api_service_ip "$api_svc" --argjson api_endpoint_ips "$api_ips" --arg dns_resolver "$dns_resolver" \
+  --arg api_service_ip "$api_svc" --argjson api_endpoint_ips "$api_ips" --argjson node_ips "$node_ips" --arg dns_resolver "$dns_resolver" \
   --argjson endpoint_ips "$endpoint_ips" --arg sa_issuer "$sa_issuer" --arg sa_jwks_uri "$sa_jwks_uri" \
   --argjson sa_jwks "$sa_jwks" \
-  '{vpc_cidr: $vpc_cidr, node_subnet_cidrs: $node_subnet_cidrs, service_cidr: $service_cidr,
+  '{vpc_cidr: $vpc_cidr, node_subnet_cidrs: $node_subnet_cidrs, node_ips: $node_ips, service_cidr: $service_cidr,
     api_service_ip: $api_service_ip, api_endpoint_ips: $api_endpoint_ips, dns_resolver: $dns_resolver,
     endpoint_ips: $endpoint_ips, sqs_endpoint_ips: $endpoint_ips.sqs,
     sa_issuer: $sa_issuer, sa_jwks_uri: $sa_jwks_uri, sa_jwks: $sa_jwks}' > "$here/../out/eks.json"

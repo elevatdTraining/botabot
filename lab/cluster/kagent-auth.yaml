@@ -16,8 +16,9 @@
 #   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
 #   AUDIENCE  the Botabot server API's client ID (tokens for api://<it>/access_as_user)
 # and from lab/out/eks.json (lab/cluster/eks-values.sh):
-#   NODE_CIDR the node subnet (the kubelet's readiness probe comes from the node's address in it;
-#             one subnet today: with more, add an ipBlock each)
+#   NODE_CIDR the node's address as /32 (the kubelet's readiness probe). Not the node subnet: pods
+#             share it, and any pod there would pass this rule. One node today; with more, add an
+#             ipBlock per node.
 # and kagent itself switched to trusted-proxy (helm, README).
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy

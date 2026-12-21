@@ -82,7 +82,7 @@ application. Apply with the IDs from `lab/out/lab.json`:
 
 ```sh
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=$(jq -r '.node_subnet_cidrs[0]' lab/out/eks.json) \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=$(jq -r '.node_ips[0] + "/32"' lab/out/eks.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
 helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \
