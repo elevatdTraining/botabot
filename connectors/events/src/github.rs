@@ -57,6 +57,19 @@ fn time_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     str_at(v, path).filter(|t| OffsetDateTime::parse(t, &Rfc3339).is_ok())
 }
 
+/// `repository.pushed_at`: an integer (epoch seconds) or an RFC 3339 string, as RFC 3339 text.
+fn pushed_at(v: &Value) -> Option<String> {
+    let p = v.get("repository")?.get("pushed_at")?;
+    if let Some(secs) = p.as_i64() {
+        if secs < 0 {
+            return None;
+        }
+        let t = OffsetDateTime::from_unix_timestamp(secs).ok()?;
+        return t.format(&Rfc3339).ok();
+    }
+    time_at(v, &["repository", "pushed_at"]).map(str::to_string)
+}
+
 impl EventSource for GitHub {
     fn kind(&self) -> &'static str {
         "github"
@@ -102,7 +115,7 @@ impl EventSource for GitHub {
                 let time = time_at(&v, &["issue", "created_at"]).ok_or_else(|| malformed("no usable time"))?;
                 ids.push(("number", n.to_string()));
                 let url = str_at(&v, &["issue", "html_url"]);
-                (time, format!("issues/{n}"), url, str_at(&v, &["issue", "title"]).map(clean_title))
+                (time.to_string(), format!("issues/{n}"), url, str_at(&v, &["issue", "title"]).map(clean_title))
             }
             "pull_request" => {
                 let n = num_at(&v, &["pull_request", "number"])
@@ -120,13 +133,14 @@ impl EventSource for GitHub {
                     ids.push(("merged", merged.ok_or_else(|| malformed("missing pull_request.merged"))?.to_string()));
                 }
                 let url = str_at(&v, &["pull_request", "html_url"]);
-                (time, format!("pull/{n}"), url, str_at(&v, &["pull_request", "title"]).map(clean_title))
+                (time.to_string(), format!("pull/{n}"), url, str_at(&v, &["pull_request", "title"]).map(clean_title))
             }
             _ => {
                 let git_ref = str_at(&v, &["ref"]).ok_or_else(|| malformed("missing ref"))?;
                 let after = str_at(&v, &["after"]).ok_or_else(|| malformed("missing after"))?;
                 let time = time_at(&v, &["head_commit", "timestamp"])
-                    .or_else(|| time_at(&v, &["repository", "pushed_at"]))
+                    .map(str::to_string)
+                    .or_else(|| pushed_at(&v))
                     .ok_or_else(|| malformed("no usable time"))?;
                 ids.push(("after", after.to_string()));
                 let title = str_at(&v, &["head_commit", "message"])
@@ -137,8 +151,7 @@ impl EventSource for GitHub {
             }
         };
 
-        let mut e =
-            CloudEvent::new("github", delivery, format!("github://repo/{repo}"), object, action, time.to_string());
+        let mut e = CloudEvent::new("github", delivery, format!("github://repo/{repo}"), object, action, time);
         e.subject = Some(subject);
         e.data.url = url.map(str::to_string);
         e.data.title = title;
@@ -304,11 +317,18 @@ mod tests {
         );
         // no time anywhere
         assert!(matches!(github().normalise(&hdrs("push"), &del), Err(Rejected::Malformed(_))));
-        let with_pushed = replace(&del, r#""commits":[]"#, r#""commits":[]"#);
-        let with_pushed =
-            replace(&with_pushed, r#""repository":{"#, r#""repository":{"pushed_at":"2026-12-21T09:00:00Z","#);
-        let e = one("push", &with_pushed);
-        assert_eq!(e.time, "2026-12-21T09:00:00Z");
+        let int = replace(&del, r#""repository":{"#, r#""repository":{"pushed_at":1797847200,"#);
+        let e = one("push", &int);
+        assert_eq!(e.r#type, "dev.botabot.github.push.pushed");
+        assert_eq!(e.time, "2026-12-21T10:00:00Z");
+        // an RFC 3339 string works too
+        let text = replace(&del, r#""repository":{"#, r#""repository":{"pushed_at":"2026-12-21T09:00:00Z","#);
+        assert_eq!(one("push", &text).time, "2026-12-21T09:00:00Z");
+        // unusable values are Malformed, never a panic
+        for bad in ["9223372036854775807", "-9223372036854775808", "1e400", "-1", "true", r#""soon""#] {
+            let b = replace(&del, r#""repository":{"#, &format!(r#""repository":{{"pushed_at":{bad},"#));
+            assert!(matches!(github().normalise(&hdrs("push"), &b), Err(Rejected::Malformed(_))), "{bad}");
+        }
         assert_eq!(e.data.title, None);
     }
 
