@@ -1,0 +1,67 @@
+# Builds every lab image and pushes it to ECR for the EKS lab (anvil-lab), through
+# push-image.yml. Runs on pushes to main that touch an image's sources, and by hand from the
+# Actions tab. Pull requests and other branches can't push: the AWS role trusts main only.
+# Digests appear in each run's summary; pin them in lab/cluster/*.yaml. See docs/lab-images-ci.md.
+name: Lab images
+on:
+  push:
+    branches: [main]
+    paths:
+      - "connectors/**"
+      - "lab/harness*/**"
+      - "lab/git-broker/**"
+      - "lab/llm-guard/**"
+      - "lab/whoami-mcp/**"
+      - "Cargo.lock"
+      - ".github/workflows/lab-images.yml"
+      - ".github/workflows/push-image.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: lab-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  services:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { repository: botabot/charts-mcp,       dockerfile: connectors/charts/Dockerfile }
+          - { repository: botabot/delegate-mcp,     dockerfile: connectors/delegate/Dockerfile }
+          - { repository: botabot/mail-mcp,         dockerfile: connectors/mail/Dockerfile }
+          - { repository: botabot/meter,            dockerfile: connectors/meter/Dockerfile }
+          - { repository: botabot/namer,            dockerfile: connectors/meter/Dockerfile, target: namer }
+          - { repository: botabot/ms-broker,        dockerfile: connectors/ms-broker/Dockerfile }
+          - { repository: botabot/polygon-mcp,      dockerfile: connectors/polygon/Dockerfile }
+          - { repository: botabot/event-broker,     dockerfile: connectors/event-broker/Dockerfile }
+          - { repository: botabot/git-broker,       dockerfile: lab/git-broker/Dockerfile,        context: lab/git-broker }
+          - { repository: botabot/llm-guard,        dockerfile: lab/llm-guard/Dockerfile,         context: lab/llm-guard }
+          - { repository: botabot/whoami-mcp,       dockerfile: lab/whoami-mcp/Dockerfile,        context: lab/whoami-mcp }
+          - { repository: botabot/claude-noshell,   dockerfile: lab/harness-noshell/Dockerfile,   context: lab/harness-noshell }
+          - { repository: botabot/claude-assistant, dockerfile: lab/harness-assistant/Dockerfile, context: lab/harness-assistant }
+    uses: ./.github/workflows/push-image.yml
+    with:
+      repository: ${{ matrix.repository }}
+      dockerfile: ${{ matrix.dockerfile }}
+      context: ${{ matrix.context || '.' }}
+      target: ${{ matrix.target || '' }}
+
+  claude-locked:
+    uses: ./.github/workflows/push-image.yml
+    with:
+      repository: botabot/claude-locked
+      dockerfile: lab/harness/Dockerfile
+      context: lab/harness
+
+  claude-forge:
+    needs: claude-locked
+    uses: ./.github/workflows/push-image.yml
+    with:
+      repository: botabot/claude-forge
+      dockerfile: lab/harness-forge/Dockerfile
+      build-args: CLAUDE_LOCKED=${{ needs.claude-locked.outputs.image }}

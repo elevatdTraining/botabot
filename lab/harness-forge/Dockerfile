@@ -13,6 +13,10 @@
 # Built on the VM from a `git archive` of the repo root (never lab/out):
 #   docker build -f lab/harness-forge/Dockerfile -t localhost:5001/botabot/claude-forge:0.2 .
 #   docker push localhost:5001/botabot/claude-forge:0.2
+# CI (.github/workflows/lab-images.yml) builds claude-locked first and passes its ECR digest:
+#   --build-arg CLAUDE_LOCKED=<registry>/botabot/claude-locked@sha256:...
+# The default is the lab VM's claude-locked 0.2 (lab/cluster/claude-locked.yaml), by digest.
+ARG CLAUDE_LOCKED=localhost:5001/botabot/claude-locked@sha256:95fd99a4656503d51ab0f0d922af6b137939d3a4c861da8ebaebc94bcdc19785
 FROM nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS nix
 # nixos/nix:2.36.1. Nix's closure and its store registration, nothing else of that image.
 RUN set -eu; top=$(readlink -f /root/.nix-profile/bin/nix); top=${top%/bin/nix}; \
@@ -21,8 +25,8 @@ RUN set -eu; top=$(readlink -f /root/.nix-profile/bin/nix); top=${top%/bin/nix};
     for p in $paths; do cp -a "$p" /out/nix/store/; done; \
     nix-store --dump-db $paths > /out/reginfo; echo "$top" > /out/top
 
-# claude-locked 0.2 (lab/cluster/claude-locked.yaml), by digest.
-FROM localhost:5001/botabot/claude-locked@sha256:95fd99a4656503d51ab0f0d922af6b137939d3a4c861da8ebaebc94bcdc19785
+# claude-locked, by digest (CLAUDE_LOCKED above).
+FROM ${CLAUDE_LOCKED}
 USER root
 COPY --from=nix /out/nix /nix
 COPY --from=nix /out/reginfo /out/top /tmp/nix-install/
