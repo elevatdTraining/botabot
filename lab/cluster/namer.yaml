@@ -65,7 +65,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: namer
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/namer@sha256:e1abbcb0718a9033cd67727cd5675eafa8bc4e2c76efbf3247c5654cb41fbf7e
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/namer@sha256:adaa7e94c8e1b98bf7d8a0a513b136ccef72502235e8e6fda0592890e43df643
           ports:
             - {name: http, containerPort: 8080}
           env:

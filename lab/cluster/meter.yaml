@@ -125,7 +125,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: meter
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/meter@sha256:ea861d656ec3914c4ee1e19203a471936d5ed63e69aec34822e8b08f3a7215e4
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/meter@sha256:743426abfeb2270ef6ecb01d77a89a31721a06de32849c362cbde12549fbcf75
           ports:
             - {name: public, containerPort: 8080}
             - {name: ingest, containerPort: 9101}
