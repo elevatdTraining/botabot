@@ -5,7 +5,7 @@ agentgateway v1.8:
 
 | File | What it adds |
 |---|---|
-| `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a Kubernetes service-account token for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
+| `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a SPIRE JWT-SVID (audience `https://api.anthropic.com`, from a spiffe-helper sidecar) for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
 | `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here with `actorJwt`, so each call carries the agent session's token, never a key. |
 | `llm-actors.yaml` | Only agent sessions may call `llm`: every request must carry a Substrate-signed session token (audience `llm-gateway`) in `x-api-key`, checked against Substrate's JWKS. Any other pod gets 401. Copy Substrate's CA first (head comment). |
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
@@ -26,23 +26,37 @@ agentgateway v1.8:
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
-| `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount JWKS (head comment). |
-| `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every namespace we run, in-cluster traffic allowed, HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls) and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod except `ms-broker`, whose managed identity is the Agent ID credential (host-network kube-system pods are the accepted exception: NetworkPolicy can't apply to them). kube-system, kube-public and kube-node-lease are default-deny too, CoreDNS keeping its upstream. Check with `lab/egress-check.sh`. |
+| `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount issuer and JWKS URL (head comment). |
+| `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, interface-endpoint addresses, and the cluster's service-account issuer, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py` takes its ranges from it. `--check` re-reads everything and exits 1 if eks.json or egress.yaml no longer match the cluster (AWS rotates the control-plane ENIs): run it before applying and after cluster changes. `python3 egress.py --check` asserts the isolation invariants. |
+| `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every Botabot namespace (not the platform's: kube-system, spire-*, cert-manager are anvil's), in-cluster reach an allowlist (Botabot's own pods, CoreDNS on 53, the Kubernetes API on 443), HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS). Check with `python3 egress.py --check` and `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
 
-Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
+Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then, once the ms-broker change is on main and built by Lab images, re-run `lab/cluster/pin-images.sh <that commit>`: before then, the pinned ms-broker image ignores `BLUEPRINT_ASSERTION_FILE` and would still use IMDS, which is closed on EKS. On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
 
 ## Model access without a key (Anthropic WIF)
 
-In the Claude Console, under Workload identity:
+In the Claude Console, under Workload identity (Connect workload, Custom OIDC):
 
-1. **Issuer:** the cluster's service-account issuer, `https://kubernetes.default.svc.cluster.local`,
-   with its JWKS pasted inline (`kubectl get --raw /openid/v1/jwks`). Inline keys mean the
-   issuer needn't be public.
+1. **Issuer:** `https://oidc.lab.anvilruntime.com`, JWKS type `discovery`. SPIRE's OIDC discovery
+   provider serves the keys publicly at `https://oidc.lab.anvilruntime.com/keys`, so nothing is
+   pasted inline and SPIRE's key rotation needs no follow-up. (Use "Verify issuer" to check it.)
 2. **Service account** for the cluster, with access to the workspace it should bill.
-3. **Rule:** subject `system:serviceaccount:agentgateway-system:anthropic-wif`, audience
-   `https://api.anthropic.com`, targeting that service account.
+3. **Rule:** subject `spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif`
+   (exact, no `*`), audience `https://api.anthropic.com`, targeting that service account. Token
+   lifetime (`token_lifetime_seconds`, a field of the rule in the wizard's last step; 60 to 86400,
+   API default 3600): 600 seconds is right. The refresher renews at 2/3 of the `expires_in`
+   Anthropic returns, about every 400s, and SPIRE's JWT-SVIDs live 1h with spiffe-helper
+   rewriting the file every ~30 minutes, so the JWT always has 30 minutes or more left;
+   Anthropic caps a token at 2x that remaining life, which never comes near 600s.
+
+The refresher's identity is the SPIRE entry for namespace `agentgateway-system`, service account
+`anthropic-wif`; the JWT-SVID reaches it from the spiffe-helper sidecar in the same pod. It
+re-presents the same JWT-SVID for several exchanges, which Anthropic allows while the token has no
+`jti` (SPIRE adds none by default). Anthropic's failures are an opaque 401, so after the first
+exchange (watch `kubectl -n agentgateway-system logs deploy/anthropic-wif -c refresher`) open the
+Console's *Workload identity* page, *Authentication history* tab, and confirm the attempts show as
+allowed against the rule. Details in the head of `anthropic-wif.yaml`.
 
 Put the organization, rule, service account and workspace IDs in `lab/out/anthropic-wif.env`
 (git-ignored; they aren't secrets, but they identify your Anthropic account) and load them before
@@ -59,8 +73,8 @@ kubectl -n agentgateway-system create configmap anthropic-wif \
   --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-If the exchange fails, the Console's *Authentication events* tab says why (a subject typo shows
-up as `match_subject_prefix`).
+If the exchange fails, the Console's *Authentication history* tab says why (a subject typo shows
+up as `match_subject_prefix`; a re-presented token as `jti_reused`).
 
 ## People: Entra sign-in, one person's sessions each
 
@@ -71,7 +85,7 @@ agentgateway checks its signature, issuer and audience, and requires the `Botabo
 `oid` claim and records it as each session's owner, so other people's sessions look absent.
 
 kagent doesn't check the token itself in that mode, so the controller accepts connections only
-from the gateway, whoami-mcp, Agent Substrate and the node's probe (a NetworkPolicy). The kagent
+from the gateway, whoami-mcp, and Agent Substrate (a NetworkPolicy; the kubelet's probe needs no rule on EKS: the VPC CNI always admits it). The kagent
 web UI can't reach the controller: it would forward unchecked requests, so it needs its own
 sign-in first (it is on the tailnet for admins only, see the Tailscale operator section).
 
@@ -81,7 +95,7 @@ application. Apply with the IDs from `lab/out/lab.json`:
 
 ```sh
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=<node IP>/32 \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
 helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \
@@ -262,21 +276,9 @@ kubectl -n kagent logs -f deploy/whoami-mcp
 The same pattern carries to real tools: put an in-cluster GitHub MCP server behind agentgateway,
 and "open a pull request" is the gated action.
 
-## The lab registry
+## Images: ECR
 
-Substrate's `atelet` pulls runtime images itself, by digest, so images we build (like
-`lab/harness/`) go to a registry on the kind network rather than `kind load`:
+Substrate's `atelet` pulls runtime images itself, by digest, from the account's ECR registry
+(through the VPC's `ecr.api` and `ecr.dkr` endpoints, with its Pod Identity role). CI pushes the
+images; `lab/cluster/pin-images.sh` rewrites every reference to `<registry>/botabot/<name>@sha256:<digest>`.
 
-```sh
-docker run -d --restart=always --name kind-registry --network kind --ip 172.18.0.250 \
-  -v kind-registry:/var/lib/registry -p 127.0.0.1:5001:5000 registry:2
-docker build -t localhost:5001/botabot/claude-locked:0.1 lab/harness
-docker push localhost:5001/botabot/claude-locked:0.1
-docker build -t localhost:5001/botabot/claude-noshell:0.3 lab/harness-noshell
-docker push localhost:5001/botabot/claude-noshell:0.3
-docker build -t localhost:5001/botabot/claude-assistant:0.2 lab/harness-assistant
-docker push localhost:5001/botabot/claude-assistant:0.2
-```
-
-Refer to images as `172.18.0.250:5000/<name>@sha256:<digest>`. A private-range address makes
-atelet use plain HTTP; a hostname makes it try HTTPS, and the pull fails.

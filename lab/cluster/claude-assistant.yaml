@@ -10,9 +10,8 @@
 # image's managed settings, the tools a live assistant session offered the model, and the image
 # atelet ran for it (lab/isolation.sh). Same Substrate placement and snapshots as `claude-default`.
 #
-# Image: built on the VM and pushed to the lab registry on the kind network (see claude-noshell.yaml):
-#   docker build -t localhost:5001/botabot/claude-assistant:0.3 lab/harness-assistant
-#   docker push localhost:5001/botabot/claude-assistant:0.3   # prints the digest to use below
+# Image: from ECR, built by CI (.github/workflows/lab-images.yml) and pinned with
+# lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -21,7 +20,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-assistant@sha256:b0421db04cea108e9355a14f0b611ff8ba19afd70a56df93f3b84173b4f6a677
+    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-assistant@sha256:c4e8e2a1b9405cb2c13c11989d0500dbc6214ce774018e219cff6b82565b74c0
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

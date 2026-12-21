@@ -8,8 +8,7 @@
 # already remove WebSearch, and this is the layer under it. agentgateway fails closed: if
 # llm-guard is down, or a body is too big to check, the request is refused.
 #
-# Source: lab/llm-guard/. Image built on the VM and loaded into kind (an ordinary pod, so
-# `kind load` works):  docker build -t botabot/llm-guard:0.5 lab/llm-guard && kind load docker-image --name botabot-lab botabot/llm-guard:0.5
+# Source: lab/llm-guard/. Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -37,8 +36,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: guard
-          image: botabot/llm-guard:0.5
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/llm-guard@sha256:c3b89f44e06a5abcc36270fa14ba65b83eb79213ef857d0f4c00693ebf999f58
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:

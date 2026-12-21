@@ -1,13 +1,39 @@
 # Model access with no API key: Anthropic Workload Identity Federation (WIF).
 #
-# The refresher's service account gets a Kubernetes token with audience https://api.anthropic.com,
-# swaps it at https://api.anthropic.com/v1/oauth/token for a short-lived Anthropic token
-# (sk-ant-oat01-...), and keeps it in the `anthropic-wif-token` Secret. agentgateway reads that
-# Secret for its Anthropic backend; kagent's model config points at agentgateway and holds no key.
+# The refresher's credential is a SPIRE JWT-SVID,
+# spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif, audience
+# https://api.anthropic.com, issuer https://oidc.lab.anvilruntime.com. A spiffe-helper sidecar
+# (the pattern of ms-broker in mail.yaml) fetches it from the SPIFFE CSI driver's agent socket and
+# keeps /run/spire/jwt/token fresh; the refresher swaps it at https://api.anthropic.com/v1/oauth/token
+# for a short-lived Anthropic token (sk-ant-oat01-...) and keeps that in the `anthropic-wif-token`
+# Secret. agentgateway reads that Secret for its Anthropic backend; kagent's model config points at
+# agentgateway and holds no key.
 #
-# Before applying, register this cluster in the Claude Console (issuer + inline JWKS, a service
-# account, and a federation rule matching
-#   subject  system:serviceaccount:agentgateway-system:anthropic-wif
+# Timing (anvil-lab: SPIRE's JWT-SVID TTL is 1h, T = 3600s; the ClusterSPIFFEID sets no jwtTTL).
+# spiffe-helper v0.12.4 rewrites the file at half the SVID's remaining life, about every 30
+# minutes, so the file always has 30 to 60 minutes left. Anthropic caps the token it mints at
+# min(the rule's token_lifetime_seconds, 2 x the JWT's remaining life, >= 3600s here); with the
+# Console rule at 600s the rule decides, the cap never bites. The refresher exchanges the CURRENT
+# file when due, 2/3 of expires_in after the last exchange (about every 400s), so one JWT-SVID is
+# exchanged several times. That is fine while the SVID has no `jti`: Anthropic treats only an
+# identity token that carries a `jti` as single-use (docs: "Single use" under WIF reference, JWT
+# verification), and SPIRE 1.16 adds none unless the registration entry sets jwtSVIDIncludeJTI
+# (default off). Do not turn that on for this entry without changing this loop.
+#
+# Failures: Anthropic answers every denial with the same opaque 401 "Authentication failed"; a
+# replayed jti shows only as `jti_reused` in the Console's authentication history, never in the
+# response. So the loop cannot tell a replay from a bad rule: on any 401 it logs, notes if the
+# same JWT was already exchanged, backs off 60s, and re-reads the file every pass, so it takes a
+# new SVID the moment spiffe-helper writes one. Transport errors, 5xx and 429 retry the same JWT
+# after 30s (60s for 429); a missing expires_in is an error, not a guess. If the Secret write
+# fails the new token is kept and the write retried every 15s. It logs once on entering each
+# waiting state (token file missing or empty; Anthropic token expired) and never logs a JWT or
+# token. /tmp/alive is touched on every pass; the livenessProbe restarts a stuck loop.
+#
+# Before applying, register this cluster in the Claude Console (lab/cluster/README.md, "Model
+# access without a key": issuer https://oidc.lab.anvilruntime.com, a service account, and a
+# federation rule matching
+#   subject  spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif
 #   audience https://api.anthropic.com)
 # Its IDs go in the `anthropic-wif` ConfigMap, created from a file kept out of git
 # (lab/out/anthropic-wif.env, see lab/cluster/README.md):
@@ -48,6 +74,30 @@ subjects:
     name: anthropic-wif
     namespace: agentgateway-system
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spiffe-helper
+  namespace: agentgateway-system
+data:
+  helper.conf: |
+    agent_address = "/run/spire/agent-sockets/spire-agent.sock"
+    # Only the JWT-SVID: no svid_file_name, so no X.509 files. cert_dir is where JWT files go.
+    cert_dir = "/run/spire/jwt"
+    daemon_mode = true
+    health_checks {
+      listener_enabled = true
+      bind_port        = 8085
+      readiness_path   = "/ready"
+      liveness_path    = "/live"
+    }
+    jwt_svids = [
+      {
+        jwt_audience = "https://api.anthropic.com"
+        jwt_svid_file_name = "token"
+      }
+    ]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -64,20 +114,95 @@ spec:
     spec:
       serviceAccountName: anthropic-wif
       automountServiceAccountToken: true   # for writing the Secret
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # A native sidecar, as in mail.yaml (see there for the notes): the startupProbe holds the
+        # refresher back until the JWT-SVID file exists. ghcr.io/spiffe/spiffe-helper v0.12.4,
+        # multi-arch index digest.
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          args: ["-config", "/etc/spiffe-helper/helper.conf"]
+          restartPolicy: Always
+          startupProbe:
+            httpGet: {path: /ready, port: 8085}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /live, port: 8085}
+            periodSeconds: 20
+          # No runAsUser here, on purpose: the JWT file is 0600 and the refresher can read it only
+          # because both containers share the pod-level uid 65532.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: spiffe-helper-config, mountPath: /etc/spiffe-helper, readOnly: true}
+            - {name: spire-agent-socket, mountPath: /run/spire/agent-sockets, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt}
       containers:
         - name: refresher
-          image: alpine/k8s:1.37.3
+          # alpine/k8s 1.37.3 by digest: crane digest docker.io/alpine/k8s:1.37.3
+          image: alpine/k8s:1.37.3@sha256:13dc944ef9f90986517337e9145e0f25457a825ff2b5c285e06252542326e5aa
           envFrom:
             - configMapRef: {name: anthropic-wif}
           env:
-            - {name: ANTHROPIC_IDENTITY_TOKEN_FILE, value: /var/run/secrets/anthropic.com/token}
+            - {name: ANTHROPIC_IDENTITY_TOKEN_FILE, value: /run/spire/jwt/token}
+            - {name: HOME, value: /tmp}   # kubectl's cache; uid 65532 has no home
           command: ["/bin/bash", "-c"]
           args:
             - |
               set -uo pipefail
+              log() { echo "$(date -u +%FT%TZ) $*"; }
+              nap() { sleep "$1"; touch /tmp/alive; }
+              touch /tmp/alive
+              due=0          # epoch: next exchange wanted
+              expiry=0       # epoch: when the Anthropic token in the Secret expires
+              pending=""     # a token minted but not yet in the Secret
+              pending_due=0
+              pending_ttl=0
+              ok_hash=""     # sha256 of the JWT last exchanged successfully
+              warned_file=0; warned_exp=0
               while true; do
+                touch /tmp/alive
+                now=$(date +%s)
+                if (( expiry > 0 && now > expiry && warned_exp == 0 )); then
+                  log "Anthropic token expired at $(date -u -d @"$expiry" +%FT%TZ); model calls fail until an exchange succeeds"
+                  warned_exp=1
+                fi
+                # A minted token whose Secret write failed: retry the write, nothing else.
+                if [[ -n $pending ]]; then
+                  if err=$(kubectl --request-timeout=20s create secret generic anthropic-wif-token \
+                      --from-literal=Authorization="$pending" --dry-run=client -o yaml \
+                      | kubectl --request-timeout=20s apply -f - 2>&1 >/dev/null); then
+                    pending=""; due=$pending_due; warned_exp=0
+                    log "refreshed Anthropic token, valid ${pending_ttl}s"
+                  else
+                    log "writing Secret anthropic-wif-token failed, retrying in 15s: $(sed 's/sk-ant[^ "]*/***/g' <<<"$err" | head -c 300)"
+                    nap 15
+                  fi
+                  continue
+                fi
+                if (( now < due )); then nap 5; continue; fi
+                jwt=""
+                [[ -r $ANTHROPIC_IDENTITY_TOKEN_FILE ]] && jwt=$(cat "$ANTHROPIC_IDENTITY_TOKEN_FILE")
+                if [[ -z $jwt ]]; then
+                  if (( warned_file == 0 )); then
+                    log "identity token file missing/empty at $ANTHROPIC_IDENTITY_TOKEN_FILE; waiting for spiffe-helper"
+                    warned_file=1
+                  fi
+                  nap 5; continue
+                fi
+                warned_file=0
+                cur=$(sha256sum <<<"$jwt" | cut -d' ' -f1)
                 body=$(jq -n \
-                  --arg a "$(cat "$ANTHROPIC_IDENTITY_TOKEN_FILE")" \
+                  --arg a "$jwt" \
                   --arg r "$ANTHROPIC_FEDERATION_RULE_ID" \
                   --arg o "$ANTHROPIC_ORGANIZATION_ID" \
                   --arg s "${ANTHROPIC_SERVICE_ACCOUNT_ID:-}" \
@@ -86,32 +211,61 @@ spec:
                     federation_rule_id: $r, organization_id: $o}
                    + (if $s != "" then {service_account_id: $s} else {} end)
                    + (if $w != "" then {workspace_id: $w} else {} end)')
-                resp=$(curl -sS -X POST https://api.anthropic.com/v1/oauth/token \
-                  -H 'content-type: application/json' -d "$body")
-                token=$(jq -r '.access_token // empty' <<<"$resp")
-                if [[ -z $token ]]; then
-                  echo "exchange failed: $(jq -c '.error // .' <<<"$resp")"
-                  sleep 30; continue
+                out=$(curl -sS --connect-timeout 10 --max-time 30 -w '\n%{http_code}' \
+                  -X POST https://api.anthropic.com/v1/oauth/token \
+                  -H 'content-type: application/json' -d "$body" 2>&1)
+                rc=$?
+                code=${out##*$'\n'}; resp=${out%$'\n'*}
+                if (( rc != 0 )); then
+                  log "exchange failed: transport error (curl exit $rc); retrying in 30s"
+                  nap 30; continue
                 fi
-                ttl=$(jq -r '.expires_in // 3600' <<<"$resp")
-                kubectl create secret generic anthropic-wif-token \
-                  --from-literal=Authorization="$token" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-                echo "$(date -u +%FT%TZ) refreshed Anthropic token, valid ${ttl}s"
-                # Renew at two-thirds of its lifetime.
-                sleep $(( ttl * 2 / 3 ))
+                if [[ $code != 200 ]]; then
+                  etype=$(jq -r '(.error.type // .error // empty) | strings' <<<"$resp" 2>/dev/null | head -c 80)
+                  case $code in
+                    401) hint=""
+                         [[ $cur == "$ok_hash" ]] && hint=" (this JWT-SVID was already exchanged: if its issuer's jti check is on, the Console history shows jti_reused; a new one is picked up when spiffe-helper writes it)"
+                         log "exchange failed: HTTP 401 ${etype:-?}$hint; check the Console's authentication history; retrying in 60s"
+                         nap 60 ;;
+                    429) log "exchange failed: HTTP 429 ${etype:-?}; retrying in 60s"; nap 60 ;;
+                    *)   log "exchange failed: HTTP $code ${etype:-?}; retrying in 30s"; nap 30 ;;
+                  esac
+                  continue
+                fi
+                token=$(jq -r '.access_token // empty' <<<"$resp")
+                ttl=$(jq -r '.expires_in // empty' <<<"$resp")
+                if [[ -z $token || ! $ttl =~ ^[0-9]+$ || $ttl -lt 60 ]]; then
+                  log "exchange failed: HTTP 200 without a usable access_token/expires_in; retrying in 30s"
+                  nap 30; continue
+                fi
+                ok_hash=$cur
+                now=$(date +%s)
+                expiry=$(( now + ttl ))
+                # Due again at two-thirds of its lifetime.
+                pending=$token; pending_due=$(( now + ttl * 2 / 3 )); pending_ttl=$ttl
               done
+          # The loop touches /tmp/alive at least every ~110s; older than 3 minutes means it is stuck.
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -n \"$(find /tmp/alive -mmin -3 2>/dev/null)\""]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
           volumeMounts:
-            - {name: anthropic-token, mountPath: /var/run/secrets/anthropic.com, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 128Mi}
       volumes:
-        - name: anthropic-token
-          projected:
-            sources:
-              - serviceAccountToken:
-                  audience: https://api.anthropic.com
-                  # Anthropic accepts each token (jti) once. A 10-minute token is rotated by the
-                  # kubelet every ~8 minutes, well inside the ~40 minutes between exchanges.
-                  expirationSeconds: 600
-                  path: token
+        - name: spire-jwt
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        - name: spire-agent-socket   # a directory holding spire-agent.sock
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        - name: spiffe-helper-config
+          configMap: {name: spiffe-helper}

@@ -278,6 +278,24 @@ resource "msgraph_resource" "blueprint_credential" {
   }
 }
 
+# The same blueprint, trusting ms-broker's SPIRE JWT-SVID on anvil-lab (lab-on-eks). Kept next
+# to the managed identity's credential above until that is retired (Task 9).
+locals {
+  spire_issuer  = "https://oidc.lab.anvilruntime.com"
+  spire_subject = "spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker"
+}
+
+resource "msgraph_resource" "blueprint_credential_spire" {
+  url = "applications/${local.blueprint_id}/federatedIdentityCredentials"
+  body = {
+    name        = "${var.prefix}-broker-spire"
+    description = "ms-broker's SPIRE JWT-SVID on the anvil-lab EKS cluster."
+    issuer      = local.spire_issuer
+    subject     = local.spire_subject
+    audiences   = ["api://AzureADTokenExchange"]
+  }
+}
+
 # ---------------------------------------------------------------------------
 # Outputs, and lab/out/agents.env for the broker (no secrets in it)
 # ---------------------------------------------------------------------------

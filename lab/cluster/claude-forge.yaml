@@ -3,10 +3,8 @@
 # probes and the mail probe stay on claude-locked, so their reach is unchanged. The sandbox reaches
 # Attic only through its EgressPolicy forge-nix-cache (forge.yaml) and holds no cache token.
 #
-# Image: built on the VM from a `git archive` of the repo root and pushed to the lab registry (see
-# claude-locked.yaml):
-#   docker build -f lab/harness-forge/Dockerfile -t localhost:5001/botabot/claude-forge:0.3 .
-#   docker push localhost:5001/botabot/claude-forge:0.3   # prints the digest to use below
+# Image: from ECR, built by CI (.github/workflows/lab-images.yml) and pinned with
+# lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -15,7 +13,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-forge@sha256:887226e50f56c52cd096fe8bf5811514efdba1d68c4135894b5367404921a939
+    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-forge@sha256:66dc768072354b3a0c8474170a88b47e1f1242d68cb7a69453844d099b0c0cee
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

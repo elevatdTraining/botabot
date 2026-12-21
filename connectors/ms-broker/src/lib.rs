@@ -33,7 +33,7 @@ use anyhow::{Context, bail};
 use connector_core::Secret;
 use serde::Deserialize;
 
-pub use agentid::{AgentIds, BlueprintCredential, ImdsCredential, StaticCredential};
+pub use agentid::{AgentIds, BlueprintCredential, Credential, FileCredential, ImdsCredential, StaticCredential};
 pub use authz::authz_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
@@ -110,7 +110,12 @@ pub struct Config {
     pub agent_ids: AgentIds,
     /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the credential of the
     /// blueprint and of the link app.
+    /// Ignored when `BLUEPRINT_ASSERTION_FILE` is set (and not required then).
     pub uami_client_id: String,
+    /// `BLUEPRINT_ASSERTION_FILE`: a file holding the SPIRE JWT-SVID (kept fresh by spiffe-helper)
+    /// to present as the blueprint's and the link app's client assertion, instead of the managed
+    /// identity's token.
+    pub assertion_file: Option<std::path::PathBuf>,
     /// `IMDS_URL`, default [`DEFAULT_IMDS_URL`].
     pub imds_url: String,
     /// `PERSON_CLIENTS`: the apps a person's own Botabot sign-in comes from (the desktop app, and
@@ -179,7 +184,7 @@ impl Config {
 
     /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
-    /// `UAMI_CLIENT_ID`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
+    /// `UAMI_CLIENT_ID` (not with `BLUEPRINT_ASSERTION_FILE`), `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
     /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]),
     /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
@@ -220,6 +225,7 @@ impl Config {
             }
             Ok(v)
         };
+        let assertion_file = optional("BLUEPRINT_ASSERTION_FILE").map(std::path::PathBuf::from);
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,
@@ -257,7 +263,12 @@ impl Config {
                 list
             },
             agent_ids,
-            uami_client_id: var("UAMI_CLIENT_ID")?,
+            uami_client_id: if assertion_file.is_some() {
+                optional("UAMI_CLIENT_ID").unwrap_or_default()
+            } else {
+                var("UAMI_CLIENT_ID")?
+            },
+            assertion_file,
             imds_url: url_setting("IMDS_URL", DEFAULT_IMDS_URL)?,
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
         })
@@ -324,8 +335,11 @@ impl<S: LinkStore> Broker<S> {
         if !matches!(url.scheme(), "https" | "http") {
             bail!("TOKEN_BASE_URL must be http(s)");
         }
-        if config.agent_ids.blueprint.is_empty() || config.uami_client_id.is_empty() || config.link_app_id.is_empty() {
-            bail!("BLUEPRINT_APP_ID, UAMI_CLIENT_ID and LINK_APP_ID are required");
+        if config.agent_ids.blueprint.is_empty() || config.link_app_id.is_empty() {
+            bail!("BLUEPRINT_APP_ID and LINK_APP_ID are required");
+        }
+        if config.assertion_file.is_none() && config.uami_client_id.is_empty() {
+            bail!("UAMI_CLIENT_ID or BLUEPRINT_ASSERTION_FILE is required");
         }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -339,10 +353,11 @@ impl<S: LinkStore> Broker<S> {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()?;
-        let agents = agentid::Agents::new(
-            config.agent_ids.clone(),
-            ImdsCredential::new(&config.imds_url, &config.uami_client_id),
-        );
+        let credential = match &config.assertion_file {
+            Some(path) => Credential::File(FileCredential::new(path)),
+            None => Credential::Imds(ImdsCredential::new(&config.imds_url, &config.uami_client_id)),
+        };
+        let agents = agentid::Agents::new(config.agent_ids.clone(), credential);
         Ok(Arc::new(Broker {
             config,
             identity,

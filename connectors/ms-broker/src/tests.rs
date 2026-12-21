@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
-use crate::agentid::{AgentIds, BlueprintCredential as _, ImdsCredential, StaticCredential};
+use crate::agentid::{AgentIds, BlueprintCredential as _, FileCredential, ImdsCredential, StaticCredential};
 use crate::identity::Identity;
 use crate::store::{Link, LinkStore, MemoryStore};
 use crate::testutil::{self, BLUEPRINT, CALLBACK, FakeEntra, FakeSession, ISSUER, LINK_APP, creator_id, jwt};
@@ -81,6 +81,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         server_scope: SERVER_SCOPE.into(),
         agent_ids: agent_ids(),
         uami_client_id: testutil::UAMI.into(),
+        assertion_file: None,
         imds_url: entra_url.into(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
         kagent_gateway_url: "http://127.0.0.1:9".into(),
@@ -2485,4 +2486,81 @@ async fn hung_count_writes_never_delay_decisions() {
         within(call(link_router(b.clone()), "GET", "/link/taint/summary?context=session-assist", Some(&token))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(b.taints.counts_in_flight() > 0, "the hung writes were started");
+}
+
+// --- FileCredential ----------------------------------------------------------------------------
+
+fn scratch_file(name: &str) -> std::path::PathBuf {
+    // Under the target dir's temp area, one per test, removed when the OS cleans temp.
+    let dir = std::env::temp_dir().join(format!("ms-broker-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("token")
+}
+
+#[tokio::test]
+async fn file_credential_reads_each_time() {
+    let path = scratch_file("each");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, "a\n").unwrap();
+    assert_eq!(cred.assertion().await.unwrap().expose_secret(), "a");
+    std::fs::write(&path, "b").unwrap();
+    assert_eq!(cred.assertion().await.unwrap().expose_secret(), "b");
+}
+
+#[tokio::test]
+async fn missing_file_is_an_error() {
+    let path = scratch_file("missing");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, "a").unwrap();
+    cred.assertion().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let e = cred.assertion().await.unwrap_err();
+    assert!(matches!(e, TokenError::Unreachable(_)), "{e:?}: never a cached value");
+    assert!(format!("{e:?}").contains(path.to_str().unwrap()), "{e:?}");
+}
+
+#[tokio::test]
+async fn empty_file_is_an_error() {
+    let path = scratch_file("empty");
+    let cred = FileCredential::new(&path);
+    std::fs::write(&path, " \n").unwrap();
+    let e = cred.assertion().await.unwrap_err();
+    let msg = format!("{e:?}");
+    assert!(msg.contains("empty") && msg.contains(path.to_str().unwrap()), "{msg}");
+}
+
+#[test]
+fn assertion_file_replaces_uami_setting() {
+    let c = Config::from_lookup(env(&[
+        ("UAMI_CLIENT_ID", None),
+        ("BLUEPRINT_ASSERTION_FILE", Some("/run/spire/jwt/token")),
+    ]))
+    .unwrap();
+    assert_eq!(c.assertion_file.as_deref(), Some(std::path::Path::new("/run/spire/jwt/token")));
+    assert!(Config::from_lookup(env(&[("UAMI_CLIENT_ID", None)])).is_err());
+}
+
+/// With `assertion_file` set the broker presents the file's contents, and never asks IMDS.
+#[tokio::test]
+async fn broker_with_assertion_file_presents_it_as_client_assertion() {
+    let lab = lab().await;
+    let path = scratch_file("broker");
+    std::fs::write(&path, "spire-jwt-svid\n").unwrap();
+    let mut cfg = lab.broker.config().clone();
+    cfg.assertion_file = Some(path.clone());
+    cfg.uami_client_id = String::new();
+    let b = Broker::new(
+        cfg,
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        MemoryStore::default(),
+    )
+    .unwrap();
+    // The fake doesn't know this assertion, so T1 is refused; what matters is what was sent.
+    let _ = b.agent_token("kagent/mail", &person("oid-sam"), Purpose::Mail).await;
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    let t1 = reqs.iter().find(|r| r.get("grant_type").map(String::as_str) == Some("client_credentials")).unwrap();
+    assert_eq!(t1.get("client_assertion").map(String::as_str), Some("spire-jwt-svid"));
+    assert!(lab.entra.imds.lock().unwrap().is_empty(), "IMDS was used");
 }

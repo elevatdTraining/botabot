@@ -10,8 +10,7 @@
 # The key (lab/out/polygon.env holds it bare) is loaded from the VM, never committed:
 #   kubectl -n polygon create secret generic polygon-api-key --from-file=api-key=lab/out/polygon.env
 #
-# Image built on the VM and loaded into kind (an ordinary pod, so `kind load` works):
-#   docker build -f connectors/polygon/Dockerfile -t botabot/polygon-mcp:0.3 . && kind load docker-image --name botabot-lab botabot/polygon-mcp:0.3
+# Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -39,8 +38,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: polygon-mcp
-          image: botabot/polygon-mcp:0.3
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/polygon-mcp@sha256:cc816c2587a8c2704043cb0b7e3f222ad290031ab03ab0f743f71f3b5d486501
           ports:
             - {name: http, containerPort: 8080}
           env:

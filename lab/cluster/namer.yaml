@@ -29,10 +29,11 @@
 # the whole meter namespace) plus, for namer's pods only, the llm gateway :8080 and meter :9102
 # (namer-egress below). No internet, no IMDS.
 #
-# Rendered with the cluster's ServiceAccount signing keys (public keys; the issuer's JWKS needs
-# authentication to fetch, so the gateway gets them inline). Apply over ssh on the VM:
-#   SA_JWKS=$(kubectl get --raw /openid/v1/jwks) envsubst '$SA_JWKS' < lab/cluster/namer.yaml | kubectl apply -f -
-# and again if the cluster's signing key ever changes (kind keeps it for the cluster's life).
+# Rendered with the cluster's ServiceAccount issuer from lab/out/eks.json (lab/cluster/eks-values.sh).
+# EKS publishes the issuer's keys without authentication, so the gateway fetches them itself and
+# follows rotation:
+#   SA_ISSUER=$(jq -r .sa_issuer lab/out/eks.json) SA_JWKS_URI=$(jq -r .sa_jwks_uri lab/out/eks.json) \
+#     envsubst '$SA_ISSUER $SA_JWKS_URI' < lab/cluster/namer.yaml | kubectl apply -f -
 #
 # --- The workload (namespace meter) ---
 apiVersion: v1
@@ -64,8 +65,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: namer
-          image: botabot/namer:0.1.1
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/namer@sha256:e1abbcb0718a9033cd67727cd5675eafa8bc4e2c76efbf3247c5654cb41fbf7e
           ports:
             - {name: http, containerPort: 8080}
           env:
@@ -206,10 +206,11 @@ spec:
     jwtAuthentication:
       mode: Strict
       providers:
-        - issuer: https://kubernetes.default.svc.cluster.local
+        - issuer: ${SA_ISSUER}
           audiences: [llm-namer]
           jwks:
-            inline: '${SA_JWKS}'
+            remote:
+              url: ${SA_JWKS_URI}
     authorization:
       action: Allow
       policy:

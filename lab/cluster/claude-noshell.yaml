@@ -14,13 +14,8 @@
 # the person (AskUserQuestion is denied). A cancelled turn isn't stopped mid-tool by kagent's hook
 # either; the mail tools are read-only and short.
 #
-# Image: kagent wants a digest, and Substrate's atelet pulls from a registry itself (a `kind load`ed
-# image isn't seen), so it's built on the VM and pushed to the lab registry on the kind network
-# (`kind-registry`, a registry:2 container at the fixed address 172.18.0.250; see
-# lab/cluster/README.md). A private-range address makes atelet pull over plain HTTP; a name like
-# kind-registry:5000 makes it try HTTPS and fail:
-#   docker build -t localhost:5001/botabot/claude-noshell:0.3 lab/harness-noshell
-#   docker push localhost:5001/botabot/claude-noshell:0.3   # prints the digest to use below
+# Image: kagent wants a digest. It comes from ECR, built by CI (.github/workflows/lab-images.yml)
+# and pinned with lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata:
@@ -29,7 +24,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 172.18.0.250:5000/botabot/claude-noshell@sha256:2a2b9d9fd103fa962c7a510d7cc6e31aef7425835a770124c1ba260466b0c152
+    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-noshell@sha256:d9349bfcdc41b0b99ea5d537e88ec4b782a7e1f978f3b94a0ea7529b864f79eb
   substrate:
     snapshotPolicy:
       location: s3://ate-snapshots/kagent/

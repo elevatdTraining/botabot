@@ -10,8 +10,9 @@
 # it at the authorize endpoint: AADSTS82018 "Response types other than none are not allowed for
 # agent blueprints and agent Identities" (lab/agentid-link-check.sh, 2026-12-14).
 #
-# Credential: no secret. Like the blueprint, it trusts the lab VM's managed identity, so the
-# broker redeems codes and refreshes with client_assertion = its IMDS token.
+# Credential: no secret. Like the blueprint, it trusts the broker's identity (the lab VM's managed
+# identity, and ms-broker's SPIRE JWT-SVID on anvil-lab), so the broker redeems codes and
+# refreshes with client_assertion = that token.
 #
 # Consent: admin-consented with AllPrincipals delegated grants (to the blueprint's access_as_user,
 # and to Graph's openid + offline_access), not preAuthorizedApplications on the blueprint.
@@ -64,6 +65,15 @@ resource "azuread_application_federated_identity_credential" "link" {
   description    = "The lab VM's managed identity (ms-broker gets its token from IMDS)."
   issuer         = "https://login.microsoftonline.com/${local.tenant_id}/v2.0"
   subject        = azurerm_user_assigned_identity.broker.principal_id
+  audiences      = ["api://AzureADTokenExchange"]
+}
+
+resource "azuread_application_federated_identity_credential" "link_spire" {
+  application_id = azuread_application.link.id
+  display_name   = "${var.prefix}-broker-spire"
+  description    = "ms-broker's SPIRE JWT-SVID on the anvil-lab EKS cluster."
+  issuer         = local.spire_issuer
+  subject        = local.spire_subject
   audiences      = ["api://AzureADTokenExchange"]
 }
 

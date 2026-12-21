@@ -25,9 +25,7 @@
 #   out: DNS and the kagent gateway :8083 only (egress.py NARROW["meter"]): no internet, no
 #        kagent controller, no IMDS.
 #
-# Images, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/meter/Dockerfile -t botabot/meter:0.1.4 . && kind load docker-image --name botabot-lab botabot/meter:0.1.4
-#   docker build -f connectors/meter/Dockerfile --target namer -t botabot/namer:0.1.1 . && kind load docker-image --name botabot-lab botabot/namer:0.1.1
+# Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/meter.yaml (over ssh), after
 # egress.yaml (the namespace's default-deny) and before delegate.yaml (its METER_* env).
@@ -127,8 +125,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: meter
-          image: botabot/meter:0.1.4
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/meter@sha256:ea861d656ec3914c4ee1e19203a471936d5ed63e69aec34822e8b08f3a7215e4
           ports:
             - {name: public, containerPort: 8080}
             - {name: ingest, containerPort: 9101}

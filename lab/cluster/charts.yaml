@@ -19,8 +19,7 @@
 # sends nothing outside the cluster, so it is not an outbound tool: after mail it is never held
 # for the person's confirmation (it is not in the broker's GATED_TOOLS).
 #
-# Image built on the VM from `git archive HEAD` and loaded into kind (an ordinary pod):
-#   docker build -f connectors/charts/Dockerfile -t botabot/charts-mcp:0.2.0 . && kind load docker-image --name botabot-lab botabot/charts-mcp:0.2.0
+# Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -49,8 +48,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: charts-mcp
-          image: botabot/charts-mcp:0.2.0
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/charts-mcp@sha256:156045bb71aacb7e29bf778d094772c6c5779655d5a19acfee7c4270f908868c
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:

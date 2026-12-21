@@ -208,8 +208,7 @@ spec:
       automountServiceAccountToken: false   # its only credential is the caller's token
       containers:
         - name: server
-          image: botabot/whoami-mcp:0.2   # python:3.13-alpine + grpcurl, loaded into kind
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/whoami-mcp@sha256:90b496beb0e4ee9ab070c8663801629a4c2f28804977d25eddacac60ab94487a   # python:3.13-alpine + grpcurl; from ECR (lab-images.yml)
           command: ["python", "-u", "/app/server.py"]
           ports: [{containerPort: 8080}]
           volumeMounts: [{name: app, mountPath: /app}]
