@@ -5,6 +5,7 @@
 //! receives normalized [`SessionEvent`]s. The UI never knows which transport
 //! is underneath.
 
+pub mod events;
 pub mod hitl;
 pub mod kagent;
 pub mod schedules;
