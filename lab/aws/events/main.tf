@@ -67,7 +67,10 @@ resource "aws_lambda_function" "receiver" {
   memory_size   = 128
   timeout       = 10
 
-  reserved_concurrent_executions = 10
+  # Wanted: reserved_concurrent_executions = 10, to cap cost under a flood. The anvil account's
+  # Lambda quota is only 10 in total and AWS keeps 10 unreserved, so any reservation fails.
+  # Until the quota is raised, the account-wide limit of 10 caps the receiver anyway.
+  reserved_concurrent_executions = -1
 
   filename         = local.lambda_zip
   source_code_hash = filebase64sha256(local.lambda_zip)
