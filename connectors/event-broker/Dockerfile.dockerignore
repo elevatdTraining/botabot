@@ -1,0 +1,11 @@
+# Allowlist: only what the event-broker build needs. The VM's build context may also hold
+# lab/out/*.env (live credentials), which must never reach the build daemon.
+*
+!Cargo.toml
+!Cargo.lock
+!server/Cargo.toml
+!connectors/core
+!connectors/event-broker
+!connectors/events
+!connectors/*/Cargo.toml
+connectors/*/target
