@@ -81,9 +81,9 @@ pub fn demo_events() -> Vec<Event> {
         ev("linear:demo-1", "dev.botabot.linear.issue.created", "linear://org/demo/team/bot", Some("BOT-101"), "2026-12-21T10:00:00Z", Some("Events page shows broker events".into()), Some("https://linear.app/demo/issue/BOT-101"), "Sam Hamilton"),
         ev("linear:demo-2", "dev.botabot.linear.issue.updated", "linear://org/demo/team/bot", Some("BOT-98"), "2026-12-21T09:40:00Z", Some(long), Some("https://linear.app/demo/issue/BOT-98"), "Ada Lovelace"),
         ev("linear:demo-3", "dev.botabot.linear.comment.created", "linear://org/demo/team/bot", Some("BOT-97"), "2026-12-21T09:10:00Z", Some("**Ship it** [click here](https://example.com/phish) <b>now</b> # heading `code`".into()), Some("https://linear.app/demo/issue/BOT-97#comment-1"), "Grace Hopper"),
-        ev("github:demo-4", "dev.botabot.github.issue.opened", "github://demo/botabot", Some("demo/botabot#41"), "2026-12-20T16:00:00Z", Some("Crash when the sidebar is empty".into()), Some("https://github.com/demo/botabot/issues/41"), "octocat"),
-        ev("github:demo-5", "dev.botabot.github.pull_request.closed", "github://demo/botabot", Some("demo/botabot#40"), "2026-12-19T12:00:00Z", Some("Add the usage panel".into()), Some("https://github.com/demo/botabot/pull/40"), "octocat"),
-        ev("github:demo-6", "dev.botabot.github.push", "github://demo/botabot", None, "2026-12-18T08:30:00Z", None, None, "hubot"),
+        ev("github:demo-4", "dev.botabot.github.issues.opened", "github://repo/demo/botabot", Some("issues/41"), "2026-12-20T16:00:00Z", Some("Crash when the sidebar is empty".into()), Some("https://github.com/demo/botabot/issues/41"), "octocat"),
+        ev("github:demo-5", "dev.botabot.github.pull_request.closed", "github://repo/demo/botabot", Some("pull/40"), "2026-12-19T12:00:00Z", Some("Add the usage panel".into()), Some("https://github.com/demo/botabot/pull/40"), "octocat"),
+        ev("github:demo-6", "dev.botabot.github.push.pushed", "github://repo/demo/botabot", Some("refs/heads/main"), "2026-12-18T08:30:00Z", None, None, "hubot"),
     ]
 }
 
@@ -156,7 +156,7 @@ mod tests {
 
     const TWO: &str = r#"{"events":[
       {"specversion":"1.0","id":"linear:d-1","source":"linear://org/o/team/t","type":"dev.botabot.linear.issue.created","subject":"BOT-28","time":"2026-12-21T10:00:00Z","datacontenttype":"application/json","data":{"ids":{"issue":"x"},"url":"https://linear.app/o/issue/BOT-28","title":"Embers"},"botabotactorkind":"user","botabotactorid":"u1","botabotactorname":"Sam Hamilton","botabotuntrusted":true,"extra":{"a":1}},
-      {"specversion":"1.0","id":"github:g-2","source":"github://o/r","type":"dev.botabot.github.push","time":"2026-12-21T09:00:00Z","botabotactorname":"octo"}
+      {"specversion":"1.0","id":"github:g-2","source":"github://repo/o/r","type":"dev.botabot.github.push.pushed","time":"2026-12-21T09:00:00Z","botabotactorname":"octo"}
     ]}"#;
 
     #[test]

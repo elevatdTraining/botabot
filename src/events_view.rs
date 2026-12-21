@@ -54,6 +54,8 @@ fn source_mark(e: &Event) -> String {
 fn kind_label(ty: &str) -> String {
     let parts: Vec<&str> = ty.split('.').collect();
     let tail = if parts.len() > 3 && parts[..2] == ["dev", "botabot"] { &parts[3..] } else { &parts[..] };
+    // `push.pushed` reads as just "push".
+    let tail = if tail.len() == 2 && tail[0] == "push" && tail[1] == "pushed" { &tail[..1] } else { tail };
     tail.join(" ").replace('_', " ")
 }
 
@@ -283,14 +285,14 @@ mod tests {
     use super::*;
 
     fn ev(ty: &str) -> Event {
-        Event { r#type: ty.into(), source: "github://o/r".into(), ..Default::default() }
+        Event { r#type: ty.into(), source: "github://repo/o/r".into(), ..Default::default() }
     }
 
     #[test]
     fn labels() {
         assert_eq!(kind_label("dev.botabot.linear.issue.created"), "issue created");
         assert_eq!(kind_label("dev.botabot.github.pull_request.closed"), "pull request closed");
-        assert_eq!(kind_label("dev.botabot.github.push"), "push");
+        assert_eq!(kind_label("dev.botabot.github.push.pushed"), "push");
         assert_eq!(source_mark(&ev("dev.botabot.linear.issue.created")), "Linear");
         assert_eq!(source_mark(&ev("weird")), "GitHub");
     }
