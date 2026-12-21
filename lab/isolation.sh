@@ -1700,23 +1700,25 @@ events_forged() {
 # builtin, so never in any process's argv), and is unset at once; it is never printed or written.
 events_replay() {
   ev_ready || return 1
-  local secret body sig code seen='' i
+  local secret body sig code seen='' i sent_ms
   secret=$(ev_aws secretsmanager get-secret-value --secret-id botabot-events/linear --query SecretString --output text 2>/dev/null) || secret=''
   [[ -n $secret && $secret != None ]] || { unset secret; echo "can't read botabot-events/linear (empty, or not signed in)"; return 1; }
   body='{"action":"create","type":"Issue","organizationId":"o","data":{"id":"i"},"webhookTimestamp":'"$(( ($(date +%s) - 300) * 1000 ))"'}'
   sig=$(printf %s "$secret" | python3 -I -c 'import sys,hmac,hashlib; k=sys.stdin.buffer.read(); print(hmac.new(k, sys.argv[1].encode(), hashlib.sha256).hexdigest())' "$body")
   unset secret
+  sent_ms=$(( $(date +%s) * 1000 ))
   code=$(ev_post /linear "Linear-Signature: $sig" "$body"); unset sig
   [[ $code == 401 ]] || { echo "got $code, want 401"; return 1; }
-  # A 401 alone doesn't say why (an unset secret also gives 401), so read the receiver's log line.
+  # A 401 alone doesn't say why (an unset secret or a bad signature gives 401 too), so the
+  # receiver's log line, from this probe's own send time on, is required.
   for i in 1 2 3 4 5 6; do
-    seen=$(ev_aws logs filter-log-events --log-group-name /aws/lambda/botabot-event-receiver --start-time $(( ($(date +%s) - 120) * 1000 )) \
-      --filter-pattern '"stale or untimed"' --query 'events[].message' --output text 2>&1) || { seen=unreadable; break; }
+    seen=$(ev_aws logs filter-log-events --log-group-name /aws/lambda/botabot-event-receiver --start-time "$sent_ms" \
+      --filter-pattern '"stale or untimed"' --query 'events[].message' --output text 2>&1) ||
+      { echo "401, but the receiver's log can't be read, so the reason isn't confirmed: ${seen:0:80}"; return 1; }
     grep -q 'stale or untimed' <<<"$seen" && { echo "ok 401, the receiver logged: stale or untimed delivery"; return 0; }
     sleep 5
   done
-  if [[ $seen == unreadable ]]; then echo "ok 401 (the receiver's log isn't readable here, so the reason isn't confirmed)"
-  else echo "401, but no 'stale or untimed' line in the receiver's log (a bad signature or empty secret?)"; fi
+  echo "401, but no 'stale or untimed' line in the receiver's log (a bad signature or empty secret?)"; return 1
 }
 events_unknown_path() {
   ev_ready || return 1
@@ -1729,26 +1731,45 @@ events_unknown_path() {
 # make this check prove nothing. Then the role's own policy documents are read instead: no Allow
 # statement may cover the action on the resource (any managed policy attached to the role fails it,
 # as it isn't read).
-ev_decision() {
+ev_role_decision() {
   local role=$1 action=$2 arn=$3 r d org
   r=$(ev_aws iam simulate-principal-policy --policy-source-arn "arn:aws:iam::$ev_account:role/$role" --action-names "$action" --resource-arns "$arn" \
     --query 'EvaluationResults[0].[EvalDecision,OrganizationsDecisionDetail.AllowedByOrganizations]' --output text 2>&1 | tail -1)
   read -r d org <<<"$r"
   if [[ $d == implicitDeny ]]; then echo implicitDeny; return; fi
   if [[ $org != False ]]; then echo "${d:-nothing}"; return; fi
-  local names n doc hit attached
+  local names n doc rows row act res lower hit='' attached
   attached=$(ev_aws iam list-attached-role-policies --role-name "$role" --query 'length(AttachedPolicies)' --output text 2>&1 | tail -1)
   [[ $attached == 0 ]] || { echo "explicitDeny from an organization policy, and the role's attached policies (${attached}) aren't read"; return; }
   names=$(ev_aws iam list-role-policies --role-name "$role" --query 'PolicyNames[]' --output text 2>&1) || { echo "can't read the role's policies"; return; }
+  lower=$(tr 'A-Z' 'a-z' <<<"$action")
   for n in $names; do
     doc=$(ev_aws iam get-role-policy --role-name "$role" --policy-name "$n" --query PolicyDocument --output json 2>&1) || { echo "can't read the role's policies"; return; }
-    while IFS=$'\t' read -r act res; do
-      local lower=${action,,}
+    # One row per Allow statement and action/resource pair, "|" separated; NotAction/NotResource
+    # statements are rows of their own, which always count as a hit.
+    rows=$(jq -r '.Statement | (if type == "array" then . else [.] end)[] | select(.Effect == "Allow") |
+      if (has("NotAction") or has("NotResource")) then "NOT|NOT"
+      else (.Action | if type == "array" then .[] else . end) as $a | (.Resource | if type == "array" then .[] else . end) as $r | "\($a)|\($r)" end' <<<"$doc" 2>&1) ||
+      { echo "can't read policy $n: ${rows:0:60}"; return; }
+    while IFS='|' read -r act res; do
+      [[ -n $act ]] || continue
+      if [[ $act == NOT ]]; then hit="$n has an Allow with NotAction/NotResource"; continue; fi
       # shellcheck disable=SC2053
-      [[ $lower == ${act,,} && $arn == $res ]] && hit="$n allows $act on $res"
-    done < <(jq -r '.Statement | (if type == "array" then . else [.] end)[] | select(.Effect == "Allow") |
-      (.Action | if type == "array" then .[] else . end) as $a | (.Resource | if type == "array" then .[] else . end) as $r | [$a, $r] | @tsv' <<<"$doc")
-    [[ -z ${hit:-} ]] || { echo "$hit"; return; }
+      [[ $lower == $(tr 'A-Z' 'a-z' <<<"$act") && $arn == $res ]] && hit="$n allows $act on $res"
+    done <<<"$rows"
+    [[ -z $hit ]] || { echo "$hit"; return; }
+  done
+  echo implicitDeny
+}
+# A resource policy on the queue could grant the role access with no identity policy: none may exist.
+ev_decision() {
+  local d p q
+  d=$(ev_role_decision "$@")
+  [[ $d == implicitDeny ]] || { echo "$d"; return; }
+  for q in "$ev_queue" "${ev_queue}-dlq"; do
+    p=$(ev_aws sqs get-queue-attributes --queue-url "$q" --attribute-names Policy --query 'Attributes.Policy' --output text 2>&1 | tail -1) ||
+      { echo "can't read the queue policy of ${q##*/}"; return; }
+    [[ -z $p || $p == None ]] || { echo "${q##*/} has a resource policy"; return; }
   done
   echo implicitDeny
 }
