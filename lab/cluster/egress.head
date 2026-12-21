@@ -3,8 +3,7 @@
 # Every Botabot namespace (NAMESPACES in egress.py) gets a default-deny egress policy, then:
 #   - in-cluster: an allowlist of destinations, not an address range (pods share the node subnet with
 #     the node, the VPC resolver and the VPC's interface endpoints, so a subnet rule would admit them
-#     all): the pods of Botabot's own namespaces (by namespaceSelector), CoreDNS on port 53, the
-#     Service CIDR minus the ClusterIPs of Services in other namespaces (spire-server and such), and
+#     all): the pods of Botabot's own namespaces (by namespaceSelector), CoreDNS on port 53, and
 #     the Kubernetes API on 443 (the kubernetes Service and the EKS control-plane ENIs), except
 #     `delegate`: delegate-mcp reaches only DNS, the kagent gateway (:8083), ms-broker's taint API
 #     (:8083), the Kubernetes API and meter (:9102). The platform's namespaces (kube-system, spire-*,
@@ -39,6 +38,13 @@
 # are the gateways' backends, not this file (Cilium's toFQDNs could do names). The VPC interface
 # endpoints' addresses are read from the VPC (lab/cluster/eks-values.sh) and change if an endpoint
 # is recreated: rerun it and this script.
+#
+# Service addresses have no rule: the AWS network policy controller adds the ClusterIPs of the
+# Services behind every namespaceSelector peer (so Botabot's Services and kube-dns are reachable,
+# spire-server's is not). VERIFY after applying (Task 6): `kubectl get policyendpoints -n kagent -o yaml`
+# must list Botabot ClusterIPs (kagent-controller, agentgateway) and 172.20.0.10 on port 53. If it
+# doesn't, the controller version differs and the Service-address rules need revisiting: pods would
+# not be able to call Services at all.
 #
 # Not policed here: kube-system, kube-public, kube-node-lease, spire-system, spire-server, spire-mgmt
 # and cert-manager are the platform's. A Botabot namespace added later has no default-deny until it

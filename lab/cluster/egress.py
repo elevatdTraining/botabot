@@ -25,16 +25,16 @@ EKS = json.loads((here / ".." / "out" / "eks.json").read_text())
 # subnet rule would admit all of them, and whatever lands there later):
 #   - the pods of Botabot's namespaces, by namespaceSelector (the policy agent keeps live pod IPs);
 #   - DNS: CoreDNS in kube-system, port 53 only;
-#   - Services by ClusterIP, in case the agent matches before kube-proxy's DNAT: the Service CIDR
-#     minus the ClusterIPs of Services in namespaces that aren't Botabot's (spire-server and the
-#     like). A Service added later in such a namespace is open until eks-values.sh --check
-#     notices and eks.json is refreshed;
+#   - Services need no rule of their own: for every namespaceSelector peer the AWS network policy
+#     controller also admits the ClusterIPs of the (non-headless) Services in the selected
+#     namespaces that match the peer's podSelector, and CoreDNS's. So Service addresses are open
+#     exactly where the pods are, and a Service in spire-server or cert-manager is not. No rule
+#     names the Service CIDR (verify after apply: head comment);
 #   - the Kubernetes API, 443 only: the kubernetes Service and the EKS control plane's ENIs.
 # Nothing else in the node subnet, the node itself included, is reachable.
 API_SERVICE = EKS["api_service_ip"] + "/32" if "api_service_ip" in EKS else None
 API_ENDPOINTS = [ip + "/32" for ip in EKS.get("api_endpoint_ips", [])]
 ENDPOINT_IPS = {svc: [ip + "/32" for ip in ips] for svc, ips in EKS.get("endpoint_ips", {}).items()}
-DENIED_SERVICE_IPS = [x["ip"] + "/32" for x in EKS.get("other_services", [])]
 HTTPS = [{"protocol": "TCP", "port": 443}]
 PUBLIC = {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
           "169.254.0.0/16", "100.64.0.0/10"]}  # private ranges (the VPC), link-local (IMDS, Pod Identity), tailnet
@@ -52,7 +52,6 @@ API = [{"to": [{"ipBlock": {"cidr": API_SERVICE}}] + [{"ipBlock": {"cidr": a}} f
 IN_CLUSTER = [DNS,
               {"to": [{"namespaceSelector": {"matchExpressions": [
                   {"key": "kubernetes.io/metadata.name", "operator": "In", "values": NAMESPACES}]}}]},
-              {"to": [{"ipBlock": {"cidr": EKS.get("service_cidr", "0.0.0.0/32"), "except": DENIED_SERVICE_IPS}}]},
               ] + API
 # Namespaces whose in-cluster reach is narrower than IN_CLUSTER: (namespace, egress rules).
 NARROW = {
@@ -136,63 +135,62 @@ def to_yaml(docs):
 
 def peers(doc):
     for rule in doc["spec"].get("egress", []):
-        for peer in rule.get("to", []):
+        for peer in rule["to"]:
             yield peer
 
 
 def check(docs):
     """Invariants of the isolation boundary. Raises AssertionError."""
     node_nets = [ipaddress.ip_network(c) for c in EKS["node_subnet_cidrs"]]
-    svc_net = ipaddress.ip_network(EKS["service_cidr"])
     platform = set(UNPOLICED)
     pod_identity_ok = {("ate-system", "atelet"), ("ate-system", "ate-api-server")}
+    https = [{"protocol": "TCP", "port": 443}]
+    all_ecr = sum((ENDPOINT_IPS[k] for k in ("ecr.api", "ecr.dkr")), [])
     for d in docs:
         ns, name = d["metadata"]["namespace"], d["metadata"]["name"]
         assert ns in NAMESPACES and ns not in platform, f"policy in a platform namespace: {ns}/{name}"
-        for peer in peers(d):
-            block = peer.get("ipBlock")
-            if block:
-                net = ipaddress.ip_network(block["cidr"])
-                assert not net.overlaps(ipaddress.ip_network("169.254.169.254/32")) or net.prefixlen == 0, \
-                    f"{ns}/{name} names IMDS"
-                assert net.version == 4
-                if net.prefixlen == 0:      # the internet: private ranges and link-local excepted
-                    exc = set(block["except"])
-                    assert {"10.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10"} <= exc, f"{ns}/{name}: PUBLIC lost an except"
-                elif net == svc_net:        # the Service CIDR: spire's, cert-manager's... Services carved out
-                    assert set(DENIED_SERVICE_IPS) <= set(block.get("except", [])), f"{ns}/{name}: Service CIDR without carve-outs"
-                    assert DENIED_SERVICE_IPS or not EKS.get("other_services")
-                elif net.prefixlen == 32 and block["cidr"] == POD_IDENTITY_IP:
-                    sel = d["spec"]["podSelector"].get("matchLabels", {}).get("app")
-                    assert (ns, sel) in pod_identity_ok, f"Pod Identity agent reachable from {ns}/{name}"
-                else:                       # anything else must be one address, never a range
-                    assert net.prefixlen == 32, f"{ns}/{name}: ipBlock range {net}"
-                    assert not any(net.overlaps(n) for n in node_nets) or block["cidr"] in sum(ENDPOINT_IPS.values(), []) + API_ENDPOINTS, \
-                        f"{ns}/{name}: unexpected address in the node subnet: {net}"
-            ns_sel = peer.get("namespaceSelector")
-            if ns_sel:
-                named = set(ns_sel.get("matchLabels", {}).values())
-                for e in ns_sel.get("matchExpressions", []):
-                    assert e["operator"] == "In", f"{ns}/{name}: namespaceSelector {e['operator']} is a denylist"
-                    named |= set(e["values"])
+        for rule in d["spec"].get("egress", []):
+            # A rule without `to` (or with an empty one) allows every destination.
+            assert rule.get("to"), f"{ns}/{name}: egress rule with no destination"
+            for peer in rule["to"]:
+                block = peer.get("ipBlock")
+                if block:
+                    net = ipaddress.ip_network(block["cidr"])
+                    assert net.version == 4
+                    if net.prefixlen == 0:  # the internet: private ranges, link-local and the tailnet excepted
+                        exc = set(block.get("except", []))
+                        want = {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"}
+                        assert want <= exc, f"{ns}/{name}: PUBLIC lost an except {sorted(want - exc)}"
+                        continue
+                    assert net.prefixlen == 32, f"{ns}/{name}: ipBlock range {net} (the Service CIDR and node subnets included)"
+                    assert str(net.network_address) != "169.254.169.254", f"{ns}/{name} names IMDS"
+                    if block["cidr"] == POD_IDENTITY_IP:
+                        sel = d["spec"]["podSelector"].get("matchLabels", {}).get("app")
+                        assert (ns, sel) in pod_identity_ok, f"Pod Identity agent reachable from {ns}/{name}"
+                        assert rule.get("ports") == [{"protocol": "TCP", "port": 80}], f"{ns}/{name}: Pod Identity not port 80 only"
+                    elif block["cidr"] in API_ENDPOINTS + [API_SERVICE] + all_ecr:
+                        assert rule.get("ports") == https, f"{ns}/{name}: {block['cidr']} not port 443 only"
+                    else:
+                        assert False, f"{ns}/{name}: unexpected address {net}"
+                    continue
+                ns_sel = peer.get("namespaceSelector")
+                assert ns_sel, f"{ns}/{name}: peer without ipBlock or namespaceSelector"
+                # Exactly one condition, on the namespace name, with named namespaces: never `{}`.
+                assert set(ns_sel) == {"matchLabels"} or set(ns_sel) == {"matchExpressions"}, f"{ns}/{name}: namespaceSelector {ns_sel}"
+                if "matchLabels" in ns_sel:
+                    assert set(ns_sel["matchLabels"]) == {"kubernetes.io/metadata.name"}, f"{ns}/{name}: namespaceSelector {ns_sel}"
+                    named = set(ns_sel["matchLabels"].values())
+                else:
+                    exprs = ns_sel["matchExpressions"]
+                    assert len(exprs) == 1 and exprs[0]["key"] == "kubernetes.io/metadata.name" \
+                        and exprs[0]["operator"] == "In", f"{ns}/{name}: namespaceSelector {ns_sel} is not an In list on the name"
+                    named = set(exprs[0]["values"])
+                assert named and "" not in named, f"{ns}/{name}: empty namespaceSelector"
                 if named == {"kube-system"}:    # CoreDNS, and only CoreDNS
                     assert peer.get("podSelector") == {"matchLabels": {"k8s-app": "kube-dns"}}, f"{ns}/{name}: kube-system beyond DNS"
                 else:
                     assert not named & platform, f"{ns}/{name} reaches platform namespaces {sorted(named & platform)}"
                     assert named <= set(NAMESPACES), f"{ns}/{name} reaches {sorted(named - set(NAMESPACES))}"
-            else:
-                assert block or peer.get("podSelector") is None, f"{ns}/{name}: pod selector without a namespace"
-    # Every kagent/ate-system policy together: no spire, no raw subnet (the loop covers the rest).
-    for svc in EKS.get("other_services", []):
-        ip = svc["ip"] + "/32"
-        for d in docs:
-            if d["metadata"]["namespace"] in ("kagent", "ate-system"):
-                for peer in peers(d):
-                    b = peer.get("ipBlock")
-                    addr = ipaddress.ip_address(svc["ip"])
-                    if b and addr in ipaddress.ip_network(b["cidr"]) and \
-                            not any(addr in ipaddress.ip_network(x) for x in b.get("except", [])):
-                        assert False, f"{d['metadata']['namespace']} reaches {svc['namespace']}/{svc['name']}"
     for name, ips in ENDPOINT_IPS.items():     # interface endpoints: only atelet, only ecr
         for d in docs:
             for peer in peers(d):

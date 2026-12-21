@@ -32,16 +32,6 @@ node_subnets=$(aws ec2 describe-subnets --region $region --subnet-ids $subnet_id
 # The Service CIDR (the cluster's ServiceCIDR object) and the kubernetes Service's address.
 api_svc=$(k get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')
 service_cidr=$(k get servicecidr kubernetes -o jsonpath='{.spec.cidrs[0]}')
-# Services outside the namespaces Botabot runs in (egress.py lists them): their ClusterIPs are
-# carved out of the Service CIDR in egress.yaml, so a sandbox can't reach spire-server and the like
-# through a Service address. kube-dns and the API server's Service stay reachable.
-policed=$(python3 "$here/egress.py" --list-namespaces | jq -R . | jq -sc .)
-other_services=$(k get svc -A -o json | jq -c --argjson ns "$policed" '
-  [.items[] | select(.spec.clusterIP != null and .spec.clusterIP != "None")
-   | select((.metadata.namespace as $n | $ns | index($n)) == null)
-   | select((.metadata.namespace == "default" and .metadata.name == "kubernetes")
-            or (.metadata.namespace == "kube-system" and .metadata.name == "kube-dns") | not)
-   | {namespace: .metadata.namespace, name: .metadata.name, ip: .spec.clusterIP}] | sort_by(.namespace, .name)')
 # The EKS control plane's ENIs: where the Service address DNATs to.
 api_ips=$(k get endpoints kubernetes -n default -o json | jq -c '[.subsets[].addresses[].ip]')
 
@@ -71,11 +61,11 @@ sa_jwks=$(k get --raw /openid/v1/jwks | jq -c .)
 mkdir -p "$here/../out"
 new=$(mktemp)
 jq -n --arg vpc_cidr "$vpc_cidr" --argjson node_subnet_cidrs "$node_subnets" --arg service_cidr "$service_cidr" \
-  --arg api_service_ip "$api_svc" --argjson api_endpoint_ips "$api_ips" --argjson other_services "$other_services" --arg dns_resolver "$dns_resolver" \
+  --arg api_service_ip "$api_svc" --argjson api_endpoint_ips "$api_ips" --arg dns_resolver "$dns_resolver" \
   --argjson endpoint_ips "$endpoint_ips" --arg sa_issuer "$sa_issuer" --arg sa_jwks_uri "$sa_jwks_uri" \
   --argjson sa_jwks "$sa_jwks" \
   '{vpc_cidr: $vpc_cidr, node_subnet_cidrs: $node_subnet_cidrs, service_cidr: $service_cidr,
-    api_service_ip: $api_service_ip, other_services: $other_services, api_endpoint_ips: $api_endpoint_ips, dns_resolver: $dns_resolver,
+    api_service_ip: $api_service_ip, api_endpoint_ips: $api_endpoint_ips, dns_resolver: $dns_resolver,
     endpoint_ips: $endpoint_ips, sqs_endpoint_ips: $endpoint_ips.sqs,
     sa_issuer: $sa_issuer, sa_jwks_uri: $sa_jwks_uri, sa_jwks: $sa_jwks}' > "$new"
 if $check; then
