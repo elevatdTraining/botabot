@@ -47,7 +47,7 @@ GitHub (the elevatdTraining GitHub App's settings, Webhook section):
 - Permissions and events: subscribe to Issues, Pull requests and Push
 - "Redeliver" on a ping under Advanced -> Recent Deliveries gives an immediate test (200)
 
-Linear refuses deliveries whose `webhookTimestamp` is more than 60 s from now, so a replay fails.
+The receiver refuses Linear deliveries whose `webhookTimestamp` is more than 60 s from now, so a replay fails.
 
 ## Check it
 
@@ -61,6 +61,13 @@ It never sends a fresh valid event; for that, create an issue in Events test and
       --queue-url "$(tofu output -raw queue_url)"
 
 The body should be a `dev.botabot.linear.issue.created` event.
+
+Every `receive-message` counts as a receive of that message, and the queue's `maxReceiveCount` is 5: a
+sixth look before the broker exists moves the event to the dead-letter queue. To see whether
+something arrived without spending a receive, check the depth instead:
+
+    aws sqs get-queue-attributes --profile lyzrd --region us-east-2 --attribute-names ApproximateNumberOfMessages \
+      --queue-url "$(tofu output -raw queue_url)"
 
 ## EKS
 

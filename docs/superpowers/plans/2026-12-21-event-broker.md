@@ -339,7 +339,9 @@ Start when the EKS lab exists (`~/anvil/infra/eks/`) with the VPC endpoints for 
 **Interfaces:**
 - Consumes: the broker image (Task 6) in ECR; `broker_role_arn`, `queue_url` (Task 5); `botabot_client_id`, `issuer`, `jwks_uri`, `server.client_id` from `lab/out/lab.json`.
 
-- [ ] **Step 1: Write `events.yaml`**, as `lab/cluster/meter.yaml`: Namespace `events`; ServiceAccount `event-broker`; PVC 1 Gi; Deployment (1 replica, `Recreate`, image by digest, env `QUEUE_URL`, read-only root, non-root, no service-account token beyond what Pod Identity needs); Service `:8080`; NetworkPolicy: ingress only from the kagent gateway pods on 8080, egress only DNS and TCP 443 to the SQS and Pod Identity endpoint IPs; ReferenceGrant for the HTTPRoute.
+- [ ] **Step 1: Write `events.yaml`**, as `lab/cluster/meter.yaml`: Namespace `events`; ServiceAccount `event-broker`; PVC 1 Gi; Deployment (1 replica, `Recreate`, image by digest, env `QUEUE_URL`, read-only root, non-root, no service-account token beyond what Pod Identity needs); Service `:8080`; NetworkPolicy: ingress only from the kagent gateway pods on 8080, egress only DNS, TCP 443 to the SQS VPC endpoint IPs, and the EKS Pod Identity agent at `169.254.170.23/32` TCP 80 (plus `[fd00:ec2::23]/128` if the cluster is IPv6), since credentials come from the agent, not the VPC endpoints; ReferenceGrant for the HTTPRoute.
+
+  Also in the Deployment: env `AWS_REGION=us-east-2` set explicitly (IMDS is blocked, so nothing else supplies a region); pod `securityContext.fsGroup: 65532` so the PVC is writable by the image's user; an `emptyDir` mounted at `/tmp` (the root filesystem is read-only and SQLite spills temp files there).
 
 - [ ] **Step 2: Add the gateway rule and its route-level policy:** an `AgentgatewayPolicy` targeting the `kagent` HTTPRoute's `events` section with the same JWT provider as `kagent-auth.yaml` and `matchExpressions: ['"Botabot.Admin" in jwt.roles && jwt.azp == "${BOTABOT_CLIENT_ID}"']`. It must hold whether agentgateway merges route and gateway policies or lets the route's replace the gateway's, which is why it repeats the JWT provider.
 
@@ -358,8 +360,10 @@ Start when the EKS lab exists (`~/anvil/infra/eks/`) with the VPC endpoints for 
   - `events_needs_admin`: `/events` with a `Botabot.User`-only token → 403; with no token → 401.
   - `events_not_for_agents`: `/events` with a token minted for an agent on Sam's behalf (the probe agent's path the delegate checks already use) → 403.
   - `events_end_to_end`: create an issue in Events test, poll `/events?type=dev.botabot.linear.issue.created` until it appears (≤ 2 minutes), then send the same SQS body again and check it's still listed once.
+  - `events_dlq_empty`: an alarm or check on the dead-letter queue's `ApproximateNumberOfMessages` (zero expected). A persistent store error (full or unwritable PVC) leaves messages undeleted, and after 5 receives the whole backlog moves to the DLQ, so a non-zero depth must be noticed.
+  - One real delivery of each remaining shape, compared field by field with the fixtures in `connectors/events`: Linear comment created and issue updated; GitHub issues opened, pull_request opened/closed and push. Fix the fixtures or the normaliser where a real delivery differs.
 
-- [ ] **Step 2: Run** `MAIL_REQUIRE_LINK=1 lab/isolation.sh`. Expected: every existing check still passes, and all ten `events_*` checks `ok`.
+- [ ] **Step 2: Run** `MAIL_REQUIRE_LINK=1 lab/isolation.sh`. Expected: every existing check still passes, and all the `events_*` checks `ok`.
 
 - [ ] **Step 3: Write up:** an "Events" section in `Isolation.md` (how, the checks table, the result with date), and the receiver → SQS → broker → gateway path in `Architecture.md`.
 
