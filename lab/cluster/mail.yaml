@@ -50,6 +50,7 @@
 #     } | ssh botabot@botabot-lab 'kubectl -n mail create secret generic ms-broker \
 #           --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
 #   Then: kubectl -n mail rollout restart deploy/ms-broker
+#   agents.env still carries UAMI_CLIENT_ID: ignored while BLUEPRINT_ASSERTION_FILE is set (until Task 9).
 # (Before Agent ID the Secret held MAIL_* from lab/out/mail.env, and agentgateway-system had a
 # mail-obo Secret for the gateway's OBO; neither is used now.)
 #
@@ -164,6 +165,12 @@ data:
     # Only the JWT-SVID: no svid_file_name, so no X.509 files. cert_dir is where JWT files go.
     cert_dir = "/run/spire/jwt"
     daemon_mode = true
+    health_checks {
+      listener_enabled = true
+      bind_port        = 8085
+      readiness_path   = "/ready"
+      liveness_path    = "/live"
+    }
     jwt_svids = [
       {
         jwt_audience = "api://AzureADTokenExchange"
@@ -190,8 +197,8 @@ spec:
         runAsUser: 65532
         seccompProfile: {type: RuntimeDefault}
       initContainers:
-        # A native sidecar: it starts, and is ready, before the broker does, so the token file
-        # exists when the first Entra call is made. It writes only the JWT-SVID (no X.509 files:
+        # A native sidecar: the startupProbe (/ready, true once the JWT-SVID file is written) holds
+        # the broker back until the token exists. It writes only the JWT-SVID (no X.509 files:
         # spiffe-helper writes none unless svid_file_name is set; cert_dir is only the directory
         # for the JWT files) and renews it at half its life.
         # ghcr.io/spiffe/spiffe-helper v0.12.4 (the latest release, 2026-12-22); the digest is the
@@ -200,6 +207,15 @@ spec:
           image: ghcr.io/spiffe/spiffe-helper@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
           args: ["-config", "/etc/spiffe-helper/helper.conf"]
           restartPolicy: Always
+          startupProbe:   # kubelet starts the broker only after this passes: the token file exists
+            httpGet: {path: /ready, port: 8085}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /live, port: 8085}
+            periodSeconds: 20
+          # No runAsUser here, on purpose: the JWT file is 0600 and the broker can read it only
+          # because both containers share the pod-level uid 65532.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -213,6 +229,8 @@ spec:
             - {name: spire-jwt, mountPath: /run/spire/jwt}
       containers:
         - name: broker
+          # Before applying on anvil-lab, the SPIRE change must be on main and built by Lab images; re-run
+          # pin-images.sh <that commit>. The image pinned before then ignores BLUEPRINT_ASSERTION_FILE.
           image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:e3b85f10db599647052b05077e6a7c52d47ed7a32f4b560773a3c2e861db5047
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway

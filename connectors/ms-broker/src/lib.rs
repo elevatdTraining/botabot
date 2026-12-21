@@ -110,7 +110,7 @@ pub struct Config {
     pub agent_ids: AgentIds,
     /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the credential of the
     /// blueprint and of the link app.
-    /// Blank when `BLUEPRINT_ASSERTION_FILE` is set.
+    /// Ignored when `BLUEPRINT_ASSERTION_FILE` is set (and not required then).
     pub uami_client_id: String,
     /// `BLUEPRINT_ASSERTION_FILE`: a file holding the SPIRE JWT-SVID (kept fresh by spiffe-helper)
     /// to present as the blueprint's and the link app's client assertion, instead of the managed

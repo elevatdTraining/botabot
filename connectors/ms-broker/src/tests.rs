@@ -2491,7 +2491,9 @@ async fn hung_count_writes_never_delay_decisions() {
 // --- FileCredential ----------------------------------------------------------------------------
 
 fn scratch_file(name: &str) -> std::path::PathBuf {
+    // Under the target dir's temp area, one per test, removed when the OS cleans temp.
     let dir = std::env::temp_dir().join(format!("ms-broker-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("token")
 }
@@ -2524,7 +2526,8 @@ async fn empty_file_is_an_error() {
     let cred = FileCredential::new(&path);
     std::fs::write(&path, " \n").unwrap();
     let e = cred.assertion().await.unwrap_err();
-    assert!(format!("{e:?}").contains("empty"), "{e:?}");
+    let msg = format!("{e:?}");
+    assert!(msg.contains("empty") && msg.contains(path.to_str().unwrap()), "{msg}");
 }
 
 #[test]
@@ -2536,4 +2539,28 @@ fn assertion_file_replaces_uami_setting() {
     .unwrap();
     assert_eq!(c.assertion_file.as_deref(), Some(std::path::Path::new("/run/spire/jwt/token")));
     assert!(Config::from_lookup(env(&[("UAMI_CLIENT_ID", None)])).is_err());
+}
+
+/// With `assertion_file` set the broker presents the file's contents, and never asks IMDS.
+#[tokio::test]
+async fn broker_with_assertion_file_presents_it_as_client_assertion() {
+    let lab = lab().await;
+    let path = scratch_file("broker");
+    std::fs::write(&path, "spire-jwt-svid\n").unwrap();
+    let mut cfg = lab.broker.config().clone();
+    cfg.assertion_file = Some(path.clone());
+    cfg.uami_client_id = String::new();
+    let b = Broker::new(
+        cfg,
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        MemoryStore::default(),
+    )
+    .unwrap();
+    // The fake doesn't know this assertion, so T1 is refused; what matters is what was sent.
+    let _ = b.agent_token("kagent/mail", &person("oid-sam"), Purpose::Mail).await;
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    let t1 = reqs.iter().find(|r| r.get("grant_type").map(String::as_str) == Some("client_credentials")).unwrap();
+    assert_eq!(t1.get("client_assertion").map(String::as_str), Some("spire-jwt-svid"));
+    assert!(lab.entra.imds.lock().unwrap().is_empty(), "IMDS was used");
 }

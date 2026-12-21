@@ -167,6 +167,7 @@ async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, owner: &Owner, purpose: Pur
             TokenError::NotSetUp(_) => Denied::NotSetUp,
             TokenError::Grant(code) | TokenError::Consent(code) => Denied::AgentRefused(code),
             TokenError::Refused(code) => Denied::Down(format!("Entra refused the agent token: {code}")),
+            TokenError::Unreachable(m) if m.starts_with("credential: ") => Denied::Down(m),
             TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
         })
     })
@@ -205,6 +206,7 @@ async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonTo
                 Denied::Expired(code)
             }
             TokenError::NotSetUp(m) | TokenError::Refused(m) => Denied::Down(format!("Entra refused the refresh: {m}")),
+            TokenError::Unreachable(m) if m.starts_with("credential: ") => Denied::Down(m),
             TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
         })?;
     // Entra rotates the refresh token (and may stop honouring the old one): save the new one

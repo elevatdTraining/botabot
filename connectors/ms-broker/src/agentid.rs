@@ -146,11 +146,15 @@ impl FileCredential {
 
 impl BlueprintCredential for FileCredential {
     async fn assertion(&self) -> Result<Secret, TokenError> {
-        let raw = std::fs::read_to_string(&self.path)
-            .map_err(|e| TokenError::Unreachable(format!("assertion file {}: {}", self.path.display(), e.kind())))?;
+        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
+            TokenError::Unreachable(format!("credential: assertion file {}: {}", self.path.display(), e.kind()))
+        })?;
         let token = raw.trim();
         if token.is_empty() {
-            return Err(TokenError::Unreachable(format!("assertion file {} is empty", self.path.display())));
+            return Err(TokenError::Unreachable(format!(
+                "credential: assertion file {} is empty",
+                self.path.display()
+            )));
         }
         Ok(Secret::new(token.to_string()))
     }
