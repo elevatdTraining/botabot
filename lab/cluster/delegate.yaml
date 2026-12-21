@@ -36,8 +36,7 @@
 # (the child conversations' ids). Its egress is only DNS, the kagent gateway, the broker's taint
 # API, meter's internal port and the Kubernetes API (egress.py).
 #
-# Image, built on the VM from a `git archive` of the repo root and loaded into kind:
-#   docker build -f connectors/delegate/Dockerfile -t botabot/delegate-mcp:0.8.2 . && kind load docker-image --name botabot-lab botabot/delegate-mcp:0.8.1
+# Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 #
 # Nothing here is templated: kubectl apply -f lab/cluster/delegate.yaml (over ssh). Apply after
 # mail.yaml (the broker's :8082 and :8083) and meter.yaml (meter, and the meter-child-token
@@ -102,8 +101,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: delegate-mcp
-          image: botabot/delegate-mcp:0.8.2
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/delegate-mcp@sha256:1e8bfb89d6683e137cf6ee4aca4aa2a458be48efd160eeda348fd9e5cbc684cc
           ports:
             - {name: http, containerPort: 8080}
           env:

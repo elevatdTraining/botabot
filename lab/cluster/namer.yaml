@@ -64,8 +64,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: namer
-          image: botabot/namer:0.1.1
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/namer@sha256:e1abbcb0718a9033cd67727cd5675eafa8bc4e2c76efbf3247c5654cb41fbf7e
           ports:
             - {name: http, containerPort: 8080}
           env:

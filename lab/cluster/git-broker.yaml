@@ -69,8 +69,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/git-broker:0.7
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/git-broker@sha256:47f4c829f6d19760dcda283557c815a43571a6316ba77dfe0122289a66265d02
           ports:
             - {name: http, containerPort: 8080}
           env:

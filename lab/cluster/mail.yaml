@@ -30,10 +30,7 @@
 # lab/mail-gateway-check.sh (which reads those objects from this file); keep the lines it rewrites
 # (the mail-mcp host, the ms-broker backendRef) as they are.
 #
-# Images, built on the VM from a `git archive` of the repo root and loaded into kind
-# (see connectors/*/README.md):
-#   docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.2 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.2
-#   docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.6 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.4
+# Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 #
 # Nothing in this file is templated: kubectl apply -f lab/cluster/mail.yaml (over ssh).
 #
@@ -84,8 +81,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: mail-mcp
-          image: botabot/mail-mcp:0.2
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/mail-mcp@sha256:0b3310c36bb1865749e4c72f68a1d6ae74c40d211cd201affc6a54657cf920b1
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -175,8 +171,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/ms-broker:0.4.6
-          imagePullPolicy: Never
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:e3b85f10db599647052b05077e6a7c52d47ed7a32f4b560773a3c2e861db5047
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
             - {name: authz, containerPort: 8081}     # ext_authz, for the mail gateway
