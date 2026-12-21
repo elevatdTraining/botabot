@@ -33,6 +33,15 @@
 			"dst": ["tag:k8s", "tag:k8s-node", "tag:k8s-operator", "tag:git", "autogroup:internet"],
 			"ip":  ["*"],
 		},
+		// The owner uses anvil-lab's Kubernetes API through the Tailscale operator's API server
+		// proxy, as group tailnet:cluster-admins (bound to cluster-admin in the cluster).
+		{
+			"src": ["samilton@github"],
+			"dst": ["tag:k8s-operator"],
+			"app": {
+				"tailscale.com/cap/kubernetes": [{"impersonate": {"groups": ["tailnet:cluster-admins"]}}],
+			},
+		},
 
 		// Allow users in "group:example" to access "tag:example", but only from
 		// devices that are running macOS and have enabled Tailscale client auto-updating.

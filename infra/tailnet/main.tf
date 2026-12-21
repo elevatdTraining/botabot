@@ -50,6 +50,16 @@ resource "local_sensitive_file" "botabot_lab_operator" {
   EOT
 }
 
+# anvil-lab's (EKS) Tailscale operator signs in keylessly, with an OpenID Connect trust
+# credential made by hand in the admin console (Settings > Trust credentials), because this
+# stack's tofu OAuth client can neither create nor see one (the API answers 404). No secret exists:
+#   description  anvil lab k8s operator
+#   issuer       https://oidc.eks.us-east-2.amazonaws.com/id/89D69A00087377314179C223842744B4
+#   subject      system:serviceaccount:tailscale:operator
+#   scopes       devices:core, auth_keys, services (write), tag:k8s-operator
+#   client ID    TNw7wkrgps91CNTRL-k4tbzkZ1CG11CNTRL (audience api.tailscale.com/<client ID>)
+# The anvil repo's infra/eks/install passes the client ID and audience to the operator.
+
 # The botabot lab VM hosts Tailscale Services (below), and Service hosts must be tagged.
 # Owner-only by the policy's grants: nothing but the owner reaches tag:botabot-lab.
 data "tailscale_device" "botabot_lab" {
