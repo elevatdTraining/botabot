@@ -17,7 +17,7 @@ Defined in `~/anvil/infra/eks/github.tf`, and applied:
 | --- | --- |
 | OIDC provider | `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com` |
 | Role | `arn:aws:iam::676607241783:role/anvil-lab-github-ecr-push` |
-| Who may assume it | a token with `sub` exactly `repo:samilton/botabot:ref:refs/heads/main`: pushes to main only, never other branches, tags or pull requests (forks included) |
+| Who may assume it | a token with `sub` exactly `repo:elevatdTraining@91861408/botabot@1480056201:ref:refs/heads/main` (the repo uses GitHub's immutable subject: owner and repo with their numeric IDs): pushes to main only, never other branches, tags or pull requests (forks included) |
 | What it may do | `ecr:GetAuthorizationToken`, plus push and read on the 14 `botabot/*` repositories below. No deletes, nothing else |
 | Registry | `676607241783.dkr.ecr.us-east-2.amazonaws.com` |
 
@@ -215,19 +215,19 @@ Today any workflow on main can assume the role. To allow only the reusable workf
 
 1. Make GitHub put the workflow file in the token's subject:
    ```sh
-   gh api -X PUT repos/samilton/botabot/actions/oidc/customization/sub \
+   gh api -X PUT repos/elevatdTraining/botabot/actions/oidc/customization/sub \
      -f 'include_claim_keys[]=repo' -f 'include_claim_keys[]=context' -f 'include_claim_keys[]=job_workflow_ref'
    ```
 2. Run the workflow once and read the `sub` it gets (for example, from a temporary step that
    decodes `$ACTIONS_ID_TOKEN_REQUEST_URL`'s token, or from the AWS CloudTrail
    `AssumeRoleWithWebIdentity` event). It will look like
-   `repo:samilton/botabot:ref:refs/heads/main:job_workflow_ref:samilton/botabot/.github/workflows/push-image.yml@refs/heads/main`.
+   `repo:elevatdTraining@91861408/botabot@1480056201:ref:refs/heads/main:job_workflow_ref:elevatdTraining/botabot/.github/workflows/push-image.yml@refs/heads/main`.
 3. Set that exact string in the trust policy (`~/anvil/infra/eks/github.tf`), then plan and apply.
 
 Step 1 changes the subject for **every** workflow in the repo, so do steps 1 to 3 together. Until
 the trust policy matches, pushes fail.
 
-Optional: also put `repository_id` in the subject, so a deleted-and-recreated `samilton/botabot`
+Optional: also put `repository_id` in the subject, so a deleted-and-recreated `elevatdTraining/botabot`
 couldn't inherit the trust.
 
 ## First run checklist
@@ -243,7 +243,7 @@ couldn't inherit the trust.
 
 | Symptom | Cause |
 | --- | --- |
-| `Not authorized to perform sts:AssumeRoleWithWebIdentity` | The run isn't from `samilton/botabot` on `refs/heads/main` (a PR, a branch or a tag), or the subject was customized and the trust policy wasn't updated |
+| `Not authorized to perform sts:AssumeRoleWithWebIdentity` | The run isn't from `elevatdTraining/botabot` on `refs/heads/main` (a PR, a branch or a tag), or the subject was customized and the trust policy wasn't updated |
 | `Credentials could not be loaded` / no token | The job is missing `permissions: id-token: write` |
 | `tag invalid: The image tag '…' already exists` | ECR tags are immutable: this commit's image was pushed already. Use its digest |
 | `denied: User … is not authorized to perform: ecr:…` on a repository | The repository isn't one of the 14. Add it to `botabot_images` in `~/anvil/infra/eks/main.tf`, which creates the repository and extends the role |

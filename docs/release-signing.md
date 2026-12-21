@@ -50,7 +50,7 @@ country.
    **identity validation** (Public) and create a **certificate profile** (Public Trust).
 2. **CI identity.** Create an Entra app registration (or a user-assigned managed identity) and add a
    **federated credential** for GitHub Actions:
-   - organization `samilton`, repository `botabot`
+   - organization `elevatdTraining`, repository `botabot` (moved from `samilton` on 2026-12-21; update the federated credential to match)
    - entity type *Tag*, or *Environment* if you add a release environment
 
    Assign it the **Artifact Signing Certificate Profile Signer** role on the signing account.

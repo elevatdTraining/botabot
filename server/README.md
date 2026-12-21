@@ -1,6 +1,6 @@
 # Botabot server
 
-Stage 1 of the Botabot server ([#1](https://github.com/samilton/botabot/issues/1)). So far it only
+Stage 1 of the Botabot server ([#1](https://github.com/elevatdTraining/botabot/issues/1)). So far it only
 signs people in. The app needs just this server's URL: it reads `/.well-known/botabot` to learn
 how to sign in (an OIDC authorization-code + PKCE flow, as a public client), then sends the
 access token as `Authorization: Bearer` on every call.

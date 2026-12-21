@@ -12,7 +12,7 @@ use crate::backend::kagent::{ModelUsage, Usage};
 use crate::session::Step;
 
 /// Where "How Botabot keeps this safe" opens, unless `BOTABOT_SAFETY_URL` says otherwise.
-const SAFETY_URL: &str = "https://github.com/samilton/botabot/wiki/Isolation";
+const SAFETY_URL: &str = "https://github.com/elevatdTraining/botabot/wiki/Isolation";
 
 pub fn safety_url() -> String {
     std::env::var("BOTABOT_SAFETY_URL").ok().map(|u| u.trim().to_owned()).filter(|u| u.starts_with("https://")).unwrap_or_else(|| SAFETY_URL.to_owned())

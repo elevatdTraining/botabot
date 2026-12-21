@@ -1,7 +1,7 @@
 # Reusable: sign in to AWS with GitHub's OIDC token (no stored keys), build one image for
 # linux/amd64, push it to ECR tagged with the commit SHA, and output repository@digest.
 # The role (repository variable AWS_ECR_PUSH_ROLE, ~/anvil/infra/eks/github.tf) trusts only
-# samilton/botabot on refs/heads/main. ECR tags are immutable: a rerun of the same commit fails at
+# elevatdTraining/botabot (its immutable subject: repo:elevatdTraining@91861408/botabot@1480056201) on refs/heads/main. ECR tags are immutable: a rerun of the same commit fails at
 # push, and the first run's image is the one to use. See docs/lab-images-ci.md.
 name: Push image
 on:
