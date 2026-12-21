@@ -26,8 +26,9 @@ agentgateway v1.8:
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
-| `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount JWKS (head comment). |
-| `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every namespace we run, in-cluster traffic allowed, HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls) and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod except `ms-broker`, whose managed identity is the Agent ID credential (host-network kube-system pods are the accepted exception: NetworkPolicy can't apply to them). kube-system, kube-public and kube-node-lease are default-deny too, CoreDNS keeping its upstream. Check with `lab/egress-check.sh`. |
+| `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount issuer and JWKS URL (head comment). |
+| `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, VPC resolver, interface-endpoint addresses and the cluster's service-account issuer and keys, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py`, `kagent-auth.yaml` and `namer.yaml` take their ranges from it. Rerun it after the VPC changes. |
+| `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every namespace we run, in-cluster traffic allowed, HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), the EBS CSI controller (EC2 API) and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS; host-network kube-system pods are the accepted exception: NetworkPolicy can't apply to them). kube-system, kube-public and kube-node-lease are default-deny too, CoreDNS keeping its upstream. Check with `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
 
@@ -37,9 +38,9 @@ Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console
 
 In the Claude Console, under Workload identity:
 
-1. **Issuer:** the cluster's service-account issuer, `https://kubernetes.default.svc.cluster.local`,
-   with its JWKS pasted inline (`kubectl get --raw /openid/v1/jwks`). Inline keys mean the
-   issuer needn't be public.
+1. **Issuer:** the cluster's service-account issuer (`jq -r .sa_issuer lab/out/eks.json`, an
+   `https://oidc.eks.<region>.amazonaws.com/id/...` URL). EKS serves its keys publicly, so
+   Anthropic fetches them itself (JWKS URL: `jq -r .sa_jwks_uri lab/out/eks.json`); no inline keys.
 2. **Service account** for the cluster, with access to the workspace it should bill.
 3. **Rule:** subject `system:serviceaccount:agentgateway-system:anthropic-wif`, audience
    `https://api.anthropic.com`, targeting that service account.
@@ -81,7 +82,7 @@ application. Apply with the IDs from `lab/out/lab.json`:
 
 ```sh
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=<node IP>/32 \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=$(jq -r '.node_subnet_cidrs[0]' lab/out/eks.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
 helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \
@@ -262,21 +263,9 @@ kubectl -n kagent logs -f deploy/whoami-mcp
 The same pattern carries to real tools: put an in-cluster GitHub MCP server behind agentgateway,
 and "open a pull request" is the gated action.
 
-## The lab registry
+## Images: ECR
 
-Substrate's `atelet` pulls runtime images itself, by digest, so images we build (like
-`lab/harness/`) go to a registry on the kind network rather than `kind load`:
+Substrate's `atelet` pulls runtime images itself, by digest, from the account's ECR registry
+(through the VPC's `ecr.api` and `ecr.dkr` endpoints, with its Pod Identity role). CI pushes the
+images; `lab/cluster/pin-images.sh` rewrites every reference to `<registry>/botabot/<name>@sha256:<digest>`.
 
-```sh
-docker run -d --restart=always --name kind-registry --network kind --ip 172.18.0.250 \
-  -v kind-registry:/var/lib/registry -p 127.0.0.1:5001:5000 registry:2
-docker build -t localhost:5001/botabot/claude-locked:0.1 lab/harness
-docker push localhost:5001/botabot/claude-locked:0.1
-docker build -t localhost:5001/botabot/claude-noshell:0.3 lab/harness-noshell
-docker push localhost:5001/botabot/claude-noshell:0.3
-docker build -t localhost:5001/botabot/claude-assistant:0.2 lab/harness-assistant
-docker push localhost:5001/botabot/claude-assistant:0.2
-```
-
-Refer to images as `172.18.0.250:5000/<name>@sha256:<digest>`. A private-range address makes
-atelet use plain HTTP; a hostname makes it try HTTPS, and the pull fails.

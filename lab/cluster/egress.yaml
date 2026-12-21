@@ -1,51 +1,61 @@
 # No internet from the cluster, except the pods that must have it.
 #
 # Every namespace we run gets a default-deny egress policy, then:
-#   - in-cluster: everything may reach pods (10.244.0.0/16), services (10.96.0.0/16) and the
-#     node (172.18.0.2: the API server), except `delegate`: delegate-mcp reaches only DNS, the
-#     kagent gateway (:8083), ms-broker's taint API (:8083) and the Kubernetes API (its own ConfigMaps). Who may talk to whom inside the cluster is the job of
+#   - in-cluster: everything may reach pods (the node subnets: the VPC CNI gives every pod a VPC
+#     address), services (the Service CIDR) and the EKS API server (its ENIs), except `delegate`:
+#     delegate-mcp reaches only DNS, the kagent gateway (:8083), ms-broker's taint API (:8083) and
+#     the Kubernetes API (its own ConfigMaps). The node subnets exclude the VPC resolver and the VPC's
+#     interface endpoints (ecr, sts, sqs, eks-auth), which sit inside them: only the rules below
+#     open those. Who may talk to whom inside the cluster is the job of
 #     the ingress policies (kagent-auth.yaml, git-broker.yaml, mail.yaml, Substrate's own) and
 #     of Substrate's egress for sandboxes; this file does not loosen or replace them.
 #   - nothing at all, not even DNS, for `charts`: charts-mcp only answers the tools gateway.
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:
 #       agentgateway-system: the gateways and the WIF refresher (Anthropic, Exa, Linear,
-#                            Entra's signing keys). Which sites each reaches is the gateway's
-#                            routes and backends: a NetworkPolicy only knows IP addresses.
+#                            Entra's signing keys, the EKS service-account issuer's keys). Which
+#                            sites each reaches is the gateway's routes and backends: a
+#                            NetworkPolicy only knows IP addresses.
 #       polygon/polygon-mcp: api.polygon.io (holds the Polygon key)
 #       git-broker:          github.com, api.github.com, Entra
 #       mail/mail-mcp:       graph.microsoft.com (with each caller's own Graph token)
 #       mail/ms-broker:      Entra (the link flow, refreshing people's tokens, Agent ID exchanges)
-#       ate-system/atelet:   image registries (Substrate pulls runtime images itself), plus the
-#                            lab registry on the kind network (172.18.0.250:5000)
+#       ate-system/atelet:   image registries (Substrate pulls runtime images itself) and S3, plus
+#                            ECR's VPC endpoints (ecr.api, ecr.dkr: private addresses, so named
+#                            here) and Pod Identity (169.254.170.23:80)
+#       ate-system/ate-api-server: S3, with Pod Identity
+#       kube-system/ebs-csi-controller: the EC2 API, with Pod Identity
 #       tailscale:           the operator and its proxies (Tailscale's control plane, DERP, STUN)
-#   - the VM's metadata service (IMDS, 169.254.169.254:80) for mail/ms-broker only: its managed
-#     identity is the Agent ID blueprint's credential, so anything that reaches IMDS could mint
-#     any agent's token. Every other pod, and every sandbox, is refused (PUBLIC excludes
-#     169.254.0.0/16).
+#   - no pod reaches the instance metadata service (IMDS, 169.254.169.254): PUBLIC excludes
+#     169.254.0.0/16, and the platform's deny-instance-metadata ClusterNetworkPolicy drops it
+#     whatever a namespace policy says. No pod holds a node credential: ms-broker's Entra identity
+#     comes from SPIRE, not IMDS.
 #
 # Sandboxes are not pods: their traffic leaves through Substrate's atenet-egress, which is in
 # ate-system and therefore gets no internet from this file either.
 #
-# Limits (kindnet's NetworkPolicy): rules are by IP address, so "approved sites" by name are the
-# gateways' backends, not this file (Cilium's toFQDNs could do names). A new pod is unprotected for
-# its first second or two, until kindnet adds its address. Sandboxes don't depend on this file.
+# Limits (the VPC CNI's network policy agent): rules are by IP address, so "approved sites" by name
+# are the gateways' backends, not this file (Cilium's toFQDNs could do names). The VPC interface
+# endpoints' addresses are read from the VPC (lab/cluster/eks-values.sh) and change if an endpoint
+# is recreated: rerun it and this script.
+#
+# Not covered: spire-system, spire-server, spire-mgmt and cert-manager are the platform's own and
+# have no policy here (their needs are the platform's, not derived in this file); they run no
+# agent or sandbox. A namespace added later has no default-deny until it is added here.
 #
 # kube-system, kube-public and kube-node-lease are default-deny too. In kube-system only CoreDNS
-# runs on the pod network: it gets in-cluster plus the node's resolver (172.18.0.1:53, which the
-# node DNATs to Docker's 127.0.0.11), its upstream. The rest of kube-system is host-network (etcd, API server, controller manager,
-# scheduler, kindnet, kube-proxy): NetworkPolicy can't apply to them, and they already have the
-# node's own access, IMDS included (an accepted residual, see the delegation design spec).
-# Addresses are kind's defaults on the lab VM. A namespace added later has no default-deny until it is added here.
+# and the EBS CSI controller run on the pod network: CoreDNS gets in-cluster plus the VPC resolver
+# (VPC base + 2, port 53), its upstream. The rest of kube-system is host-network (aws-node,
+# kube-proxy, the Pod Identity agent, ebs-csi-node): NetworkPolicy can't apply to them.
 # Check: lab/isolation.sh and lab/egress-check.sh. Generated: edit the lists at the top of
-# lab/cluster/egress.py and rerun it, rather than editing this file.
+# lab/cluster/egress.py and rerun it (after lab/cluster/eks-values.sh), rather than editing this file.
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "agentgateway-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "agentgateway-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "agentgateway-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "attic", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
@@ -53,43 +63,39 @@
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "default", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "default", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "default", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agentgateway-system"}}, "podSelector": {"matchLabels": {"gateway.networking.k8s.io/gateway-name": "kagent"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mail"}}, "podSelector": {"matchLabels": {"app": "ms-broker"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"ipBlock": {"cidr": "10.96.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "meter"}}, "podSelector": {"matchLabels": {"app": "meter"}}}], "ports": [{"protocol": "TCP", "port": 9102}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "delegate", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "agentgateway-system"}}, "podSelector": {"matchLabels": {"gateway.networking.k8s.io/gateway-name": "kagent"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mail"}}, "podSelector": {"matchLabels": {"app": "ms-broker"}}}], "ports": [{"protocol": "TCP", "port": 8083}]}, {"to": [{"ipBlock": {"cidr": "172.20.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "meter"}}, "podSelector": {"matchLabels": {"app": "meter"}}}], "ports": [{"protocol": "TCP", "port": 9102}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "kagent", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kagent", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kagent", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "kube-node-lease", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-node-lease", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-node-lease", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "kube-public", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-public", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-public", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "llm-guard", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "llm-guard", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
----
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "local-path-storage", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
----
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "local-path-storage", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "llm-guard", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "meter", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
@@ -97,28 +103,30 @@
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "podcertificate-controller-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "podcertificate-controller-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "podcertificate-controller-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "polygon", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "polygon", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "polygon", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-default-deny", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.244.0.0/16"}}, {"ipBlock": {"cidr": "10.96.0.0/16"}}, {"ipBlock": {"cidr": "172.18.0.2/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-in-cluster", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.0/19", "except": ["10.60.0.2/32", "10.60.7.243/32", "10.60.18.200/32", "10.60.16.37/32", "10.60.3.59/32", "10.60.10.28/32"]}}, {"ipBlock": {"cidr": "172.20.0.0/16"}}, {"ipBlock": {"cidr": "10.60.0.151/32"}}, {"ipBlock": {"cidr": "10.60.56.24/32"}}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "agentgateway-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "agentgateway-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "polygon", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "polygon-mcp"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "polygon", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "polygon-mcp"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "git-broker"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "git-broker", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "git-broker"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["mail-mcp", "ms-broker"]}]}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["mail-mcp", "ms-broker"]}]}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-imds", "namespace": "mail", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "ms-broker"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "169.254.169.254/32"}}], "ports": [{"protocol": "TCP", "port": 80}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-dns-upstream", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "10.60.0.2/32"}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-dns-upstream", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "172.18.0.1/32"}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, {"to": [{"ipBlock": {"cidr": "127.0.0.11/32"}}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "kube-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "ebs-csi-controller"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "169.254.170.23/32"}}], "ports": [{"protocol": "TCP", "port": 80}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "atelet"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "172.18.0.250/32"}}], "ports": [{"protocol": "TCP", "port": 5000}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "atelet"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "169.254.170.23/32"}}], "ports": [{"protocol": "TCP", "port": 80}]}, {"to": [{"ipBlock": {"cidr": "10.60.7.243/32"}}, {"ipBlock": {"cidr": "10.60.3.59/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
-{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "168.63.129.16/32"]}}], "ports": [{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478}, {"protocol": "UDP", "port": 41641}]}]}}
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet-ate-api-server", "namespace": "ate-system", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "ate-api-server"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}, {"to": [{"ipBlock": {"cidr": "169.254.170.23/32"}}], "ports": [{"protocol": "TCP", "port": 80}]}]}}
+---
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478}, {"protocol": "UDP", "port": 41641}]}]}}
