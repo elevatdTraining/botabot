@@ -10,3 +10,6 @@
 /infra/tailnet/.terraform
 /infra/tailnet/*.tfstate*
 /infra/tailnet/.env
+
+# Local git worktrees
+/.worktrees/
