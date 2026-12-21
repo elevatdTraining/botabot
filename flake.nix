@@ -19,11 +19,11 @@
       }));
 
       # The lab's cluster and infra tools (lab/, infra/tailnet), in both dev shells.
-      labTools = pkgs: with pkgs; [ kind kubectl kubernetes-helm opentofu curl gettext ];
+      labTools = pkgs: with pkgs; [ kind kubectl kubernetes-helm opentofu curl gettext cargo-lambda zig awscli2 ];
 
       rustToolchain = pkgs: pkgs.rust-bin.stable.latest.default.override {
         extensions = [ "rust-src" "rust-analyzer" "clippy" ];
-        targets = [ "x86_64-pc-windows-gnu" ];
+        targets = [ "x86_64-pc-windows-gnu" "aarch64-unknown-linux-gnu" ];
       };
 
       # Shared source filter: Rust sources plus gpui-free assets.
