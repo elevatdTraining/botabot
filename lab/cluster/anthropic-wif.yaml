@@ -1,13 +1,30 @@
 # Model access with no API key: Anthropic Workload Identity Federation (WIF).
 #
-# The refresher's service account gets a Kubernetes token with audience https://api.anthropic.com,
-# swaps it at https://api.anthropic.com/v1/oauth/token for a short-lived Anthropic token
-# (sk-ant-oat01-...), and keeps it in the `anthropic-wif-token` Secret. agentgateway reads that
-# Secret for its Anthropic backend; kagent's model config points at agentgateway and holds no key.
+# The refresher's credential is a SPIRE JWT-SVID,
+# spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif, audience
+# https://api.anthropic.com, issuer https://oidc.lab.anvilruntime.com. A spiffe-helper sidecar
+# (the pattern of ms-broker in mail.yaml) fetches it from the SPIFFE CSI driver's agent socket and
+# keeps /run/spire/jwt/token fresh; the refresher swaps it at https://api.anthropic.com/v1/oauth/token
+# for a short-lived Anthropic token (sk-ant-oat01-...) and keeps that in the `anthropic-wif-token`
+# Secret. agentgateway reads that Secret for its Anthropic backend; kagent's model config points at
+# agentgateway and holds no key.
 #
-# Before applying, register this cluster in the Claude Console (issuer + inline JWKS, a service
-# account, and a federation rule matching
-#   subject  system:serviceaccount:agentgateway-system:anthropic-wif
+# One exchange per JWT-SVID. Anthropic treats an identity token that carries a `jti` as single-use
+# (reuse fails as jti_reused); a SPIRE JWT-SVID has no jti unless its registration entry sets
+# jwtSVIDIncludeJTI (SPIRE 1.16 default: off), so today a re-presented token would pass. The
+# refresher does not rely on that: it exchanges only a token file whose content differs from the
+# one it last exchanged, so it would also survive jti being switched on. Timing: spiffe-helper
+# rewrites the file at half the JWT-SVID's life (T/2); the refresher is due 2/3 of the Anthropic
+# token's expires_in after an exchange and then waits (polling every 5s) for a new file. Anthropic
+# bounds that token's life to min(rule token_lifetime_seconds, 2 x the JWT's remaining life) >= T,
+# so at 2/3 of it (>= 2T/3) a file written at T/2 after the last exchange is already there: the
+# wait is normally zero. With SPIRE's 5m default TTL the exchange runs about every 3 minutes
+# (token life ~5-10m); at 1h about every 40 minutes. Keep the rule's lifetime at 600s or more.
+#
+# Before applying, register this cluster in the Claude Console (lab/cluster/README.md, "Model
+# access without a key": issuer https://oidc.lab.anvilruntime.com, a service account, and a
+# federation rule matching
+#   subject  spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif
 #   audience https://api.anthropic.com)
 # Its IDs go in the `anthropic-wif` ConfigMap, created from a file kept out of git
 # (lab/out/anthropic-wif.env, see lab/cluster/README.md):
@@ -48,6 +65,30 @@ subjects:
     name: anthropic-wif
     namespace: agentgateway-system
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spiffe-helper
+  namespace: agentgateway-system
+data:
+  helper.conf: |
+    agent_address = "/run/spire/agent-sockets/spire-agent.sock"
+    # Only the JWT-SVID: no svid_file_name, so no X.509 files. cert_dir is where JWT files go.
+    cert_dir = "/run/spire/jwt"
+    daemon_mode = true
+    health_checks {
+      listener_enabled = true
+      bind_port        = 8085
+      readiness_path   = "/ready"
+      liveness_path    = "/live"
+    }
+    jwt_svids = [
+      {
+        jwt_audience = "https://api.anthropic.com"
+        jwt_svid_file_name = "token"
+      }
+    ]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -64,20 +105,65 @@ spec:
     spec:
       serviceAccountName: anthropic-wif
       automountServiceAccountToken: true   # for writing the Secret
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # A native sidecar, as in mail.yaml (see there for the notes): the startupProbe holds the
+        # refresher back until the JWT-SVID file exists. ghcr.io/spiffe/spiffe-helper v0.12.4,
+        # multi-arch index digest.
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          args: ["-config", "/etc/spiffe-helper/helper.conf"]
+          restartPolicy: Always
+          startupProbe:
+            httpGet: {path: /ready, port: 8085}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /live, port: 8085}
+            periodSeconds: 20
+          # No runAsUser here, on purpose: the JWT file is 0600 and the refresher can read it only
+          # because both containers share the pod-level uid 65532.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: spiffe-helper-config, mountPath: /etc/spiffe-helper, readOnly: true}
+            - {name: spire-agent-socket, mountPath: /run/spire/agent-sockets, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt}
       containers:
         - name: refresher
-          image: alpine/k8s:1.37.3
+          # alpine/k8s 1.37.3 by digest: crane digest docker.io/alpine/k8s:1.37.3
+          image: alpine/k8s:1.37.3@sha256:13dc944ef9f90986517337e9145e0f25457a825ff2b5c285e06252542326e5aa
           envFrom:
             - configMapRef: {name: anthropic-wif}
           env:
-            - {name: ANTHROPIC_IDENTITY_TOKEN_FILE, value: /var/run/secrets/anthropic.com/token}
+            - {name: ANTHROPIC_IDENTITY_TOKEN_FILE, value: /run/spire/jwt/token}
+            - {name: HOME, value: /tmp}   # kubectl's cache; uid 65532 has no home
           command: ["/bin/bash", "-c"]
           args:
             - |
               set -uo pipefail
+              last=""   # sha256 of the JWT-SVID last exchanged: never present one twice
+              due=0     # epoch seconds after which the next exchange is wanted
               while true; do
+                if [[ -r $ANTHROPIC_IDENTITY_TOKEN_FILE ]]; then
+                  jwt=$(cat "$ANTHROPIC_IDENTITY_TOKEN_FILE")
+                  cur=$(sha256sum <<<"$jwt" | cut -d' ' -f1)
+                else
+                  jwt=""; cur=""
+                fi
+                if [[ -z $jwt || $cur == "$last" || $(date +%s) -lt $due ]]; then
+                  sleep 5; continue
+                fi
                 body=$(jq -n \
-                  --arg a "$(cat "$ANTHROPIC_IDENTITY_TOKEN_FILE")" \
+                  --arg a "$jwt" \
                   --arg r "$ANTHROPIC_FEDERATION_RULE_ID" \
                   --arg o "$ANTHROPIC_ORGANIZATION_ID" \
                   --arg s "${ANTHROPIC_SERVICE_ACCOUNT_ID:-}" \
@@ -88,6 +174,7 @@ spec:
                    + (if $w != "" then {workspace_id: $w} else {} end)')
                 resp=$(curl -sS -X POST https://api.anthropic.com/v1/oauth/token \
                   -H 'content-type: application/json' -d "$body")
+                last=$cur   # spent, whatever the answer: a retry waits for the next SVID
                 token=$(jq -r '.access_token // empty' <<<"$resp")
                 if [[ -z $token ]]; then
                   echo "exchange failed: $(jq -c '.error // .' <<<"$resp")"
@@ -97,21 +184,24 @@ spec:
                 kubectl create secret generic anthropic-wif-token \
                   --from-literal=Authorization="$token" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
                 echo "$(date -u +%FT%TZ) refreshed Anthropic token, valid ${ttl}s"
-                # Renew at two-thirds of its lifetime.
-                sleep $(( ttl * 2 / 3 ))
+                # Due again at two-thirds of its lifetime, then on the first new JWT-SVID.
+                due=$(( $(date +%s) + ttl * 2 / 3 ))
               done
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
           volumeMounts:
-            - {name: anthropic-token, mountPath: /var/run/secrets/anthropic.com, readOnly: true}
+            - {name: spire-jwt, mountPath: /run/spire/jwt, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 128Mi}
       volumes:
-        - name: anthropic-token
-          projected:
-            sources:
-              - serviceAccountToken:
-                  audience: https://api.anthropic.com
-                  # Anthropic accepts each token (jti) once. A 10-minute token is rotated by the
-                  # kubelet every ~8 minutes, well inside the ~40 minutes between exchanges.
-                  expirationSeconds: 600
-                  path: token
+        - name: spire-jwt
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        - name: spire-agent-socket   # a directory holding spire-agent.sock
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        - name: spiffe-helper-config
+          configMap: {name: spiffe-helper}

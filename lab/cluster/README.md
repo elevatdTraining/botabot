@@ -5,7 +5,7 @@ agentgateway v1.8:
 
 | File | What it adds |
 |---|---|
-| `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a Kubernetes service-account token for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
+| `anthropic-wif.yaml` | Model access with no API key: a refresher swaps a SPIRE JWT-SVID (audience `https://api.anthropic.com`, from a spiffe-helper sidecar) for a short-lived Anthropic token (Workload Identity Federation) and keeps it in a Secret for agentgateway. |
 | `llm-gateway.yaml` | The `llm` agentgateway: Anthropic's API in its native format, authenticated with the WIF token. kagent's model configs point here with `actorJwt`, so each call carries the agent session's token, never a key. |
 | `llm-actors.yaml` | Only agent sessions may call `llm`: every request must carry a Substrate-signed session token (audience `llm-gateway`) in `x-api-key`, checked against Substrate's JWKS. Any other pod gets 401. Copy Substrate's CA first (head comment). |
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
@@ -32,12 +32,42 @@ agentgateway v1.8:
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
 
-Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then, once the ms-broker change is on main and built by Lab images, re-run `lab/cluster/pin-images.sh <that commit>`: before then, the pinned ms-broker image ignores `BLUEPRINT_ASSERTION_FILE` and would still use IMDS, which is closed on EKS. On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; model access moves to SPIRE in the EKS plan's Task 4 (see below).
+Apply in that order. For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then, once the ms-broker change is on main and built by Lab images, re-run `lab/cluster/pin-images.sh <that commit>`: before then, the pinned ms-broker image ignores `BLUEPRINT_ASSERTION_FILE` and would still use IMDS, which is closed on EKS. On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
 
 ## Model access without a key (Anthropic WIF)
 
-Model access moves to a SPIRE JWT-SVID in the EKS plan's Task 4; until then this section describes
-the kind lab (see this file's history for the console procedure).
+In the Claude Console, under Workload identity (Connect workload, Custom OIDC):
+
+1. **Issuer:** `https://oidc.lab.anvilruntime.com`, JWKS type `discovery`. SPIRE's OIDC discovery
+   provider serves the keys publicly at `https://oidc.lab.anvilruntime.com/keys`, so nothing is
+   pasted inline and SPIRE's key rotation needs no follow-up. (Use "Verify issuer" to check it.)
+2. **Service account** for the cluster, with access to the workspace it should bill.
+3. **Rule:** subject `spiffe://lab.anvilruntime.com/ns/agentgateway-system/sa/anthropic-wif`
+   (exact, no `*`), audience `https://api.anthropic.com`, targeting that service account. Leave
+   the token lifetime at 600 seconds or more.
+
+The refresher's identity is the SPIRE entry for namespace `agentgateway-system`, service account
+`anthropic-wif`; the JWT-SVID reaches it from the spiffe-helper sidecar in the same pod. Each
+exchange presents a JWT-SVID that has not been exchanged before (details in the head of
+`anthropic-wif.yaml`).
+
+Put the organization, rule, service account and workspace IDs in `lab/out/anthropic-wif.env`
+(git-ignored; they aren't secrets, but they identify your Anthropic account) and load them before
+applying `anthropic-wif.yaml`:
+
+```sh
+cat > lab/out/anthropic-wif.env <<'EOF'
+ANTHROPIC_ORGANIZATION_ID=<organization id>
+ANTHROPIC_FEDERATION_RULE_ID=fdrl_...
+ANTHROPIC_SERVICE_ACCOUNT_ID=svac_...
+ANTHROPIC_WORKSPACE_ID=wrkspc_...
+EOF
+kubectl -n agentgateway-system create configmap anthropic-wif \
+  --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
+```
+
+If the exchange fails, the Console's *Authentication history* tab says why (a subject typo shows
+up as `match_subject_prefix`; a re-presented token as `jti_reused`).
 
 ## People: Entra sign-in, one person's sessions each
 
