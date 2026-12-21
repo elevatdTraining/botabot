@@ -27,7 +27,7 @@ agentgateway v1.8:
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
 | `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount issuer and JWKS URL (head comment). |
-| `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, VPC resolver, interface-endpoint addresses and the cluster's service-account issuer and keys, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py`, `kagent-auth.yaml` and `namer.yaml` take their ranges from it. Rerun it after the VPC changes. |
+| `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, interface-endpoint addresses, other namespaces' Service addresses and the cluster's service-account issuer, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py` takes its ranges from it. `--check` re-reads everything and exits 1 if eks.json or egress.yaml no longer match the cluster (AWS rotates the control-plane ENIs): run it before applying and after cluster changes. `python3 egress.py --check` asserts the isolation invariants. |
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every namespace we run, in-cluster traffic allowed, HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), the EBS CSI controller (EC2 API) and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS; host-network kube-system pods are the accepted exception: NetworkPolicy can't apply to them). kube-system, kube-public and kube-node-lease are default-deny too, CoreDNS keeping its upstream. Check with `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/tailscale-operator.sh` (+ `tailscale-ui.yaml`, not applied) | The Tailscale Kubernetes operator (chart 1.106.5, device `botabot-lab-operator`). `tailscale-ui.yaml` is the kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). Needs `lab/out/tailscale.env`. |
@@ -36,32 +36,8 @@ Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console
 
 ## Model access without a key (Anthropic WIF)
 
-In the Claude Console, under Workload identity:
-
-1. **Issuer:** the cluster's service-account issuer (`jq -r .sa_issuer lab/out/eks.json`, an
-   `https://oidc.eks.<region>.amazonaws.com/id/...` URL). EKS serves its keys publicly, so
-   Anthropic fetches them itself (JWKS URL: `jq -r .sa_jwks_uri lab/out/eks.json`); no inline keys.
-2. **Service account** for the cluster, with access to the workspace it should bill.
-3. **Rule:** subject `system:serviceaccount:agentgateway-system:anthropic-wif`, audience
-   `https://api.anthropic.com`, targeting that service account.
-
-Put the organization, rule, service account and workspace IDs in `lab/out/anthropic-wif.env`
-(git-ignored; they aren't secrets, but they identify your Anthropic account) and load them before
-applying `anthropic-wif.yaml`:
-
-```sh
-cat > lab/out/anthropic-wif.env <<'EOF'
-ANTHROPIC_ORGANIZATION_ID=<organization id>
-ANTHROPIC_FEDERATION_RULE_ID=fdrl_...
-ANTHROPIC_SERVICE_ACCOUNT_ID=svac_...
-ANTHROPIC_WORKSPACE_ID=wrkspc_...
-EOF
-kubectl -n agentgateway-system create configmap anthropic-wif \
-  --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
-```
-
-If the exchange fails, the Console's *Authentication events* tab says why (a subject typo shows
-up as `match_subject_prefix`).
+Model access moves to a SPIRE JWT-SVID in the EKS plan's Task 4; until then this section describes
+the kind lab (see this file's history for the console procedure).
 
 ## People: Entra sign-in, one person's sessions each
 
@@ -72,7 +48,7 @@ agentgateway checks its signature, issuer and audience, and requires the `Botabo
 `oid` claim and records it as each session's owner, so other people's sessions look absent.
 
 kagent doesn't check the token itself in that mode, so the controller accepts connections only
-from the gateway, whoami-mcp, Agent Substrate and the node's probe (a NetworkPolicy). The kagent
+from the gateway, whoami-mcp, and Agent Substrate (a NetworkPolicy; the kubelet's probe needs no rule on EKS: the VPC CNI always admits it). The kagent
 web UI can't reach the controller: it would forward unchecked requests, so it needs its own
 sign-in first (it is on the tailnet for admins only, see the Tailscale operator section).
 
@@ -82,7 +58,7 @@ application. Apply with the IDs from `lab/out/lab.json`:
 
 ```sh
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=$(jq -r '.node_ips[0] + "/32"' lab/out/eks.json) \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) \
   envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
 helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
   --reuse-values --set config.server.auth.mode=trusted-proxy \

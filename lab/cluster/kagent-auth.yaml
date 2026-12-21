@@ -15,10 +15,6 @@
 #   ISSUER    https://login.microsoftonline.com/<tenant>/v2.0
 #   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
 #   AUDIENCE  the Botabot server API's client ID (tokens for api://<it>/access_as_user)
-# and from lab/out/eks.json (lab/cluster/eks-values.sh):
-#   NODE_CIDR the node's address as /32 (the kubelet's readiness probe). Not the node subnet: pods
-#             share it, and any pod there would pass this rule. One node today; with more, add an
-#             ipBlock per node.
 # and kagent itself switched to trusted-proxy (helm, README).
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
@@ -50,7 +46,8 @@ spec:
 #  - git-broker and ms-broker (who owns a session, asked with that session's actor token),
 #  - the runtime-only gateway (agent sandboxes, kagent-runtime.yaml),
 #  - Agent Substrate (ate-system), except the egress path sandboxes use,
-#  - the node, for the readiness probe.
+#  (No node address: the kubelet's readiness probe on 8083 is allowed by the VPC CNI's network
+#  policy agent whatever the policy says, so no address that a pod could later inherit is admitted.)
 # The kagent web UI is deliberately not on the list: it forwards browser requests unchecked,
 # so it stays off until it has its own sign-in (oauth2-proxy).
 apiVersion: networking.k8s.io/v1
@@ -94,6 +91,5 @@ spec:
           podSelector:
             matchExpressions:
               - {key: app, operator: NotIn, values: [atenet-egress, atenet-router]}
-        - ipBlock: {cidr: ${NODE_CIDR}}
       ports:
         - {port: 8083, protocol: TCP}
