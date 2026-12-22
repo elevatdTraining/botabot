@@ -2,6 +2,8 @@
 # The lab's base: Agent Substrate 1.0.0 and kagent 1.0.1, in order, into the current kube
 # context (run on the VM, after `kind create cluster --config kind.yaml`). Rerunning upgrades.
 # Exported from `kagent install` and kept here so a rebuilt VM can be recreated.
+# values/kagent.yaml puts kagent in trusted-proxy mode with the kagent-runtime gateway: apply the
+# three gateways first (kagent-gateway.yaml, kagent-auth.yaml, kagent-runtime.yaml; see its head).
 #
 #   ANTHROPIC_API_KEY   kagent's default provider key (agents use the keyless llm gateway instead)
 #   RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY   Substrate's object store (rustfs) credentials

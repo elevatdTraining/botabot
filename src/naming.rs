@@ -482,7 +482,7 @@ pub(crate) mod tests {
     }
 
     /// Against the lab: names one of your assistant conversations without renaming anything.
-    /// `BOTABOT_LIVE_KAGENT=http://botabot-lab:8083 cargo test --features runtime-shaders -- --ignored live_namer --nocapture`
+    /// `BOTABOT_LIVE_KAGENT=https://botabot.snowy-geological.ts.net cargo test --features runtime-shaders -- --ignored live_namer --nocapture`
     #[test]
     #[ignore]
     fn live_namer() {

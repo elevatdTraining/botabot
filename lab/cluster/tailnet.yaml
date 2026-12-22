@@ -1,0 +1,52 @@
+# The lab on the tailnet: https://botabot.<tailnet>.ts.net (https://botabot.snowy-geological.ts.net)
+# is the `kagent` gateway (kagent-gateway.yaml), for Botabot and for the two sign-in callbacks.
+# Replaces `lab/vm.sh tailnet` (the Azure VM's `tailscale serve`); on anvil-lab nothing is
+# port-forwarded.
+#
+# The Tailscale operator (anvil's, chart 1.106.6, namespace `tailscale`) sees this Ingress, starts a
+# proxy pod in `tailscale` and joins it to the tailnet as the device `botabot`, with a Let's Encrypt
+# certificate for its MagicDNS name. It serves HTTPS on 443 only, so:
+#   - Botabot's kagent URL is https://botabot.snowy-geological.ts.net (the app's form field; the
+#     VM's http://botabot-lab:8083 is gone);
+#   - every path goes to the gateway's Service (kagent, agentgateway-system, :8083), so the gateway's
+#     own routes decide what is served, as on the VM: Entra-checked A2A, MCP, scheduled runs and the
+#     /github/, /link/, /usage/, /conversation-meta and /namer routes, and outside the Entra policy
+#     only GET /github/callback (git-broker) and GET /link/m365/callback (ms-broker). Anything else
+#     gets the gateway's 404, and no token gets 401. The callbacks registered in the GitHub Apps and
+#     the link app (lab/tofu, var.tailnet_host) are https://botabot.snowy-geological.ts.net/github/callback
+#     and /link/m365/callback.
+#
+# Who reaches it: the device is tagged tag:botabot-lab (not the operator's default tag:k8s, which
+# every tailnet member reaches); the policy (infra/tailnet/policy.hujson) lets only the owner reach
+# tag:botabot-lab, and tag:k8s-operator owns that tag. Never Funnel: this file must never carry the
+# tailscale.com/funnel annotation.
+#
+# The proxy's egress is the `tailscale` namespace's in egress.py (Tailscale's control plane, DERP and
+# STUN; Botabot's namespaces in the cluster, the gateway's Service included). agentgateway-system
+# has no ingress policy, so the gateway admits it.
+#
+# Not here: agentgateway's admin UI (svc:agentgateway on the VM). It listens on 127.0.0.1:15000 inside
+# the llm pod, so no Service or proxy can reach it; use
+#   kubectl --context anvil-lab -n agentgateway-system port-forward deploy/llm 15000
+# and http://localhost:15000/ui (lab/cluster/README.md, "The Tailscale operator").
+#
+# Apply after the gateways are up and the VM is deallocated (its `botabot-lab` device removed; no
+# `botabot` device may exist, or the operator's proxy becomes botabot-1):
+#   kubectl --context anvil-lab apply -f lab/cluster/tailnet.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: botabot
+  namespace: agentgateway-system
+  annotations:
+    tailscale.com/tags: tag:botabot-lab
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: kagent
+      port:
+        number: 8083
+  tls:
+    - hosts:
+        - botabot

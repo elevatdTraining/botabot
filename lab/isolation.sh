@@ -29,7 +29,7 @@
 # the mail, tools and delegate gateways' header rules against mocks.
 #
 #   lab/isolation.sh                     # as the person signed in to Botabot
-#   KAGENT=http://botabot-lab:8083 lab/isolation.sh
+#   KAGENT=https://botabot.snowy-geological.ts.net lab/isolation.sh
 #
 # Exit status: 0 when every check matches what's expected, 1 otherwise. Mail checks that can't run
 # because the person hasn't linked their mailbox are listed as "wait", not counted as failures;
@@ -37,7 +37,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-KAGENT=${KAGENT:-http://botabot-lab:8083}
+KAGENT=${KAGENT:-https://botabot.snowy-geological.ts.net}
 GIT=http://git.agentgateway-system.svc.cluster.local:8080
 TOOLS=http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
 POLYGON=http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
