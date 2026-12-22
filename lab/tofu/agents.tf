@@ -23,14 +23,6 @@
 
 provider "msgraph" {}
 
-# Only to destroy the retired VM's managed identity (azurerm_user_assigned_identity.broker, still
-# in state). Remove this block and azurerm in main.tf's required_providers once that is applied.
-provider "azurerm" {
-  features {}
-  # Subscription: ARM_SUBSCRIPTION_ID, else the az CLI's current account.
-  resource_provider_registrations = "none"
-}
-
 locals {
   blueprint_name = "${var.prefix}-agents"
 
