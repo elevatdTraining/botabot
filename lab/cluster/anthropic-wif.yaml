@@ -178,9 +178,9 @@ spec:
                 fi
                 # A minted token whose Secret write failed: retry the write, nothing else.
                 if [[ -n $pending ]]; then
-                  if err=$(kubectl --request-timeout=20s create secret generic anthropic-wif-token \
+                  if err=$(timeout 20 kubectl create secret generic anthropic-wif-token \
                       --from-literal=Authorization="$pending" --dry-run=client -o yaml \
-                      | kubectl --request-timeout=20s apply -f - 2>&1 >/dev/null); then
+                      | timeout 20 kubectl apply -f - 2>&1 >/dev/null); then
                     pending=""; due=$pending_due; warned_exp=0
                     log "refreshed Anthropic token, valid ${pending_ttl}s"
                   else
