@@ -29,6 +29,7 @@ deallocated, not deleted, and is the rollback.
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
 | `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount issuer and JWKS URL (head comment). |
+| `events.yaml` + `connectors/event-broker/` | The event broker: Linear and GitHub events (from `lab/aws/events`'s receiver and SQS queue) for the app's Events page. One replica, SQLite on a PVC, credentials from EKS Pod Identity (role `botabot-event-broker`, the queue only). `GET /events` through the `kagent` route's `events` rule, for `Botabot.Admin` and the Botabot app's own tokens only (`kagent-events-admin`). Reaches only DNS, SQS's VPC endpoint and Pod Identity's agent (`egress.py`); only the kagent gateway reaches it. Rendered with envsubst ("Events" below). |
 | `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, interface-endpoint addresses, and the cluster's service-account issuer, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py` takes its ranges from it. `--check` re-reads everything and exits 1 if eks.json or egress.yaml no longer match the cluster (AWS rotates the control-plane ENIs): run it before applying and after cluster changes. `python3 egress.py --check` asserts the isolation invariants. |
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every Botabot namespace (not the platform's: kube-system, spire-*, cert-manager are anvil's), in-cluster reach an allowlist (Botabot's own pods, CoreDNS on 53, the Kubernetes API on 443), HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS). Check with `python3 egress.py --check` and `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
@@ -45,7 +46,7 @@ Everything with `--context anvil-lab`, from the repo root on your Mac; `kubectl 
 `apply -f`. `. lab/cluster/cutover-helpers.sh` (bash or zsh) gives `step FILE` (render, refuse an
 empty result, diff, ask, apply) and the other helpers the cutover used (`docs/lab-on-eks-cutover.md`). Secrets come from `lab/out/` by file (`--from-env-file` or `--from-file`), never as
 values on a command line. The templates are rendered with `envsubst` and an explicit variable list
-(`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`); `anthropic-wif.yaml` is applied as is (its
+(`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`, `events.yaml`); `anthropic-wif.yaml` is applied as is (its
 `${pending_ttl}` is the refresher's own shell variable).
 
 1. Checks: `lab/cluster/eks-values.sh --check`, `python3 lab/cluster/egress.py --check`.
@@ -70,7 +71,9 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 8. `whoami-mcp.yaml`; the harnesses `claude-locked.yaml`, `claude-noshell.yaml`,
    `claude-assistant.yaml`, `claude-forge.yaml`.
 9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`.
-10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`.
+10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`, `events.yaml`
+    (after `lab/aws/events`' apply with `eks_cluster_name = "anvil-lab"`: its Pod Identity
+    association; "Events" below).
 11. The agents: `k8s-helper.yaml`, `forge.yaml`, `assistant.yaml`, `probe.yaml`.
 12. `tailnet.yaml`, once the VM is deallocated and its `botabot-lab` device removed; then
     `lab/attic/push.sh lab/forge/ts-starter` (after the `attic-push-token` Secret).
@@ -83,6 +86,28 @@ Then check: every Deployment Available, every Agent Ready, `kubectl get policyen
 yaml` lists Botabot's ClusterIPs and 172.20.0.10 on 53 (`egress.head`), and
 `https://botabot.snowy-geological.ts.net/mcp` answers 401 without a token. Botabot's kagent URL is
 `https://botabot.snowy-geological.ts.net`.
+
+## Events (the event broker)
+
+`events.yaml` needs `lab/aws/events` applied with `eks_cluster_name = "anvil-lab"` (the queue, and
+the Pod Identity association `events/event-broker` → `botabot-event-broker`) and `egress.yaml`
+with the `events` namespace (its default-deny, and `egress-aws-event-broker`: SQS's endpoint and
+Pod Identity's agent; the gateways' `egress-in-cluster` gains `events` too). Then, from the repo
+root (`tofu output` needs the state, which is initialised in the main checkout):
+
+```sh
+QUEUE_URL=$(cd lab/aws/events && nix develop ../../.. -c tofu output -raw queue_url) \
+ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) BOTABOT_CLIENT_ID=$(jq -r .botabot_client_id lab/out/lab.json) \
+  envsubst '$QUEUE_URL $ISSUER $JWKS_URI $AUDIENCE $BOTABOT_CLIENT_ID' < lab/cluster/events.yaml |
+  kubectl --context anvil-lab apply -f -
+kubectl --context anvil-lab apply -f lab/cluster/kagent-gateway.yaml   # the route's `events` rule
+```
+
+Then the broker is Ready (`kubectl -n events get pods`), its log shows no `queue drain failed`, and
+`GET https://botabot.snowy-geological.ts.net/events` answers 401 without a token, 403 for a
+`Botabot.User` or a token from any other client than the Botabot app, and the list for an admin
+in the app (the Events page). `lab/isolation.sh`'s "events (cluster)" section checks all of it.
 
 ## Model access without a key (Anthropic WIF)
 

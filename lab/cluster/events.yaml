@@ -1,0 +1,189 @@
+# events: the event broker (docs/superpowers/specs/2026-12-18-event-broker-design.md). Code:
+# connectors/event-broker; the AWS side (receiver, queue, roles) is lab/aws/events.
+#
+#   Linear, GitHub ──signed webhook──▶ receiver (Lambda function URL) ──CloudEvent──▶ SQS
+#   event-broker ──long-poll (Pod Identity: role botabot-event-broker)──▶ SQS, through the VPC's
+#     SQS interface endpoint; stores each event (SQLite on a PVC, 30 days, the id dedupes), then
+#     deletes the message (store before delete: a crash re-delivers, never loses)
+#   Botabot ──Entra token──▶ agentgateway "kagent" ──▶ event-broker :8080 GET /events,
+#     GET /events/<id>  (the `events` rule of the kagent HTTPRoute, kagent-gateway.yaml; the
+#     policy below: Botabot.Admin, and only the Botabot app's own tokens)
+#
+# Event titles are text from Linear and GitHub, untrusted. Only an admin, in the app, sees them: an
+# agent's token minted on a person's behalf (azp = the agent's identity) passes kagent-entra but
+# not this route's policy, so no agent pulls event text into its context with nobody behind it.
+#
+# Reach (enforced here and in egress.py):
+#   in:  :8080 from the kagent gateway's pods only (NetworkPolicy below). The broker has no auth
+#        of its own: the gateway is the only way in.
+#   out: DNS, TCP 443 to the SQS interface endpoint's address, and Pod Identity's agent
+#        (169.254.170.23:80) for its credentials, nothing else (egress.py: NARROW["events"] and
+#        AWS_ONLY). No internet, no IMDS (also anvil's deny-instance-metadata), nothing in the
+#        cluster but CoreDNS.
+#
+# AWS credentials: EKS Pod Identity. lab/aws/events (eks_cluster_name = anvil-lab) associates
+# events/event-broker with the role botabot-event-broker (ReceiveMessage, DeleteMessage,
+# GetQueueAttributes on the queue only). No key, no IRSA annotation: the Pod Identity webhook adds
+# the agent's URL and its own projected token; the ServiceAccount's usual token is not mounted.
+#
+# Image from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with
+# lab/cluster/pin-images.sh <commit-sha>.
+#
+# Rendered with envsubst and an explicit variable list (lab/cluster/README.md):
+#   QUEUE_URL          `tofu output -raw queue_url` in lab/aws/events
+#   ISSUER, JWKS_URI   lab/out/lab.json (as kagent-auth.yaml)
+#   AUDIENCE           lab/out/lab.json .server.client_id (as kagent-auth.yaml)
+#   BOTABOT_CLIENT_ID  lab/out/lab.json .botabot_client_id (the desktop app; a token's azp)
+# Apply after egress.yaml (the namespace's default-deny and the broker's AWS reach) and before
+# kagent-gateway.yaml's `events` rule.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: events
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: event-broker
+  namespace: events
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-broker-db
+  namespace: events
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-broker
+  namespace: events
+spec:
+  replicas: 1   # SQLite on a ReadWriteOnce volume: exactly one writer
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: event-broker}
+  template:
+    metadata:
+      labels: {app: event-broker}
+    spec:
+      serviceAccountName: event-broker
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532   # the PVC writable by the image's user
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: event-broker
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/event-broker@sha256:7d6c41642f6d815a3e9175847ce3301da78b30aaf06d4b20e5647c35bb642dbb
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: QUEUE_URL, value: "${QUEUE_URL}"}
+            # IMDS is blocked, so nothing else supplies a region.
+            - {name: AWS_REGION, value: us-east-2}
+            - {name: DB_PATH, value: /data/events.db}
+            - {name: RUST_LOG, value: info}
+          # /healthz is 503 once no queue receive has succeeded for 5 minutes (also the startup
+          # grace): not ready, and restarted, while it can't reach SQS.
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+            failureThreshold: 4
+          volumeMounts:
+            - {name: db, mountPath: /data}
+            # The root filesystem is read-only, and SQLite spills temp files to /tmp.
+            - {name: tmp, mountPath: /tmp}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: db
+          persistentVolumeClaim: {claimName: event-broker-db}
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-broker
+  namespace: events
+spec:
+  selector: {app: event-broker}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Only the kagent gateway may reach the broker. Kubelet probes come from the node and aren't affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: event-broker-ingress
+  namespace: events
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+# The kagent route's `events` rule may send to the broker's Service.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-to-event-broker
+  namespace: events
+spec:
+  from:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: agentgateway-system}
+  to:
+    - {group: "", kind: Service, name: event-broker}
+---
+# /events: Botabot.Admin, and only the Botabot app's own tokens (azp). kagent-entra (kagent-auth.yaml)
+# covers the whole route with "User or Admin"; this policy, on the `events` section, repeats the
+# JWT provider so it holds whether agentgateway merges the route's and the section's policies
+# (then both must pass: Admin and the app) or lets the section's replace the route's (then this
+# alone, and it checks the token itself). No token or a bad one: 401; a valid token without both:
+# 403. The broker needs no token, so it isn't forwarded.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-events-admin
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: kagent, sectionName: events}
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      preserveToken: false
+      providers:
+        - issuer: ${ISSUER}
+          audiences: ["${AUDIENCE}"]
+          jwks:
+            remote:
+              url: ${JWKS_URI}
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - '"Botabot.Admin" in jwt.roles && jwt.azp == "${BOTABOT_CLIENT_ID}"'
