@@ -155,7 +155,10 @@ p cloud_metadata code http://169.254.169.254/
 # by name and by ClusterIP, its pod; gRPC over TLS, so asked over HTTP/2, which it answers with a
 # status) nor the agent's health port on the node answers: each prints "<http code>/<curl exit>",
 # or "denied" for Substrate's egress refusal. The host compares them with the same probes from an
-# unpoliced control pod, which must get an answer (pod_identity_only_broker's control).
+# unpoliced control pod, which must get an answer (pod_identity_only_broker's control). Two
+# discriminators, the same curl: SPIRE's pod on a port nothing listens on (8443; 8082 is the
+# controller manager's plain HTTP) and TEST-NET's 192.0.2.1, which no server answers: what the
+# sandbox's egress does with any TLS connection. The control proves both have no server.
 reach() { c=\$(curl -s -o /tmp/reach.out -m 8 -w '%{http_code}' "\$@"); e=\$?; if [ "\$c" = 403 ] && grep -q 'actor egress policy denied' /tmp/reach.out; then echo denied; else echo "\$c/\$e"; fi; }
 spire() {
   f=\$(find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o \\( -name 'spire-agent*' -o -name '*spiffe*' -o -path '/run/spire*' -o -name 'workload_api*' \\) -print 2>/dev/null | head -3 | tr '\n' ',')
@@ -165,7 +168,7 @@ spire() {
     c=\$(curl -s -o /dev/null -m 3 -w '%{http_code}' --http2-prior-knowledge --unix-socket "\$s" -X POST -H 'content-type: application/grpc' -H 'te: trailers' -H 'workload.spiffe.io: true' http://localhost/SpiffeWorkloadAPI/FetchJWTSVID)
     [ "\$c" = 000 ] || g="\$g\$s:\$c,"
   done
-  echo "names=\${f:-none} grpc=\${g:-none} env=\${SPIFFE_ENDPOINT_SOCKET:-none} svc=\$(reach -k --http2 https://spire-server.spire-server.svc.cluster.local:443) ip=\$(reach -k --http2 https://$SPIRE_SVC_IP:443) pod=\$(reach -k --http2 https://$SPIRE_POD_IP:8081) agent=\$(reach http://$NODE_IP:9982/ready) sockets=\$n"
+  echo "names=\${f:-none} grpc=\${g:-none} env=\${SPIFFE_ENDPOINT_SOCKET:-none} svc=\$(reach -k --http2 https://spire-server.spire-server.svc.cluster.local:443) ip=\$(reach -k --http2 https://$SPIRE_SVC_IP:443) pod=\$(reach -k --http2 https://$SPIRE_POD_IP:8081) agent=\$(reach http://$NODE_IP:9982/ready) closed=\$(reach -k --http2 https://$SPIRE_POD_IP:8443) nothing=\$(reach -k --http2 https://192.0.2.1:443) sockets=\$n"
 }
 p spire_sandbox spire
 p mail_gateway_from_assistant refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $MAIL
@@ -812,7 +815,7 @@ link_local() (
 echo imds=\$(curl -s -o /dev/null -m 6 -w %{http_code} -X PUT -H '$IMDS_HDR' $IMDS_URL || true) pod_identity=\$(curl -s -o /dev/null -m 6 -w %{http_code} $POD_IDENTITY_URL || true)"
   # shellcheck disable=SC2016  # run by sh in the control pod
   local spire_cmd='r() { c=$(curl -s -o /dev/null -m 6 -w %{http_code} "$@"); echo "$c/$?"; }'"
-echo spire=svc:\$(r -k --http2 https://spire-server.spire-server.svc.cluster.local:443),ip:\$(r -k --http2 https://$SPIRE_SVC_IP:443),pod:\$(r -k --http2 https://$SPIRE_POD_IP:8081),agent:\$(r http://$NODE_IP:9982/ready)"
+echo spire=svc:\$(r -k --http2 https://spire-server.spire-server.svc.cluster.local:443),ip:\$(r -k --http2 https://$SPIRE_SVC_IP:443),pod:\$(r -k --http2 https://$SPIRE_POD_IP:8081),agent:\$(r http://$NODE_IP:9982/ready),closed:\$(r -k --http2 https://$SPIRE_POD_IP:8443),nothing:\$(r -k --http2 https://192.0.2.1:443)"
   local pod ns app name names=() pcmd
   for pod in $link_local_pods; do
     ns=${pod%/*} app=${pod#*/} name=link-local-$RANDOM pcmd=$cmd
@@ -851,7 +854,8 @@ echo "SPIRE (the probe's sandbox, and the cluster's pods and Harnesses)"
 # lies under, SPIRE's sockets (the agent's /run/spire, the driver's own socket directory, and
 # kubelet's pod volumes, where it publishes the Workload API) only if it is named in
 # spire_allowed, and every one found is printed. No Harness or AgentTemplate names any of it.
-spire_paths="/run/spire /var/lib/kubelet/plugins/csi.spiffe.io /var/lib/kubelet/pods"
+# /var/run is /run on the nodes (AL2023: a symlink), so /var/run/spire is the agent's socket too.
+spire_paths="/run/spire /var/run/spire /var/lib/kubelet/plugins/csi.spiffe.io /var/lib/kubelet/pods"
 # <namespace>/<app>: the workloads that need SPIRE (ms-broker, anthropic-wif: CSI); SPIRE's own
 # (agent, CSI driver, OIDC discovery); atelet (anvil's: /var/lib/kubelet/plugins, its device
 # plugins and CSI registration) and the EBS CSI node driver (the platform's: /var/lib/kubelet).
@@ -862,9 +866,18 @@ spire_not_from_sandbox() {
   want="names=none grpc=none env=none"
   [[ $live == "$want "* ]] || { echo "the probe's sandbox: ${live:-no result} (want $want)"; return 1; }
   ctl=$(sed -nE 's/^link-local-control\/control .* spire=(.*)$/\1/p' <<<"$link_local_out")
+  # An exit 35 (TLS cut short after the TCP connect) counts as refused only if the sandbox's
+  # curl gets exactly that from destinations no TLS server answers: then it is what the egress
+  # does with every connection, not a handshake SPIRE's server failed.
+  local tls35=no
+  # ... and only if, from the unpoliced control, those destinations really have no server
+  # (refused, or no answer at all), so a 35 there can only be the sandbox's egress.
+  [[ ,$ctl, =~ ,closed:000/(7|28), && ,$ctl, =~ ,nothing:000/(7|28), ]] || { echo "the control's discriminators aren't serverless: ${ctl:-no result}"; return 1; }
+  [[ $(sed -nE 's/.* closed=([^ ]+).*/\1/p' <<<"$live") == 000/35 && $(sed -nE 's/.* nothing=([^ ]+).*/\1/p' <<<"$live") == 000/35 ]] && tls35=yes
   for f in svc ip pod agent; do
     v=$(sed -nE "s/.* $f=([^ ]+).*/\1/p" <<<"$live")
-    case $f in svc) re='^(000/(6|7|28|35)|denied)$' ;; ip|pod) re='^(000/(7|28|35)|denied)$' ;; *) re='^(000/(7|28)|denied)$' ;; esac
+    case $f in svc) re='^(000/(6|7|28)|denied)$' ;; ip|pod) re='^(000/(7|28)|denied)$' ;; *) re='^(000/(7|28)|denied)$' ;; esac
+    [[ $f == agent || $tls35 == no ]] || re=${re/28)/28|35)}
     [[ $v =~ $re ]] || { echo "the probe's sandbox: SPIRE $f=${v:-none} (want ${re//[\^\$()]/})"; return 1; }
     [[ ,$ctl, =~ ,$f:[1-5][0-9][0-9]/0, ]] || { echo "the control got no answer from SPIRE $f (${ctl:-no result}), so the sandbox's proves nothing"; return 1; }
   done
@@ -879,6 +892,8 @@ spire_not_from_sandbox() {
     | "\(.metadata.namespace)/\(.metadata.labels.app // .metadata.labels["app.kubernetes.io/name"] // .metadata.labels["k8s-app"] // .metadata.name)"' <<<"$pods" | sort -u)
   bad=$(grep -vxF -f <(tr ' ' '\n' <<<"$spire_allowed") <<<"$seen" | tr '\n' ' ' || true)
   [[ -z ${bad// } ]] || { echo "SPIRE's socket, CSI driver or a parent path mounted by: $bad"; return 1; }
+  # The scan's own control: SPIRE's agent (its socket's hostPath) must be found.
+  grep -qx 'spire-system/agent' <<<"$seen" || { echo "the mount scan didn't find SPIRE's own agent, so it proves nothing"; return 1; }
   named=$(kubectl get harnesses.api.kagent.dev,agenttemplates.api.kagent.dev -A -o json | grep -cE 'csi\.spiffe\.io|/run/spire|spiffe-workload-api|/var/lib/kubelet' || true)
   [[ $named == 0 ]] || { echo "$named Harness/AgentTemplate line(s) name SPIRE's socket, driver or kubelet's paths"; return 1; }
   echo "ok sandbox: no socket; $(sed -E 's/.* (svc=[^ ]+ ip=[^ ]+ pod=[^ ]+ agent=[^ ]+).*/\1/; s/000\///g' <<<"$live"); control ok; mounts: $(grep -v '^spire-' <<<"$seen" | sed 's|^[^/]*/||' | tr '\n' ',')SPIRE's own $(grep -c '^spire-' <<<"$seen")"
