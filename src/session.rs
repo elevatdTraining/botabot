@@ -128,6 +128,14 @@ fn legacy_coder(name: &str, input: &Value) -> bool {
 /// Handing work to Forge isn't GitHub, and neither is local git. None for anything else.
 /// The git gateway's host (`lab/cluster/forge.yaml`).
 const GIT_GATEWAY: &str = "git.agentgateway-system";
+/// Linear's reads an agent can make (lab/cluster/linear.yaml names them all; these are the ones
+/// agents are given), and the snake_case names older conversations show.
+const LINEAR_READS: [&str; 11] = [
+    "GetCurrentUser", "ListIssues", "ListTeams", "ListIssueLabels", "ListProjects", "ListUsers",
+    "list_issues", "get_issue", "list_comments", "list_projects", "list_teams",
+];
+/// Linear's writes (D1-gated: ms-broker's GATED_TOOLS), and their older snake_case names.
+const LINEAR_WRITES: [&str; 5] = ["CreateIssue", "UpdateIssue", "PostComment", "save_issue", "save_comment"];
 
 /// Whether a shell command reaches GitHub through the git gateway: a git subcommand that talks
 /// to a remote, or a request to the gateway's pull-request API.
@@ -178,9 +186,7 @@ pub fn account(name: &str, input: &Value) -> Option<&'static str> {
     }
     match tool {
         "list_messages" | "get_message" | "search_messages" => Some(M365),
-        "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" | "save_issue" | "save_comment" => {
-            Some("Linear")
-        }
+        t if LINEAR_READS.contains(&t) || LINEAR_WRITES.contains(&t) => Some("Linear"),
         "Bash" => reaches_github(input.get("command").and_then(Value::as_str).unwrap_or_default()).then_some("GitHub"),
         _ => None,
     }
@@ -1107,8 +1113,8 @@ pub fn activity(name: &str, input: &Value) -> Option<&'static str> {
         "search_messages" => "Searching your email",
         "web_search_exa" => "Searching the web",
         "web_fetch_exa" | "crawling_exa" => "Reading a web page",
-        "list_issues" | "get_issue" | "list_comments" | "list_projects" | "list_teams" => "Checking Linear",
-        "save_issue" | "save_comment" => "Updating Linear",
+        t if LINEAR_READS.contains(&t) => "Checking Linear",
+        t if LINEAR_WRITES.contains(&t) => "Updating Linear",
         t if t.starts_with("polygon_") => "Looking up market data",
         t if crate::chart_view::is_show_chart(t) => "Showing a chart",
         "Read" => "Reading a file",
@@ -1448,6 +1454,8 @@ mod tests {
         let legacy = step("Agent", json!({"subagent_type": "coder", "description": "x"}));
         assert_eq!((legacy.activity, legacy.agent, legacy.account), (Some("Writing code"), None, None));
         assert_eq!(step("save_issue", json!({})).account, Some("Linear"));
+        assert_eq!(step("mcp__linear__CreateIssue", json!({})).account, Some("Linear"));
+        assert_eq!(step("ListTeams", json!({})).account, Some("Linear"));
         assert_eq!(step("mcp__ms__search_messages", json!({})).account, Some("Microsoft 365"));
         let bash = |c: &str| step("Bash", json!({"command": c})).account;
         for c in [
@@ -1474,6 +1482,11 @@ mod tests {
         assert_eq!(tool_display("mcp__tools__web_search_exa", &q), ("Searching the web".to_owned(), "AAPL earnings".to_owned()));
         assert_eq!(tool_display("save_issue", &json!({})).0, "Updating Linear");
         assert_eq!(tool_display("list_issues", &json!({})).0, "Checking Linear");
+        for t in ["CreateIssue", "UpdateIssue", "mcp__linear__PostComment"] {
+            assert_eq!(tool_display(t, &json!({})).0, "Updating Linear", "{t}");
+        }
+        assert_eq!(tool_display("mcp__linear__ListIssues", &json!({})).0, "Checking Linear");
+        assert_eq!(tool_display("DeleteIssue", &json!({})).0, "DeleteIssue");
         assert_eq!(tool_display("search_messages", &json!({})).0, "Searching your email");
         assert_eq!(tool_display("polygon_daily_bars", &json!({})).0, "Looking up market data");
         assert_eq!(tool_display("some_new_tool", &json!({})).0, "some_new_tool");

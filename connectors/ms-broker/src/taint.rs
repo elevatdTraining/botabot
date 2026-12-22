@@ -69,8 +69,10 @@ use crate::identity::{IdentityError, Owner};
 use crate::store::{Counts, LinkStore};
 use crate::{Broker, bearer, error_json};
 
-/// The tools whose arguments leave the person's control (MCP tool names, exact).
-pub const GATED_TOOLS: [&str; 4] = ["web_fetch_exa", "web_search_exa", "save_issue", "save_comment"];
+/// The tools whose arguments leave the person's control (MCP tool names, exact): Exa's two, and
+/// Linear's only writes, which linear.yaml's allow-list admits by exact name (a test holds the two
+/// in step).
+pub const GATED_TOOLS: [&str; 5] = ["web_fetch_exa", "web_search_exa", "CreateIssue", "UpdateIssue", "PostComment"];
 /// The path the charts route's ext_authz asks on (charts.yaml): every request there is checked
 /// against `CHARTS_FROM`, and never for taint. It must stay unique to the charts route: no other
 /// route may reach `:8084` with this path, so no catch-all route on the tools gateway may send
@@ -727,7 +729,7 @@ pub(crate) fn is_format(c: char) -> bool {
 }
 
 /// A JSON value that refuses duplicate object keys: different parsers keep different duplicates
-/// (`{"name":"get_issue","name":"save_issue"}`), so a body with any is unreadable.
+/// (`{"name":"ListIssues","name":"CreateIssue"}`), so a body with any is unreadable.
 struct Strict(Value);
 
 impl<'de> Deserialize<'de> for Strict {
@@ -1419,9 +1421,9 @@ mod tests {
 
     #[test]
     fn gated_calls_reads_batches_and_refuses_the_odd() {
-        let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "save_issue"}}]);
+        let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "CreateIssue"}}]);
         let got = gated_calls(&Method::POST, body.to_string().as_bytes()).unwrap();
-        assert_eq!(got, vec![("save_issue".to_string(), Value::Null)]);
+        assert_eq!(got, vec![("CreateIssue".to_string(), Value::Null)]);
         assert!(gated_calls(&Method::GET, b"  \n").unwrap().is_empty());
         assert!(gated_calls(&Method::POST, b"  \n").is_err(), "an empty POST is unreadable");
         // A body as long as the gateway's cap may be a cut one, even if its prefix parses.
@@ -1431,6 +1433,93 @@ mod tests {
         assert!(gated_calls(&Method::POST, &cut[..FORWARDED_MAX - 1]).unwrap().is_empty());
         for bad in [&b"nope"[..], b"null", b"[null]", br#"{"a":1,"a":2}"#, br#"{"method":"tools/call","params":[]}"#] {
             assert!(gated_calls(&Method::POST, bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// Linear's reads that linear.yaml allows: every Get*/List* tool in Linear's tools/list
+    /// (2026-12-22), each by name.
+    const LINEAR_READS: [&str; 30] = [
+        "GetCurrentUser",
+        "GetProjectUpdateDraft",
+        "GetRiskAssessment",
+        "GetWorkspaceUsageCreditBalance",
+        "GetWorkspaceUsageSpend",
+        "ListAutomationRepositories",
+        "ListAutomations",
+        "ListCycles",
+        "ListDocumentTemplates",
+        "ListDocuments",
+        "ListEligibleTeamsForSkillSharing",
+        "ListInboxNotifications",
+        "ListInitiativeLabels",
+        "ListIssueLabels",
+        "ListIssueTemplates",
+        "ListIssueViews",
+        "ListIssues",
+        "ListProjectLabels",
+        "ListProjectTemplates",
+        "ListProjectUpdates",
+        "ListProjectViews",
+        "ListProjects",
+        "ListReviewCriteria",
+        "ListTeamMembers",
+        "ListTeamResources",
+        "ListTeams",
+        "ListUserSkills",
+        "ListUsers",
+        "ListWorkspaceResources",
+        "ListWorkspaceUsageSessions",
+    ];
+
+    /// The tools gateway's Linear allow-list (linear.yaml `linear-tools`) and D1 agree: it names
+    /// tools exactly (no prefix, so a tool Linear adds later is refused), its only non-reads are
+    /// the Linear tools in GATED_TOOLS, and every Linear tool in GATED_TOOLS is on it.
+    #[test]
+    fn linear_allow_list_matches_gated_tools() {
+        use std::collections::BTreeSet;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/cluster/linear.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let policy = yaml.split("\n---").find(|d| d.contains("name: linear-tools")).expect("no linear-tools policy");
+        let exprs: Vec<&str> = policy.lines().map(str::trim).filter(|l| l.starts_with("- 'mcp.")).collect();
+        let allowed: BTreeSet<&str> = exprs
+            .iter()
+            .map(|e| {
+                let name = e.strip_prefix("- 'mcp.tool.name == \"").and_then(|r| r.strip_suffix("\"'"));
+                name.unwrap_or_else(|| panic!("{e}: only exact `mcp.tool.name == \"…\"` matches are allowed"))
+            })
+            .collect();
+        assert_eq!(allowed.len(), exprs.len(), "a name is listed twice");
+        let reads: BTreeSet<&str> = LINEAR_READS.into_iter().collect();
+        assert!(reads.iter().all(|r| r.starts_with("Get") || r.starts_with("List")));
+        let writes: BTreeSet<&str> = allowed.difference(&reads).copied().collect();
+        assert_eq!(writes, BTreeSet::from(["CreateIssue", "PostComment", "UpdateIssue"]), "Linear's non-read tools");
+        assert!(allowed.is_superset(&reads), "missing reads: {:?}", reads.difference(&allowed).collect::<Vec<_>>());
+        let gated_linear: BTreeSet<&str> = GATED_TOOLS.into_iter().filter(|t| !t.ends_with("_exa")).collect();
+        assert_eq!(gated_linear, writes, "every Linear write the gateway allows is D1-gated, and only those");
+        // Deletes, other writes, Search/Retrieve/file readers, the old snake_case names and a tool
+        // Linear might add later are all off the list.
+        for refused in [
+            "DeleteIssue",
+            "DeleteComment",
+            "EditComment",
+            "CreateProject",
+            "UpdateProject",
+            "BulkUpdateIssue",
+            "SearchEntities",
+            "SearchDocumentation",
+            "RetrieveEntities",
+            "ReadFile",
+            "ExtractImages",
+            "ViewImage",
+            "PrepareFileUpload",
+            "save_issue",
+            "save_comment",
+            "list_teams",
+            "GetIssueSecrets",
+            "ListEverything",
+            "SomeNewTool",
+        ] {
+            assert!(!allowed.contains(refused), "{refused} is allowed");
         }
     }
 }

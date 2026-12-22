@@ -6,8 +6,8 @@
 #   agent sandbox ──MCP──▶ Substrate egress ──▶ agentgateway "tools" ──Bearer key──▶ mcp.linear.app
 #                         (+ actor token)        ext_authz → ms-broker :8084 (linear-taint)
 #
-# D1: in a session tainted by mail, save_issue and save_comment (visible to the team) need the
-# person's confirmation in Botabot; reads pass. See exa.yaml's exa-taint.
+# D1: in a session tainted by mail, CreateIssue, UpdateIssue and PostComment (visible to the team)
+# need the person's confirmation in Botabot; reads pass. See exa.yaml's exa-taint.
 #
 # Linear's hosted MCP accepts a personal API key as a bearer token, so this is the Exa pattern with
 # no wrapper. agentgateway's auth defaults to the Authorization header with the `Bearer ` prefix,
@@ -23,7 +23,7 @@ metadata:
   namespace: agentgateway-system
 spec:
   mcp:
-    prefixMode: Never          # tools keep Linear's names (save_issue, list_teams, ...)
+    prefixMode: Never          # tools keep Linear's names (CreateIssue, ListTeams, ...)
     failureMode: FailClosed
     targets:
       - name: linear
@@ -39,24 +39,23 @@ spec:
               # is who every create/comment is attributed to in Linear.
               secretRef: {name: linear-api-key, key: api-key}
 ---
-# Create, update, comment, and read only. save_issue and save_comment both create and update.
-# Every other write Linear offers — save_project / save_milestone / save_release* /
-# save_status_update / save_document / save_*_label, every delete_* / create_* / retire_* /
-# restore_* / share_* / unshare_* / prepare_*_upload / mark_notification — is refused here.
+# Create, update, comment, and read only, each tool named exactly: no prefixes. Linear's tools are
+# PascalCase (CreateIssue, ListTeams, ...; renamed from snake_case in December 2026), and Get*/List*
+# now sit next to Search*, Retrieve*, ReadFile and ExtractImages, so a prefix no longer means a
+# read. A tool Linear adds later is refused until it is named here.
 #
-# Reads are allowed by prefix (get_/list_), not by an exact name list like exa.yaml/polygon.yaml.
-# Linear names every mutation save_/create_/delete_/retire_/restore_/share_/unshare_/mark_/prepare_,
-# so get_/list_ matches only reads — no mutation slips through today. The tradeoff: a future Linear
-# tool named get_*/list_* is admitted without review. That is bounded (reads are non-mutating and
-# only reach data this key already can read) and continuously checked — isolation.sh asserts the
-# set of exposed non-read tools is exactly {save_comment, save_issue}, so any new mutating tool
-# fails the proof. A new *read* tool would be auto-exposed; if that ever matters (a read with side
-# effects, one that fetches a URL, or one exposing secrets), switch reads to an exact == list here.
+# Writes: CreateIssue, UpdateIssue, PostComment, all D1-gated (ms-broker's GATED_TOOLS). Every other
+# write Linear offers (Create*/Update*/Delete*/Edit*/Merge*/Restore*/Retire*/Share*/Pin*/Bulk*,
+# team and automation admin, project/document/initiative mutations, PrepareFileUpload) is refused.
+# Reads: every Get*/List* tool in Linear's tools/list (2026-12-22), all readOnlyHint, each by name.
 #
-# This list, not an agent's tool list, is the boundary. extract_images (fetches any image URL it's
-# given) and search_documentation (sends free text to Linear's public docs search) are not allowed:
-# neither is D1-gated, so after mail either could carry mail text out unconfirmed. The reads that
-# take free text (list_* `query`) reach only this workspace's own data, which D1 leaves ungated.
+# This list, not an agent's tool list, is the boundary. Also refused, as they aren't D1-gated and
+# could carry text or fetch URLs: SearchEntities and SearchDocumentation (free text, the latter to
+# Linear's public docs search), RetrieveEntities, ReadFile, ExtractImages and ViewImage (fetch what
+# they're given), Suggest*, Query*Activity, DescribeEntityTypes and ReadSkillGuide. The reads that
+# take free text (List* `query`) reach only this workspace's own data, which D1 leaves ungated.
+# isolation.sh asserts the gateway exposes exactly the non-reads {CreateIssue, PostComment,
+# UpdateIssue}; ms-broker's tests assert this list matches GATED_TOOLS.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -71,10 +70,39 @@ spec:
         action: Allow
         policy:
           matchExpressions:
-            - 'mcp.tool.name.startsWith("get_")'
-            - 'mcp.tool.name.startsWith("list_")'
-            - 'mcp.tool.name == "save_issue"'
-            - 'mcp.tool.name == "save_comment"'
+            - 'mcp.tool.name == "CreateIssue"'
+            - 'mcp.tool.name == "UpdateIssue"'
+            - 'mcp.tool.name == "PostComment"'
+            - 'mcp.tool.name == "GetCurrentUser"'
+            - 'mcp.tool.name == "GetProjectUpdateDraft"'
+            - 'mcp.tool.name == "GetRiskAssessment"'
+            - 'mcp.tool.name == "GetWorkspaceUsageCreditBalance"'
+            - 'mcp.tool.name == "GetWorkspaceUsageSpend"'
+            - 'mcp.tool.name == "ListAutomationRepositories"'
+            - 'mcp.tool.name == "ListAutomations"'
+            - 'mcp.tool.name == "ListCycles"'
+            - 'mcp.tool.name == "ListDocumentTemplates"'
+            - 'mcp.tool.name == "ListDocuments"'
+            - 'mcp.tool.name == "ListEligibleTeamsForSkillSharing"'
+            - 'mcp.tool.name == "ListInboxNotifications"'
+            - 'mcp.tool.name == "ListInitiativeLabels"'
+            - 'mcp.tool.name == "ListIssueLabels"'
+            - 'mcp.tool.name == "ListIssueTemplates"'
+            - 'mcp.tool.name == "ListIssueViews"'
+            - 'mcp.tool.name == "ListIssues"'
+            - 'mcp.tool.name == "ListProjectLabels"'
+            - 'mcp.tool.name == "ListProjectTemplates"'
+            - 'mcp.tool.name == "ListProjectUpdates"'
+            - 'mcp.tool.name == "ListProjectViews"'
+            - 'mcp.tool.name == "ListProjects"'
+            - 'mcp.tool.name == "ListReviewCriteria"'
+            - 'mcp.tool.name == "ListTeamMembers"'
+            - 'mcp.tool.name == "ListTeamResources"'
+            - 'mcp.tool.name == "ListTeams"'
+            - 'mcp.tool.name == "ListUserSkills"'
+            - 'mcp.tool.name == "ListUsers"'
+            - 'mcp.tool.name == "ListWorkspaceResources"'
+            - 'mcp.tool.name == "ListWorkspaceUsageSessions"'
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute

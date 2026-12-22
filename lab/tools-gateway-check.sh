@@ -17,7 +17,7 @@
 #   (a) Exa: tools/call web_search_exa with the caller's actor token → ext_authz sees the token
 #       and the JSON-RPC body (forwardBody is on); Exa sees no authorization at all, and its key
 #       in x-api-key
-#   (b) Linear: tools/call save_comment → ext_authz sees the body; Linear sees exactly one
+#   (b) Linear: tools/call PostComment → ext_authz sees the body; Linear sees exactly one
 #       authorization, its key ("Bearer <key>"), never the actor token
 #   (c) a held call (broker 403) → the caller gets the broker's 403 and body; nothing reaches echo
 #   (d) Polygon (no D1 gate): no ext_authz call, and polygon-mcp never sees the caller's token
@@ -92,7 +92,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LOG = {"authz": [], "echo": []}
 LOCK = threading.Lock()
-TOOLS = ["web_search_exa", "web_fetch_exa", "save_comment", "save_issue", "list_teams",
+TOOLS = ["web_search_exa", "web_fetch_exa", "PostComment", "CreateIssue", "UpdateIssue", "ListTeams",
          "polygon_previous_close"]
 HELD = {"error": "needs your confirmation in Botabot: web_search_exa query=\"x\""}
 
@@ -296,8 +296,8 @@ report(got is not None and got.get("host") == "echo-exa" and got.get("authorizat
 
 # (b) Linear
 n = len(logs("authz"))
-status, got, raw = call("linear", "ok", "save_comment", {"issueId": "x", "body": "x"})
-seen = [r for r in logs("authz")[n:] if "save_comment" in r["body"]]
+status, got, raw = call("linear", "ok", "PostComment", {"issueId": "x", "body": "x"})
+seen = [r for r in logs("authz")[n:] if "PostComment" in r["body"]]
 report(status == 200 and bool(seen), "(b) ext_authz sees the Linear body", f"caller {status}; {len(seen)} with the body")
 report(got is not None and got.get("host") == "echo-linear"
        and got.get("authorizations") == ["Bearer linear-check-key"],

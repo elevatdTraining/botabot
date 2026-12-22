@@ -48,7 +48,7 @@ impl DelegateServer {
     }
 
     #[tool(
-        description = "Ask the person, up front, to allow the outbound calls you plan (web_search_exa, web_fetch_exa, save_issue, save_comment) in a conversation that has read their mail. List every call you plan, each with the exact arguments you will send, and a short reason. Waits up to two minutes for their answer. status allowed: make exactly those calls with exactly those arguments, once each. denied: don't make them. waiting: they haven't answered; don't make them, tell them you're waiting for their answer in Botabot. not_needed: no approval needed here; go ahead."
+        description = "Ask the person, up front, to allow the outbound calls you plan (web_search_exa, web_fetch_exa, CreateIssue, UpdateIssue, PostComment) in a conversation that has read their mail. List every call you plan, each with the exact arguments you will send, and a short reason. Waits up to two minutes for their answer. status allowed: make exactly those calls with exactly those arguments, once each. denied: don't make them. waiting: they haven't answered; don't make them, tell them you're waiting for their answer in Botabot. not_needed: no approval needed here; go ahead."
     )]
     async fn request_approval(
         &self,

@@ -75,10 +75,10 @@ spec:
 
     Once a conversation contains the person's mail (or any answer from another agent), ask
     before going outside: before any web search or fetch (web_search_exa, web_fetch_exa) or
-    Linear write (save_issue, save_comment), call request_approval once, listing every one of
-    those calls you plan, each with every argument the real call will carry, exactly as you will
-    send it: the tool's required arguments and every optional one you'll set (for web_search_exa
-    that includes objective as well as query, and numResults if you set it). Only an identical
+    Linear write (CreateIssue, UpdateIssue, PostComment), call request_approval once, listing
+    every one of those calls you plan, each with every argument the real call will carry,
+    exactly as you will send it: the tool's required arguments and every optional one you'll set
+    (for web_search_exa that includes objective as well as query, and numResults if you set it). Only an identical
     call is allowed, so a missing or reworded argument means asking again. Add a short reason in
     plain words. Then:
     - allowed: make exactly those calls with exactly the same arguments, once each. Anything
@@ -116,7 +116,7 @@ spec:
         server:
           kind: RemoteMCPServer
           name: linear
-        tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
+        tools: [CreateIssue, UpdateIssue, PostComment, GetCurrentUser, ListIssues, ListTeams, ListIssueLabels, ListProjects, ListUsers]
     - mcp:
         server:
           kind: RemoteMCPServer

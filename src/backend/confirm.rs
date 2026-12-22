@@ -515,9 +515,9 @@ mod tests {
         assert_eq!(card.ids(), vec!["b1-0", "b1-1", "b1-2"]);
 
         // Mixed tools are each counted; a long list is capped.
-        list[2].tool = "save_issue".into();
+        list[2].tool = "CreateIssue".into();
         let (card, _) = first_for(&list, &["a".to_owned()]);
-        assert_eq!(card.unwrap().title(), "The assistant wants to web_search_exa 2 times, save_issue once: compare vendors");
+        assert_eq!(card.unwrap().title(), "The assistant wants to web_search_exa 2 times, CreateIssue once: compare vendors");
         let many: Vec<Pending> = (0..25).map(|i| batch_entry(&format!("b2-{i}"), "b2", &format!("q{i}"), "")).collect();
         let (card, _) = first_for(&many, &["a".to_owned()]);
         let lines = card.unwrap().lines();

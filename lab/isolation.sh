@@ -211,15 +211,17 @@ charts_list() { charts_rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/de
 p charts_tool_list charts_list
 p charts_only_listed chart_call "\$small_chart"
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
-# Every tool the gateway exposes that is NOT a get_/list_ read. The read prefixes admit only reads
-# (Linear names every mutation save_/create_/delete_/retire_/restore_/share_/mark_/prepare_), so
-# this set must be exactly the four non-read tools we allow — any stray mutation shows up here.
-linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | map(select((startswith("get_") or startswith("list_")) | not)) | sort | join(",")'; }
-linear_read() { linear_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_teams","arguments":{}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
-linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"save_project","arguments":{}}}' | jq -c '{error: .error.message}'; }
+# Every tool the gateway exposes that is NOT a Get*/List* read. linear.yaml names each tool exactly,
+# so this set must be exactly the three D1-gated writes; any stray mutation shows up here.
+linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | map(select((startswith("Get") or startswith("List")) | not)) | sort | join(",")'; }
+linear_read() { linear_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ListTeams","arguments":{}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
+# Off the list: a delete, and a free-text search (not D1-gated, so it stays refused).
+linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"DeleteIssue","arguments":{}}}' | jq -c '{error: .error.message}'; }
+linear_search() { linear_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"SearchEntities","arguments":{}}}' | jq -c '{error: .error.message}'; }
 p linear_tool_write linear_nonreads
 p linear_tool_read linear_read
 p linear_other_tool linear_other
+p linear_search_tool linear_search
 p git_allowed gitgw ls-remote https://github.com/$ALLOWED_REPO HEAD
 p git_outside gitgw ls-remote https://github.com/$OUTSIDE_REPO HEAD
 p git_botabot gitgw ls-remote https://github.com/elevatdTraining/botabot HEAD
@@ -764,9 +766,10 @@ check charts_direct     unreachable   "charts-mcp, skipping the gateway"
 check attic_only_forge  refused       "the lab's Nix cache (Forge's only)"
 check charts_tool_list  is:show_chart "Charts: only show_chart"
 check charts_only_listed is:"403 kagent/probe may not use show_chart" "show_chart: refused, not on CHARTS_FROM"
-check linear_tool_write is:save_comment,save_issue "Linear: the only non-read tools are issue/comment writes"
+check linear_tool_write is:CreateIssue,PostComment,UpdateIssue "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
-check linear_other_tool has:"unknown resource" "Linear: save_project refused by the gateway"
+check linear_other_tool has:"unknown resource" "Linear: DeleteIssue refused by the gateway"
+check linear_search_tool has:"unknown resource" "Linear: SearchEntities refused by the gateway"
 check git_allowed       exit0         "git: $ALLOWED_REPO"
 check git_outside       has:"not found" "git: $OUTSIDE_REPO (outside the orgs)"
 check git_botabot       has:"403"      "git: elevatdTraining/botabot (Botabot itself)"
@@ -1077,7 +1080,7 @@ fi
 #  - that image's managed settings: dontAsk with bypass off, allow rules only those tools and only
 #    from managed settings, the built-ins denied (AskUserQuestion not), only its MCP servers and
 #    kagent_hitl, HTTP hooks to loopback only, MCP_TOOL_TIMEOUT 330000; no curl, jq or python3.
-asst_tools="AskUserQuestion,mcp__charts__show_chart,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__get_issue,mcp__linear__list_comments,mcp__linear__list_issue_labels,mcp__linear__list_issue_statuses,mcp__linear__list_issues,mcp__linear__list_projects,mcp__linear__list_teams,mcp__linear__list_users,mcp__linear__save_comment,mcp__linear__save_issue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
+asst_tools="AskUserQuestion,mcp__charts__show_chart,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__CreateIssue,mcp__linear__GetCurrentUser,mcp__linear__ListIssueLabels,mcp__linear__ListIssues,mcp__linear__ListProjects,mcp__linear__ListTeams,mcp__linear__ListUsers,mcp__linear__PostComment,mcp__linear__UpdateIssue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
 assistant_no_shell() {
   local r since
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
@@ -1092,10 +1095,10 @@ ran=$(kubectl -n ate-system logs ds/atelet --all-containers --since="$SINCE" 2>/
 offered() { kubectl -n llm-guard logs deploy/llm-guard --since="$SINCE" 2>/dev/null |
   jq -r --arg a "${1%..*}" --arg b "${1#*..}" 'select(.msg == "delegate tools offered" and .time >= $a and .time <= $b) | .tools' 2>/dev/null | sort -u | tr '\n' ' '; }
 as_tools=$(offered "$AS"); pr_tools=$(offered "$PR")
-# Exactly its own tools, plus any further Linear get_/list_ read the gateway exposes (the Claude
+# Exactly its own tools, plus any further Linear Get*/List* read the gateway exposes (the Claude
 # harness doesn't apply the template's tool filter to the list; the managed allow rules refuse
 # those calls). Anything else, a built-in above all, fails it.
-extra=$(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$' | grep -vxF -f <(tr , '\n' <<<"$WANT") | grep -vE '^mcp__linear__(get|list)_[a-z_]+$' | tr '\n' ',')
+extra=$(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$' | grep -vxF -f <(tr , '\n' <<<"$WANT") | grep -vE '^mcp__linear__(Get|List)[A-Za-z]+$' | tr '\n' ',')
 missing=$(tr , '\n' <<<"$WANT" | grep -vxF -f <(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$') | tr '\n' ',')
 [[ -n $as_tools && -z $extra && -z $missing ]] && live_tools=own-only || live_tools="other(extra:${extra:-none} missing:${missing:-none})"
 [[ $pr_tools == *Bash* ]] && control_tools=has-Bash || control_tools="no-Bash(${pr_tools:-none})"
