@@ -33,7 +33,7 @@ use anyhow::{Context, bail};
 use connector_core::Secret;
 use serde::Deserialize;
 
-pub use agentid::{AgentIds, BlueprintCredential, Credential, FileCredential, ImdsCredential, StaticCredential};
+pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredential};
 pub use authz::authz_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
@@ -43,8 +43,6 @@ pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
 
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
-/// Azure's instance metadata service, where the broker's managed identity gets its token.
-pub const DEFAULT_IMDS_URL: &str = "http://169.254.169.254";
 /// What a mail agent's token is for. Fixed here: no caller chooses a scope.
 pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
 
@@ -108,16 +106,9 @@ pub struct Config {
     pub server_scope: String,
     /// The blueprint and each agent's identity (`BLUEPRINT_APP_ID`, `AGENT_IDS`).
     pub agent_ids: AgentIds,
-    /// The broker's user-assigned managed identity (`UAMI_CLIENT_ID`): the credential of the
-    /// blueprint and of the link app.
-    /// Ignored when `BLUEPRINT_ASSERTION_FILE` is set (and not required then).
-    pub uami_client_id: String,
-    /// `BLUEPRINT_ASSERTION_FILE`: a file holding the SPIRE JWT-SVID (kept fresh by spiffe-helper)
-    /// to present as the blueprint's and the link app's client assertion, instead of the managed
-    /// identity's token.
-    pub assertion_file: Option<std::path::PathBuf>,
-    /// `IMDS_URL`, default [`DEFAULT_IMDS_URL`].
-    pub imds_url: String,
+    /// `BLUEPRINT_ASSERTION_FILE`: a file holding ms-broker's SPIRE JWT-SVID (kept fresh by
+    /// spiffe-helper), presented as the blueprint's and the link app's client assertion.
+    pub assertion_file: std::path::PathBuf,
     /// `PERSON_CLIENTS`: the apps a person's own Botabot sign-in comes from (the desktop app, and
     /// Azure CLI for the lab's scripts), by appId. The person-only routes take a token only when
     /// its `azp` (or v1 `appid`) is one of these: an agent identity's on-behalf-of token names
@@ -184,8 +175,8 @@ impl Config {
 
     /// Required: `ENTRA_AUDIENCE`, `TENANT_ID`, `CALLBACK_URL` (https), and Agent ID's settings,
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
-    /// `UAMI_CLIENT_ID` (not with `BLUEPRINT_ASSERTION_FILE`), `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
-    /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]), `IMDS_URL` (default [`DEFAULT_IMDS_URL`]),
+    /// `BLUEPRINT_ASSERTION_FILE`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
+    /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]),
     /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
@@ -225,7 +216,7 @@ impl Config {
             }
             Ok(v)
         };
-        let assertion_file = optional("BLUEPRINT_ASSERTION_FILE").map(std::path::PathBuf::from);
+        let assertion_file = std::path::PathBuf::from(var("BLUEPRINT_ASSERTION_FILE")?);
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,
@@ -263,13 +254,7 @@ impl Config {
                 list
             },
             agent_ids,
-            uami_client_id: if assertion_file.is_some() {
-                optional("UAMI_CLIENT_ID").unwrap_or_default()
-            } else {
-                var("UAMI_CLIENT_ID")?
-            },
             assertion_file,
-            imds_url: url_setting("IMDS_URL", DEFAULT_IMDS_URL)?,
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
         })
     }
@@ -323,7 +308,7 @@ pub struct Broker<S: LinkStore> {
     pub(crate) pending: Mutex<HashMap<String, Pending>>,
     /// oid -> token slot.
     slots: Mutex<HashMap<String, Slot>>,
-    /// Entra Agent ID: the agents' identities, the managed identity's credential, the caches.
+    /// Entra Agent ID: the agents' identities, the SPIRE credential, the caches.
     pub(crate) agents: agentid::Agents,
     /// D1: tainted sessions seen, calls held for confirmation, approvals.
     pub(crate) taints: taint::Taints,
@@ -338,8 +323,8 @@ impl<S: LinkStore> Broker<S> {
         if config.agent_ids.blueprint.is_empty() || config.link_app_id.is_empty() {
             bail!("BLUEPRINT_APP_ID and LINK_APP_ID are required");
         }
-        if config.assertion_file.is_none() && config.uami_client_id.is_empty() {
-            bail!("UAMI_CLIENT_ID or BLUEPRINT_ASSERTION_FILE is required");
+        if config.assertion_file.as_os_str().is_empty() {
+            bail!("BLUEPRINT_ASSERTION_FILE is required");
         }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -353,10 +338,7 @@ impl<S: LinkStore> Broker<S> {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()?;
-        let credential = match &config.assertion_file {
-            Some(path) => Credential::File(FileCredential::new(path)),
-            None => Credential::Imds(ImdsCredential::new(&config.imds_url, &config.uami_client_id)),
-        };
+        let credential = FileCredential::new(&config.assertion_file);
         let agents = agentid::Agents::new(config.agent_ids.clone(), credential);
         Ok(Arc::new(Broker {
             config,
@@ -454,7 +436,7 @@ impl<S: LinkStore> Broker<S> {
     }
 }
 
-/// A token reply's `expires_in`: a number, or a string of one (IMDS); 0 when missing.
+/// A token reply's `expires_in`: a number, or a string of one; 0 when missing.
 pub(crate) fn expires_in(v: Option<serde_json::Value>) -> Duration {
     let secs = match v {
         Some(serde_json::Value::Number(n)) => n.as_u64(),

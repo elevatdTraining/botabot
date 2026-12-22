@@ -50,7 +50,8 @@
 #     } | kubectl --context anvil-lab -n mail create secret generic ms-broker \
 #           --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl --context anvil-lab apply -f -
 #   Then: kubectl --context anvil-lab -n mail rollout restart deploy/ms-broker
-#   agents.env still carries UAMI_CLIENT_ID: ignored while BLUEPRINT_ASSERTION_FILE is set (until Task 9).
+#   (A Secret made before Task 9 of the lab-on-EKS plan may still hold UAMI_CLIENT_ID: the broker
+#   ignores it. BLUEPRINT_ASSERTION_FILE, set below, is required.)
 # (Before Agent ID the Secret held MAIL_* from lab/out/mail.env, and agentgateway-system had a
 # mail-obo Secret for the gateway's OBO; neither is used now.)
 #

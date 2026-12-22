@@ -7,7 +7,7 @@ person's long-lived credential, or even their own token: only the agent's. It do
 
 1. **Linking, once per person** (`:8080`, reached only through the Entra-checked `kagent`
    gateway). The broker runs auth code + PKCE itself, with the link app (`botabot-lab-link`) as
-   the client and its managed identity's token as the link app's credential (no secret). The
+   the client and its SPIRE JWT-SVID as the link app's credential (no secret). The
    blueprint can't be an authorization-code client (AADSTS82018), so the link app asks for the
    blueprint's scope, `api://<blueprint>/access_as_user`. The refresh token goes from Entra
    straight to the broker, which keeps one Kubernetes Secret per person in its own namespace.
@@ -35,7 +35,7 @@ against the tenant.
 - `src/entra.rs`: RS256 Entra tokens checked against the tenant's JWKS (issuer, audience, `exp`,
   `nbf`, `oid`, a required role when there is one). Unknown key ids refetch the JWKS at most once a
   minute.
-- `src/agentid.rs`: the IMDS credential, T1 per agent identity, the agent token per (person,
+- `src/agentid.rs`: the credential (the JWT-SVID file), T1 per agent identity, the agent token per (person,
   agent, scope); single-flight for each.
 - `src/store.rs`: links as Secrets `m365-link-<first 20 hex of sha256(oid)>`, labelled
   `botabot.dev/link: m365`, through the API server with the pod's service-account token and CA. A
@@ -64,7 +64,7 @@ agent identity's on-behalf-of token names the person too and is refused with 403
 | Route | Answer |
 |---|---|
 | `POST /link/m365` | `{"url": <Entra authorize URL>}`: `client_id=LINK_APP_ID`, `response_type=code`, `redirect_uri=CALLBACK_URL`, `scope=api://<BLUEPRINT_APP_ID>/access_as_user offline_access openid`, a fresh `state`, an S256 `code_challenge`, `prompt=select_account`. The state is single use, lives 10 minutes and is bound to the caller's oid. |
-| `GET /link/m365/callback?code&state` | No Entra token (a browser redirect has none); guarded by the state. Redeems the code as the link app (`client_assertion` = the managed identity's IMDS token, plus the PKCE verifier), verifies the token (audience the blueprint, `<appId>` or `api://<appId>`) and stores the refresh token **only if its oid is the oid that started the link**. 200 "Microsoft 365 connected. You can close this tab."; 403 "You signed in as a different account than the one linking." (nothing stored); 400 for an unknown, used or expired state. |
+| `GET /link/m365/callback?code&state` | No Entra token (a browser redirect has none); guarded by the state. Redeems the code as the link app (`client_assertion` = the broker's SPIRE JWT-SVID, plus the PKCE verifier), verifies the token (audience the blueprint, `<appId>` or `api://<appId>`) and stores the refresh token **only if its oid is the oid that started the link**. 200 "Microsoft 365 connected. You can close this tab."; 403 "You signed in as a different account than the one linking." (nothing stored); 400 for an unknown, used or expired state. |
 | `GET /link/m365/status` | `{"linked": false}` or `{"linked": true, "upn": ..., "linked_at": ...}` |
 | `POST /link/m365/unlink` | 204; deletes the link and the cached token. |
 | `GET /link/taint/pending`, `POST /link/taint/confirm` | D1 confirmations and D2 batches (`src/taint.rs`). |
@@ -83,7 +83,7 @@ On `:8081` and `:8082`, any method and path (the gateway forwards only `Authoriz
 | the refresh token stopped working (`invalid_grant`, `interaction_required`, `consent_required`) | 403 `{"error":"the person's Microsoft 365 connection has expired: ask them to choose Connect Microsoft 365 in Botabot again"}` |
 | the agent's OBO got a grant error (`invalid_grant`, `interaction_required`, `consent_required`; not AADSTS65001) | 403 `{"error":"Microsoft 365 refused this agent for the person: try Connect Microsoft 365 again; if that doesn't help, tell the lab's admin"}`; the audit line names Entra's code |
 | the agent has no identity in `AGENT_IDS`, or its identity has no permission grant (AADSTS65001) | 403 `{"error":"this agent isn't set up for Microsoft 365 yet; tell the lab's admin"}` |
-| kagent, Entra, IMDS or the API server can't be reached (IMDS 410 and 429 count as unreachable) | 502 |
+| kagent, Entra or the API server can't be reached, or the JWT-SVID file is missing or empty | 502 |
 
 The person's token for the blueprint is cached per person until 5 minutes before it expires. A
 refresh runs under that person's lock, so concurrent calls make one refresh, and the rotated
@@ -96,7 +96,7 @@ cached per agent identity (and dropped only when Entra answers `invalid_client`)
 cached per (person, agent, scope).
 
 Every decision writes one line: `audit purpose=<mail|delegate> person=<oid> session=<id>
-agent=<ns/name> decision=<...>`. No line ever holds a token, T1, the IMDS token, a refresh token,
+agent=<ns/name> decision=<...>`. No line ever holds a token, T1, the JWT-SVID, a refresh token,
 a code or a verifier (a test captures every crate's logs at trace level and checks).
 
 ## Environment
@@ -113,7 +113,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `TENANT_ID` | the tenant, for the authorize and token endpoints (required) |
 | `BLUEPRINT_APP_ID` | the Agent ID blueprint's appId: the link's scope is `api://<it>/access_as_user`, and T1's client (required) |
 | `AGENT_IDS` | `namespace/name=<agent identity appId>`, comma-separated: each kagent agent's identity (required, at least one) |
-| `UAMI_CLIENT_ID` | the VM's user-assigned managed identity: its IMDS token is the credential of the blueprint and of the link app (required) |
+| `BLUEPRINT_ASSERTION_FILE` | the file spiffe-helper keeps the broker's SPIRE JWT-SVID in (audience `api://AzureADTokenExchange`; `/run/spire/jwt/token` in `lab/cluster/mail.yaml`): the credential of the blueprint and of the link app, reread on every use (required) |
 | `LINK_APP_ID` | the link app (`botabot-lab-link`), the authorization-code client (required) |
 | `SERVER_SCOPE` | the Botabot server API's scope, `api://<server>/access_as_user`: the `delegate` token's scope (required; must be `api://<appId>/<scope name>`, one scope, no spaces) |
 | `CALLBACK_URL` | `https://botabot.<tailnet>.ts.net/link/m365/callback` (the Tailscale Ingress, `lab/cluster/tailnet.yaml`), the link app's redirect URI (required, https) |
@@ -121,7 +121,6 @@ together: the broker refuses to start with any of them missing or blank.
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
 | `CHARTS_FROM` | the agents that may call a tool on the tools gateway's charts route (ext_authz asked on `/charts`, `lab/cluster/charts.yaml`): `show_chart`; default `kagent/assistant,kagent/forge` (the lab also sets it, `lab/cluster/mail.yaml`; the code default takes effect at the next ms-broker build). Never held after mail (not outbound) |
-| `IMDS_URL` | default `http://169.254.169.254` (only `ms-broker`'s egress may reach it) |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
 | `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084` |
@@ -138,12 +137,11 @@ projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has.
     cargo test -p ms-broker
 
 The tests run against a fake kagent (gRPC-Web), a fake Entra (token endpoint for the link app,
-T1 and OBO; JWKS with its own RSA key; IMDS) and a fake API server, all local axum stubs.
+T1 and OBO; JWKS with its own RSA key) and a fake API server, all local axum stubs.
 
-## Build and load (on the lab VM)
+## Build and deploy
 
-The build context is the repo root, because the crate is a workspace member;
-`Dockerfile.dockerignore` limits it to `connectors/core`, `connectors/ms-broker` and the other
-members' `Cargo.toml`.
-
-    docker build -f connectors/ms-broker/Dockerfile -t botabot/ms-broker:0.4.4 . && kind load docker-image --name botabot-lab botabot/ms-broker:0.4.4
+CI builds the image (`.github/workflows/lab-images.yml`, context the repo root, because the crate
+is a workspace member; `Dockerfile.dockerignore` limits it to `connectors/core`,
+`connectors/ms-broker` and the other members' `Cargo.toml`) and pushes it to ECR;
+`lab/cluster/pin-images.sh <commit-sha>` pins it by digest in `lab/cluster/mail.yaml`.

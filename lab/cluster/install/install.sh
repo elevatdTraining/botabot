@@ -1,4 +1,6 @@
 #!/bin/sh
+# Retired with the Azure VM (its lab/kind.yaml is gone): on anvil-lab, anvil's infra/eks installs
+# Substrate and kagent with values/ here. Kept for reference.
 # The lab's base: Agent Substrate 1.0.0 and kagent 1.0.1, in order, into the current kube
 # context (run on the VM, after `kind create cluster --config kind.yaml`). Rerunning upgrades.
 # Exported from `kagent install` and kept here so a rebuilt VM can be recreated.

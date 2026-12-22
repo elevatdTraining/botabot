@@ -17,7 +17,7 @@
 //! | the link no longer works (`invalid_grant`) | 403 [`EXPIRED`] |
 //! | the agent's exchange got a grant error other than a missing grant | 403 [`AGENT_REFUSED`] |
 //! | the agent has no identity or no permission grant (AADSTS65001) | 403 [`NOT_SET_UP`] |
-//! | kagent, Entra, IMDS or the store can't be reached | 502 |
+//! | kagent, Entra, the credential file or the store can't be reached | 502 |
 //!
 //! The person's token is cached per person until 5 minutes before it expires. A refresh happens
 //! under that person's slot lock, so concurrent calls make one refresh, and the rotated refresh

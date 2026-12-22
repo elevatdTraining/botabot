@@ -16,7 +16,7 @@ terraform {
     local   = { source = "hashicorp/local", version = "~> 2.5" }
     # Entra Agent ID objects (agents.tf): azuread has no Agent ID resources.
     msgraph = { source = "microsoft/msgraph", version = "~> 0.6" }
-    # The broker's managed identity (agents.tf).
+    # Only until the retired VM's managed identity is destroyed (agents.tf); then remove.
     azurerm = { source = "hashicorp/azurerm", version = "~> 4.0" }
   }
 }
@@ -200,18 +200,6 @@ resource "azuread_application_pre_authorized" "azure_cli" {
   application_id       = azuread_application.agent[each.key].id
   authorized_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46" # Microsoft Azure CLI
   permission_ids       = [random_uuid.agent_scope[each.key].result]
-}
-
-# Client secret for the agent's OBO exchange. (On AKS you'd use workload identity
-# federation instead; kind's OIDC issuer isn't publicly reachable by Entra.)
-resource "azuread_application_password" "agent" {
-  for_each       = var.agents
-  application_id = azuread_application.agent[each.key].id
-  display_name   = "kind-lab"
-  end_date       = timeadd(plantimestamp(), "2160h") # 90 days
-  lifecycle {
-    ignore_changes = [end_date]
-  }
 }
 
 # Admin consent: agent -> whoami (so OBO works without a user consent prompt).
@@ -428,19 +416,6 @@ resource "local_file" "botabot_auth" {
       for k, a in local.agent_outputs : a.agent => a.scope
     }
   })
-}
-
-# Agent credentials for the OBO phase, as a dotenv file for `kubectl create secret`.
-resource "local_sensitive_file" "agent_secrets" {
-  filename        = "${path.module}/../out/agent-secrets.env"
-  file_permission = "0600"
-  content = join("\n", concat(
-    ["AZURE_TENANT_ID=${local.tenant_id}"],
-    flatten([for k, _ in var.agents : [
-      "AGENT_${upper(k)}_CLIENT_ID=${azuread_application.agent[k].client_id}",
-      "AGENT_${upper(k)}_CLIENT_SECRET=${azuread_application_password.agent[k].value}",
-    ]]),
-  ["WHOAMI_SCOPE=api://${azuread_application.whoami.client_id}/access_as_user", ""]))
 }
 
 output "tenant_id" {

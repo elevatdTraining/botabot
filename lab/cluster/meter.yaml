@@ -27,18 +27,18 @@
 #
 # Images come from ECR, built by CI (.github/workflows/lab-images.yml) and pinned by digest with lab/cluster/pin-images.sh <commit-sha>.
 #
-# Nothing here is templated: kubectl apply -f lab/cluster/meter.yaml (over ssh), after
+# Nothing here is templated: kubectl --context anvil-lab apply -f lab/cluster/meter.yaml, after
 # egress.yaml (the namespace's default-deny) and before delegate.yaml (its METER_* env).
 #
-# Two random tokens, made on the VM, never printed or committed. After the namespace exists:
-#   ssh botabot@botabot-lab 'set -e
-#     kubectl -n meter get secret meter-child-token >/dev/null 2>&1 ||
-#       kubectl -n meter create secret generic meter-child-token --from-literal=token="$(openssl rand -hex 32)"
-#     kubectl -n meter get secret meter-naming-token >/dev/null 2>&1 ||
-#       kubectl -n meter create secret generic meter-naming-token --from-literal=token="$(openssl rand -hex 32)"
-#     kubectl -n meter get secret meter-child-token -o json |
-#       jq "{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: \"delegate\"}}" |
-#       kubectl apply -f - >/dev/null'
+# Two random tokens, made from the Mac, never printed or committed. After the namespace exists:
+#   ( set -e; k() { kubectl --context anvil-lab "$@"; }
+#     k -n meter get secret meter-child-token >/dev/null 2>&1 ||
+#       k -n meter create secret generic meter-child-token --from-literal=token="$(openssl rand -hex 32)"
+#     k -n meter get secret meter-naming-token >/dev/null 2>&1 ||
+#       k -n meter create secret generic meter-naming-token --from-literal=token="$(openssl rand -hex 32)"
+#     k -n meter get secret meter-child-token -o json |
+#       jq '{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: "delegate"}}' |
+#       k apply -f - >/dev/null )
 # meter-child-token is copied to `delegate` (delegate-mcp's METER_CHILD_TOKEN); meter-naming-token
 # stays in `meter` (namer's METER_NAMING_TOKEN). meter refuses to start if the two are equal.
 apiVersion: v1

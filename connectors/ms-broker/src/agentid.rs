@@ -1,8 +1,7 @@
 //! The Entra Agent ID exchange: a token for one agent, acting for one person.
 //!
-//! 1. The blueprint's credential: a SPIRE JWT-SVID that spiffe-helper keeps in a file
-//!    ([`FileCredential`]), or the broker's managed identity token from IMDS
-//!    ([`ImdsCredential`], until the Azure VM is gone), audience `api://AzureADTokenExchange`.
+//! 1. The blueprint's credential: ms-broker's SPIRE JWT-SVID, which spiffe-helper keeps in a file
+//!    ([`FileCredential`]), audience `api://AzureADTokenExchange`.
 //!    The link app trusts the same identity, so the link's redemption and refreshes use it too.
 //! 2. **T1**: the blueprint's `client_credentials` grant with that credential as its assertion,
 //!    `scope=api://AzureADTokenExchange/.default` and `fmi_path=<agent identity>`. Cached per
@@ -12,7 +11,7 @@
 //!    handed out for another, and concurrent calls for the same key make one request. The scope
 //!    comes from the [`Purpose`], never from a caller.
 //!
-//! Nothing here logs a token, T1, the IMDS token or an assertion: only agent names, person oids
+//! Nothing here logs a token, T1, the JWT-SVID or an assertion: only agent names, person oids
 //! and scopes.
 
 use std::collections::HashMap;
@@ -24,14 +23,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure};
 use connector_core::Secret;
-use serde::Deserialize;
 
 use crate::{Broker, LinkStore, PersonToken, Purpose, TokenError, TokenReply};
 
 pub(crate) const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const OBO_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
-const EXCHANGE_RESOURCE: &str = "api://AzureADTokenExchange";
 /// Cached tokens are used until this long before they expire.
 const MARGIN: Duration = Duration::from_secs(60);
 
@@ -46,88 +43,6 @@ pub struct StaticCredential(pub Secret);
 impl BlueprintCredential for StaticCredential {
     async fn assertion(&self) -> Result<Secret, TokenError> {
         Ok(self.0.clone())
-    }
-}
-
-/// The broker's user-assigned managed identity token from IMDS, for `api://AzureADTokenExchange`
-/// (the blueprint trusts it as a federated credential). Cached until shortly before it expires.
-pub struct ImdsCredential {
-    url: String,
-    uami_client_id: String,
-    http: reqwest::Client,
-    cached: tokio::sync::Mutex<Option<Held>>,
-}
-
-impl ImdsCredential {
-    pub fn new(imds_url: &str, uami_client_id: &str) -> ImdsCredential {
-        let http = reqwest::Client::builder()
-            // IMDS is link-local: never through a proxy.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
-        ImdsCredential {
-            url: format!("{}/metadata/identity/oauth2/token", imds_url.trim_end_matches('/')),
-            uami_client_id: uami_client_id.to_string(),
-            http,
-            cached: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    async fn fetch(&self) -> Result<Held, TokenError> {
-        let resp = self
-            .http
-            .get(&self.url)
-            .query(&[
-                ("api-version", "2018-02-01"),
-                ("resource", EXCHANGE_RESOURCE),
-                ("client_id", self.uami_client_id.as_str()),
-            ])
-            .header("Metadata", "true")
-            .send()
-            .await
-            .map_err(|e| TokenError::Unreachable(format!("IMDS: {}", e.without_url())))?;
-        let status = resp.status().as_u16();
-        let data = crate::identity::read_capped(resp, 1 << 20)
-            .await
-            .map_err(|e| TokenError::Unreachable(format!("IMDS: {e}")))?;
-        if status != 200 {
-            // IMDS answers 4xx for a wrong client id or a missing identity: a setup problem. But
-            // 410 (still starting up) and 429 (throttled) pass, as 5xx does: try again.
-            return Err(if status >= 500 || status == 410 || status == 429 {
-                TokenError::Unreachable(format!("IMDS returned {status}"))
-            } else {
-                TokenError::Refused(format!("IMDS returned {status}"))
-            });
-        }
-        #[derive(Deserialize)]
-        struct Raw {
-            #[serde(default)]
-            access_token: String,
-            #[serde(default)]
-            expires_in: Option<serde_json::Value>,
-        }
-        let raw: Raw =
-            serde_json::from_slice(&data).map_err(|_| TokenError::Unreachable("IMDS returned no JSON".into()))?;
-        if raw.access_token.is_empty() {
-            return Err(TokenError::Refused("IMDS returned no token".into()));
-        }
-        Ok(Held::new(Secret::new(raw.access_token), crate::expires_in(raw.expires_in)))
-    }
-}
-
-impl BlueprintCredential for ImdsCredential {
-    async fn assertion(&self) -> Result<Secret, TokenError> {
-        let mut held = self.cached.lock().await;
-        if let Some(t) = Held::fresh(&held) {
-            return Ok(t);
-        }
-        let new = self.fetch().await?;
-        let token = new.token.clone();
-        *held = Some(new);
-        Ok(token)
     }
 }
 
@@ -157,22 +72,6 @@ impl BlueprintCredential for FileCredential {
             )));
         }
         Ok(Secret::new(token.to_string()))
-    }
-}
-
-/// The credential the broker runs with: the trait has an `impl Future` method, so it can't be a
-/// trait object; this picks one at startup.
-pub enum Credential {
-    File(FileCredential),
-    Imds(ImdsCredential),
-}
-
-impl BlueprintCredential for Credential {
-    async fn assertion(&self) -> Result<Secret, TokenError> {
-        match self {
-            Credential::File(c) => c.assertion().await,
-            Credential::Imds(c) => c.assertion().await,
-        }
     }
 }
 
@@ -248,7 +147,7 @@ impl<K: Eq + Hash> Slots<K> {
 pub(crate) struct Agents {
     pub ids: AgentIds,
     /// The blueprint's credential, and the link app's.
-    pub credential: Credential,
+    pub credential: FileCredential,
     /// agent identity appId -> T1.
     t1: Slots<String>,
     /// (person oid, agent, scope) -> the agent's token for that person.
@@ -256,7 +155,7 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
-    pub(crate) fn new(ids: AgentIds, credential: Credential) -> Agents {
+    pub(crate) fn new(ids: AgentIds, credential: FileCredential) -> Agents {
         Agents { ids, credential, t1: Slots::new(), obo: Slots::new() }
     }
 }

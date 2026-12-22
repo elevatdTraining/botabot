@@ -220,18 +220,15 @@ pub async fn fake_kagent(sessions: Vec<FakeSession>, sa_token: &'static str) -> 
 
 /// A fake Entra tenant for the whole Microsoft 365 flow: its JWKS (`/keys`), its token endpoint
 /// (`/{tenant}/oauth2/v2.0/token`: the link app's code redemption and refresh, the blueprint's
-/// T1, the agent identities' OBO) and a fake IMDS (`/metadata/identity/oauth2/token`), all on one
-/// base URL. Every token it issues is unique and recorded; every request it sees is kept.
+/// T1, the agent identities' OBO), all on one base URL. The blueprint's and the link app's
+/// credential is [`SVID`]. Every token it issues is unique and recorded; every request it sees is
+/// kept.
 #[derive(Default)]
 pub struct FakeEntra {
     /// The forms the token endpoint received, in order.
     pub requests: Mutex<Vec<HashMap<String, String>>>,
     /// T1 -> the agent identity it was issued for (`fmi_path`).
     pub t1s: Mutex<HashMap<String, String>>,
-    /// IMDS tokens issued.
-    pub imds: Mutex<Vec<String>>,
-    /// When set, IMDS answers with this status and no token.
-    pub imds_status: Mutex<Option<u16>>,
     /// Agent identities with no delegated permission grant: their OBO fails with AADSTS65001.
     pub no_consent: Mutex<HashSet<String>>,
     /// code -> who signs in, the link's PKCE challenge, the audience of the token it redeems for.
@@ -261,7 +258,9 @@ pub struct FakeEntra {
 pub type Code = (String, String, String);
 
 pub const BLUEPRINT: &str = "blueprint-app-id";
-pub const UAMI: &str = "uami-client-id";
+/// ms-broker's SPIRE JWT-SVID as the fake tenant trusts it (the blueprint's and the link app's
+/// federated credential).
+pub const SVID: &str = "spire-jwt-svid";
 pub const LINK_APP: &str = "link-app-id";
 pub const CALLBACK: &str = "https://lab.example/link/m365/callback";
 pub const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -330,11 +329,11 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
     if get("client_assertion_type") != JWT_BEARER || form.contains_key("client_secret") {
         return bad("invalid_client", 7000216);
     }
-    let imds_assertion = fake.imds.lock().unwrap().iter().any(|t| t == get("client_assertion"));
+    let svid_assertion = get("client_assertion") == SVID;
     let link_scope = format!("api://{BLUEPRINT}/access_as_user offline_access");
     match get("grant_type") {
         "authorization_code" => {
-            if get("client_id") != LINK_APP || !imds_assertion {
+            if get("client_id") != LINK_APP || !svid_assertion {
                 return bad("invalid_client", 700016);
             }
             if get("redirect_uri") != CALLBACK || get("scope") != format!("{link_scope} openid") {
@@ -352,7 +351,7 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
             ok(&access, Some(&rt))
         }
         "refresh_token" => {
-            if get("client_id") != LINK_APP || !imds_assertion {
+            if get("client_id") != LINK_APP || !svid_assertion {
                 return bad("invalid_client", 700016);
             }
             fake.refresh_calls.fetch_add(1, Ordering::SeqCst);
@@ -377,7 +376,7 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
         "client_credentials" => {
             if get("client_id") != BLUEPRINT
                 || get("scope") != "api://AzureADTokenExchange/.default"
-                || !imds_assertion
+                || !svid_assertion
                 || get("fmi_path").is_empty()
             {
                 return bad("invalid_client", 700027);
@@ -420,28 +419,10 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
     }
 }
 
-/// Serves [`FakeEntra`] for `tenant_id`; returns its base URL (also the IMDS URL).
+/// Serves [`FakeEntra`] for `tenant_id`; returns its base URL.
 pub async fn fake_entra(tenant_id: &str) -> (String, Arc<FakeEntra>) {
-    use axum::http::{HeaderMap, StatusCode};
     let fake = Arc::new(FakeEntra::default());
-    let imds = {
-        let fake = fake.clone();
-        move |headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
-            let fake = fake.clone();
-            async move {
-                assert_eq!(headers.get("metadata").and_then(|v| v.to_str().ok()), Some("true"));
-                assert_eq!(q.get("api-version").map(String::as_str), Some("2018-02-01"));
-                assert_eq!(q.get("resource").map(String::as_str), Some("api://AzureADTokenExchange"));
-                assert_eq!(q.get("client_id").map(String::as_str), Some(UAMI));
-                if let Some(s) = *fake.imds_status.lock().unwrap() {
-                    return (StatusCode::from_u16(s).unwrap(), axum::Json(json!({"error": "unavailable"})));
-                }
-                let t = fake.issue("imds");
-                fake.imds.lock().unwrap().push(t.clone());
-                (StatusCode::OK, axum::Json(json!({"access_token": t, "expires_in": "86399", "token_type": "Bearer"})))
-            }
-        }
-    };
+    fake.secrets.lock().unwrap().push(SVID.into());
     let token = {
         let fake = fake.clone();
         move |axum::Form(form): axum::Form<HashMap<String, String>>| {
@@ -451,7 +432,6 @@ pub async fn fake_entra(tenant_id: &str) -> (String, Arc<FakeEntra>) {
     };
     let app = axum::Router::new()
         .route("/keys", axum::routing::get(|| async { axum::Json(tenant().jwks.clone()) }))
-        .route("/metadata/identity/oauth2/token", axum::routing::get(imds))
         .route(&format!("/{tenant_id}/oauth2/v2.0/token"), axum::routing::post(token));
     (spawn(app).await, fake)
 }

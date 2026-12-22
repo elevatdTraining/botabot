@@ -3,8 +3,9 @@
 The lab runs Botabot's agents on anvil-lab, the EKS cluster shared with anvil (kube context
 `anvil-lab`): kagent 1.0.1, Agent Substrate (gVisor sandboxes) and agentgateway v1.8.1, installed by
 anvil. People sign in with Microsoft Entra ID, and every path out of a sandbox goes through a
-gateway we run. Until 2026-12-22 it ran on an Azure VM with kind (`lab/vm.sh`); the VM is
-deallocated and kept as the rollback (`lab/vm.sh start`, then `lab/vm.sh tailnet`).
+gateway we run. Until 2026-12-22 it ran on a kind cluster on an Azure VM; that path is retired
+(the VM is deallocated, and its scripts are gone from the repo: see git history before Task 9 of
+`docs/superpowers/plans/2026-12-22-lab-on-eks.md` if you ever need them).
 
 ```
 Botabot ──(Entra sign-in)──► botabot.<tailnet>.ts.net ── kagent gateway (token, role) ──► kagent controller
@@ -15,23 +16,21 @@ Botabot ──(Entra sign-in)──► botabot.<tailnet>.ts.net ── kagent ga
 
 | Piece | Version | Notes |
 | --- | --- | --- |
-| Cluster | EKS `anvil-lab` (us-east-2) | anvil's; Botabot applies `lab/cluster/` on top. The Azure VM (`lab/vm.sh`) is deallocated. |
+| Cluster | EKS `anvil-lab` (us-east-2) | anvil's; Botabot applies `lab/cluster/` on top. |
 | kagent | 1.0.1 | trusted-proxy mode: the user comes from the gateway-checked token |
 | agentgateway | v1.8.1 | `llm`, `kagent`, `kagent-runtime`, `tools`, `git`, `anthropic-wif` |
-| Entra | Free tenant + Agent ID | Entra **Agent ID**: blueprint `botabot-lab-agents`, one agent identity per kagent agent (assistant, mail, probe, delegate-probe, mail-probe), credential = the VM's managed identity `botabot-lab-broker` (no secret). `botabot-lab-link` is the app for the one-time "Connect Microsoft 365" sign-in. See `docs/wiki/Agent-Identity.md`. |
+| Entra | Free tenant + Agent ID | Entra **Agent ID**: blueprint `botabot-lab-agents`, one agent identity per kagent agent (assistant, mail, probe, delegate-probe, mail-probe), credential = ms-broker's SPIRE JWT-SVID (`spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker`, issuer `https://oidc.lab.anvilruntime.com`), federated: no secret. `botabot-lab-link` is the app for the one-time "Connect Microsoft 365" sign-in. See `docs/wiki/Agent-Identity.md`. |
 | Tailscale | anvil's operator, chart 1.106.6 | Botabot's entry point is the Ingress `botabot` (`lab/cluster/tailnet.yaml`); the tailnet itself is code in `infra/tailnet` |
 
 ## Where things are
 
 | Path | What |
 | --- | --- |
-| `lab/vm.sh` | The Azure VM (deallocated; the rollback): create, start, stop, destroy, publish it on the tailnet (`tailnet`) |
 | `lab/tofu/` | The Entra side: server API and roles, the Botabot app, the Agent ID blueprint and agent identities (`agents.tf`), the link app (`link.tf`), test users → `lab/out/` |
-| `lab/kind.yaml`, `lab/cluster/install/` | The kind cluster and the base install: Agent Substrate and kagent (helm) |
+| `lab/cluster/install/values/` | The kagent and Agent Substrate helm values anvil installs with (`install.sh` there is the old kind install, kept for reference) |
 | `lab/cluster/` | Everything applied on top, with its own README ("Apply order on anvil-lab") |
 | `lab/attic/` | Attic, Forge's Nix cache, and `push.sh` (an in-cluster Job that builds and pushes the starter's closure) |
 | `lab/isolation.sh` | The isolation proof, run inside a live sandbox, including delegation and confirmations (`MAIL_REQUIRE_LINK=1` once connected). See `docs/wiki/Isolation.md`. |
-| `lab/tailscale-operator.sh` | The Tailscale Kubernetes operator |
 | `lab/harness/`, `lab/harness-noshell/`, `lab/harness-assistant/`, `lab/llm-guard/`, `lab/git-broker/` | Images the cluster builds: the locked Claude Code runtime, the same with no built-in tools, so no shell or file access (for `mail`), the same allowing the assistant's MCP tools and AskUserQuestion (for `assistant`), the model-request guard, the git broker |
 | `connectors/polygon/` | The Polygon MCP server (Rust) |
 | `connectors/ms-broker/`, `connectors/mail/`, `connectors/delegate/` | The Microsoft 365 broker (Agent ID exchange, link, taint, confirmations), the mail connector, and `delegate-mcp` (`ask_agent`) (Rust) |
@@ -53,9 +52,9 @@ In Botabot: sign in with Entra ID, add a **kagent** session pointing at
 `https://botabot.snowy-geological.ts.net` (the Tailscale Ingress, `lab/cluster/tailnet.yaml`),
 and pick an agent (`kagent/assistant`, `kagent/forge`, `kagent/k8s-helper`, `kagent/mail`). Mail needs a one-time "Connect Microsoft 365" in the app (Settings).
 
-`kubectl --context anvil-lab ...` (over the tailnet, through anvil's API server proxy). The lab's
-scripts that still ssh to the VM (`lab/isolation.sh`, `lab/egress-check.sh` and the other checks)
-move to anvil-lab separately.
+`kubectl --context anvil-lab ...` (over the tailnet, through anvil's API server proxy). The checks
+(`lab/isolation.sh`, `lab/egress-check.sh` and the gateway checks) run from your Mac against that
+context.
 
 ## Building it from scratch
 
@@ -67,15 +66,15 @@ move to anvil-lab separately.
 4. `infra/tailnet` (`tofu apply`): the tailnet policy that keeps `tag:botabot-lab` owner-only.
 5. `lab/isolation.sh` must pass.
 
-(The Azure VM was built with `lab/vm.sh create` and `lab/cluster/install/install.sh` on kind.)
-
 ## Teardown
 
 ```sh
 kubectl --context anvil-lab delete -f lab/cluster/tailnet.yaml   # off the tailnet first
-lab/vm.sh destroy               # deletes the Azure resource group: the old VM and its disk
 cd lab/tofu && tofu destroy     # deletes the Entra objects
 ```
+
+The retired Azure VM is deleted by hand, once: `az group delete -n botabot-lab-rg` (the VM, its
+disk and network). `lab/tofu` no longer manages anything in it.
 
 The tailnet stack (`infra/tailnet`) is separate on purpose: tearing down the lab never touches
 the rest of your tailnet. Remove the lab's pieces from it by hand if you're done for good.
