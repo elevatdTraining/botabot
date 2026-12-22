@@ -1,5 +1,5 @@
 //! The Microsoft 365 link, the Agent ID exchange and both ext_authz purposes, end to end against a
-//! fake kagent, a fake Entra (token endpoint, JWKS, IMDS) and an in-memory store.
+//! fake kagent, a fake Entra (token endpoint, JWKS) and an in-memory store.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
-use crate::agentid::{AgentIds, BlueprintCredential as _, FileCredential, ImdsCredential, StaticCredential};
+use crate::agentid::{AgentIds, BlueprintCredential as _, FileCredential, StaticCredential};
 use crate::identity::Identity;
 use crate::store::{Link, LinkStore, MemoryStore};
 use crate::testutil::{self, BLUEPRINT, CALLBACK, FakeEntra, FakeSession, ISSUER, LINK_APP, creator_id, jwt};
@@ -67,6 +67,17 @@ fn agent_ids() -> AgentIds {
     ids
 }
 
+/// A file holding [`testutil::SVID`], as spiffe-helper keeps ms-broker's JWT-SVID. One per call:
+/// tests run in parallel, and rewriting a shared file races its readers.
+fn svid_file() -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("ms-broker-svid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("token-{}", N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::write(&path, format!("{}\n", testutil::SVID)).unwrap();
+    path
+}
+
 fn config(entra_url: &str, ttl: Duration) -> Config {
     Config {
         entra_audience: AUDIENCE.into(),
@@ -80,9 +91,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         charts_from: crate::charts_from(None),
         server_scope: SERVER_SCOPE.into(),
         agent_ids: agent_ids(),
-        uami_client_id: testutil::UAMI.into(),
-        assertion_file: None,
-        imds_url: entra_url.into(),
+        assertion_file: svid_file(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
         kagent_gateway_url: "http://127.0.0.1:9".into(),
     }
@@ -385,12 +394,12 @@ async fn callback_stores_refresh_token() {
     assert!(lab.entra.refresh.lock().unwrap().contains_key(link.refresh_token.expose_secret()));
     assert!(link.linked_at.ends_with('Z'), "{}", link.linked_at);
 
-    // The redemption: the link app, with the managed identity's token as its credential.
+    // The redemption: the link app, with the SPIRE JWT-SVID as its credential.
     let reqs = lab.entra.requests.lock().unwrap().clone();
     let redeem = reqs.iter().find(|f| f["grant_type"] == "authorization_code").unwrap();
     assert_eq!(redeem["client_id"], LINK_APP);
     assert_eq!(redeem["client_assertion_type"], testutil::JWT_BEARER);
-    assert_eq!(&redeem["client_assertion"], &lab.entra.imds.lock().unwrap()[0]);
+    assert_eq!(redeem["client_assertion"], testutil::SVID);
     assert!(!redeem.contains_key("client_secret"));
 
     let s = lab.link("GET", "/link/m365/status", Some(&botabot("oid-a"))).await;
@@ -419,11 +428,11 @@ async fn mail_authz_returns_agent_token_not_assertion() {
     assert_eq!(lab.issued_to(&r), (MAIL_ID.into(), "oid-a".into(), MAIL_SCOPE.into()));
     let grants = lab.entra.grants();
     assert_eq!(grants, ["refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer"]);
-    // The refresh: the link app, its credential the IMDS token, the blueprint's scope.
+    // The refresh: the link app, its credential the JWT-SVID, the blueprint's scope.
     let reqs = lab.entra.requests.lock().unwrap().clone();
     assert_eq!(reqs[0]["client_id"], LINK_APP);
     assert_eq!(reqs[0]["scope"], format!("api://{BLUEPRINT}/access_as_user offline_access"));
-    assert_eq!(&reqs[0]["client_assertion"], &lab.entra.imds.lock().unwrap()[0]);
+    assert_eq!(reqs[0]["client_assertion"], testutil::SVID);
     // Cached: a second call makes no request.
     let r2 = lab.authz(Some(&actor("a"))).await;
     assert_eq!(r2.bearer(), r.bearer());
@@ -701,7 +710,7 @@ async fn authz_concurrent_refresh_is_single_flight() {
 async fn authz_refresh_survives_a_cancelled_call() {
     let lab = lab().await;
     let old_rt = lab.linked("oid-a").await;
-    // Warm the session lookup and the IMDS token, so the call below is in Entra's 100 ms refresh
+    // Warm the session lookup and the credential, so the call below is in Entra's 100 ms refresh
     // when it's dropped.
     lab.broker.identity.owner(&actor("a")).await.unwrap();
     lab.broker.agents.credential.assertion().await.unwrap();
@@ -826,7 +835,7 @@ fn env(over: &[(&str, Option<&str>)]) -> impl Fn(&str) -> Option<String> {
         ("CALLBACK_URL", CALLBACK),
         ("BLUEPRINT_APP_ID", "0b1c-bp"),
         ("AGENT_IDS", "kagent/mail=aa-1,kagent/assistant=bb-2"),
-        ("UAMI_CLIENT_ID", "cc-3"),
+        ("BLUEPRINT_ASSERTION_FILE", "/run/spire/jwt/token"),
         ("SERVER_SCOPE", SERVER_SCOPE),
         ("PERSON_CLIENTS", "dd-4, 04b07795-8ddb-461a-bbee-02f9e1bf7b46"),
     ]
@@ -848,10 +857,9 @@ fn from_env_reads_every_setting() {
     assert_eq!((c.tenant_id.as_str(), c.link_app_id.as_str()), (TENANT, LINK_APP));
     assert_eq!(c.agent_ids.blueprint, "0b1c-bp");
     assert_eq!(c.agent_ids.identity("kagent/assistant"), Some("bb-2"));
-    assert_eq!(c.uami_client_id, "cc-3");
+    assert_eq!(c.assertion_file, std::path::Path::new("/run/spire/jwt/token"));
     assert_eq!(c.server_scope, SERVER_SCOPE);
     assert_eq!(c.token_base_url, "https://login.microsoftonline.com");
-    assert_eq!(c.imds_url, crate::DEFAULT_IMDS_URL);
     assert_eq!(c.mail_agents, crate::mail_agents(None));
     assert_eq!(c.delegate_from, crate::delegate_from(None));
     assert_eq!(c.charts_from, crate::charts_from(None));
@@ -863,7 +871,6 @@ fn from_env_reads_every_setting() {
         ("DELEGATE_FROM", Some("kagent/assistant")),
         ("CHARTS_FROM", Some("kagent/assistant")),
         ("MAIL_AGENTS", Some("kagent/mail")),
-        ("IMDS_URL", Some("http://127.0.0.1:1/")),
         ("TOKEN_BASE_URL", Some("http://127.0.0.1:2/")),
         ("KAGENT_GATEWAY_URL", Some("http://127.0.0.1:3/")),
     ]))
@@ -872,14 +879,15 @@ fn from_env_reads_every_setting() {
     assert_eq!(c.delegate_from, ["kagent/assistant"]);
     assert_eq!(c.charts_from, ["kagent/assistant"]);
     assert_eq!(c.mail_agents, ["kagent/mail"]);
-    assert_eq!((c.imds_url.as_str(), c.token_base_url.as_str()), ("http://127.0.0.1:1", "http://127.0.0.1:2"));
+    assert_eq!(c.token_base_url, "http://127.0.0.1:2");
 }
 
 /// Agent ID's settings go together: the link, mail and delegation all need every one of them, so
 /// a broker with only some (or none) refuses to start, naming what's missing.
 #[test]
 fn from_env_agent_id_settings_all_or_none_refused() {
-    let agent_id = ["BLUEPRINT_APP_ID", "AGENT_IDS", "UAMI_CLIENT_ID", "LINK_APP_ID", "SERVER_SCOPE", "PERSON_CLIENTS"];
+    let agent_id =
+        ["BLUEPRINT_APP_ID", "AGENT_IDS", "BLUEPRINT_ASSERTION_FILE", "LINK_APP_ID", "SERVER_SCOPE", "PERSON_CLIENTS"];
     for k in agent_id.iter().chain(&["ENTRA_AUDIENCE", "TENANT_ID", "CALLBACK_URL"]) {
         for v in [None, Some("  ")] {
             let e = Config::from_lookup(env(&[(k, v)])).unwrap_err().to_string();
@@ -893,7 +901,7 @@ fn from_env_agent_id_settings_all_or_none_refused() {
         ("TENANT_ID", "tenant/../x"),
         ("BLUEPRINT_APP_ID", "bp/../x"),
         ("AGENT_IDS", "kagent/mail"),
-        ("IMDS_URL", "file:///etc/passwd"),
+        ("TOKEN_BASE_URL", "file:///etc/passwd"),
         ("SERVER_SCOPE", "https://graph.microsoft.com/.default"),
         ("SERVER_SCOPE", "api://botabot-server"),
         ("SERVER_SCOPE", "api://botabot server/access_as_user"),
@@ -935,14 +943,12 @@ async fn agent_token_does_three_steps() {
     let token = lab.token("kagent/mail", "oid-sam", Purpose::Mail).await.unwrap();
     assert!(token.starts_with(&format!("obo-{MAIL_ID}-user-oid-sam-")), "{token}");
 
-    let imds = lab.entra.imds.lock().unwrap().clone();
-    assert_eq!(imds.len(), 1, "one IMDS call");
     let reqs = lab.entra.requests.lock().unwrap().clone();
     assert_eq!(lab.entra.grants(), [CC, OBO], "T1, then OBO");
     let (t1, obo) = (&reqs[0], &reqs[1]);
     assert_eq!(t1["client_id"], BLUEPRINT);
     assert_eq!(t1["client_assertion_type"], testutil::JWT_BEARER);
-    assert_eq!(t1["client_assertion"], imds[0], "the blueprint's credential is the IMDS token");
+    assert_eq!(t1["client_assertion"], testutil::SVID, "the blueprint's credential is the JWT-SVID");
     assert_eq!(t1["scope"], "api://AzureADTokenExchange/.default");
     assert_eq!(t1["fmi_path"], MAIL_ID);
     let issued: Vec<String> = lab.entra.t1s.lock().unwrap().keys().cloned().collect();
@@ -955,7 +961,7 @@ async fn agent_token_does_three_steps() {
     assert_eq!(obo["requested_token_use"], "on_behalf_of");
     assert!(!obo.contains_key("fmi_path") && !t1.contains_key("assertion"));
 
-    // Nothing secret in the logs: not the IMDS token, T1, the user's token or the result.
+    // Nothing secret in the logs: not the JWT-SVID, T1, the user's token or the result.
     let mut secrets = lab.entra.secrets.lock().unwrap().clone();
     secrets.push(person("oid-sam").token.expose_secret().to_string());
     for line in testutil::log_lines() {
@@ -972,7 +978,7 @@ async fn t1_cached_per_agent() {
     lab.token("kagent/mail", "oid-jamie", Purpose::Mail).await.unwrap();
     assert_eq!(lab.count(CC), 1, "one T1 for two calls as the same agent");
     assert_eq!(lab.count(OBO), 2);
-    // Another agent gets its own T1, for its own identity; the IMDS token is reused.
+    // Another agent gets its own T1, for its own identity, with the same JWT-SVID.
     lab.token("kagent/assistant", "oid-sam", Purpose::Delegate).await.unwrap();
     assert_eq!(lab.count(CC), 2);
     let reqs = lab.entra.requests.lock().unwrap().clone();
@@ -980,7 +986,6 @@ async fn t1_cached_per_agent() {
     assert_eq!(last_t1["fmi_path"], ASSIST_ID);
     assert_eq!(reqs.last().unwrap()["client_id"], ASSIST_ID);
     assert_eq!(reqs.last().unwrap()["scope"], SERVER_SCOPE);
-    assert_eq!(lab.entra.imds.lock().unwrap().len(), 1, "IMDS token cached");
 }
 
 #[tokio::test]
@@ -1020,7 +1025,6 @@ async fn agent_token_concurrent_is_single_flight() {
     assert_eq!(tokens.len(), 1);
     assert_eq!(lab.count(CC), 1, "one T1 for ten calls");
     assert_eq!(lab.count(OBO), 1, "one OBO for ten calls");
-    assert_eq!(lab.entra.imds.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1029,7 +1033,6 @@ async fn unknown_agent_refused() {
     let r = lab.token("kagent/forge", "oid-sam", Purpose::Mail).await;
     assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
     assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token request");
-    assert!(lab.entra.imds.lock().unwrap().is_empty(), "no IMDS call");
 }
 
 #[tokio::test]
@@ -1069,23 +1072,6 @@ async fn t1_dropped_only_on_invalid_client() {
     assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_request"), "{r:?}");
     assert!(lab.token("kagent/mail", "oid-y", Purpose::Mail).await.is_ok());
     assert_eq!(lab.count(CC), 2, "the T1 was kept after invalid_request");
-}
-
-#[tokio::test]
-async fn imds_410_and_429_are_retryable() {
-    let (url, fake) = testutil::fake_entra(TENANT).await;
-    let cred = ImdsCredential::new(&url, testutil::UAMI);
-    for (status, retryable) in [(410, true), (429, true), (503, true), (400, false), (404, false)] {
-        *fake.imds_status.lock().unwrap() = Some(status);
-        let r = cred.assertion().await;
-        match r {
-            Err(TokenError::Unreachable(_)) => assert!(retryable, "{status} is a setup problem, not retryable"),
-            Err(TokenError::Refused(_)) => assert!(!retryable, "{status} should be retryable"),
-            other => panic!("{status}: {other:?}"),
-        }
-    }
-    *fake.imds_status.lock().unwrap() = None;
-    assert!(cred.assertion().await.is_ok());
 }
 
 #[tokio::test]
@@ -2583,26 +2569,14 @@ async fn empty_file_is_an_error() {
     assert!(msg.contains("empty") && msg.contains(path.to_str().unwrap()), "{msg}");
 }
 
-#[test]
-fn assertion_file_replaces_uami_setting() {
-    let c = Config::from_lookup(env(&[
-        ("UAMI_CLIENT_ID", None),
-        ("BLUEPRINT_ASSERTION_FILE", Some("/run/spire/jwt/token")),
-    ]))
-    .unwrap();
-    assert_eq!(c.assertion_file.as_deref(), Some(std::path::Path::new("/run/spire/jwt/token")));
-    assert!(Config::from_lookup(env(&[("UAMI_CLIENT_ID", None)])).is_err());
-}
-
-/// With `assertion_file` set the broker presents the file's contents, and never asks IMDS.
+/// The broker presents the assertion file's contents, whatever they are, re-read on each use.
 #[tokio::test]
 async fn broker_with_assertion_file_presents_it_as_client_assertion() {
     let lab = lab().await;
     let path = scratch_file("broker");
     std::fs::write(&path, "spire-jwt-svid\n").unwrap();
     let mut cfg = lab.broker.config().clone();
-    cfg.assertion_file = Some(path.clone());
-    cfg.uami_client_id = String::new();
+    cfg.assertion_file = path.clone();
     let b = Broker::new(
         cfg,
         Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
@@ -2615,5 +2589,4 @@ async fn broker_with_assertion_file_presents_it_as_client_assertion() {
     let reqs = lab.entra.requests.lock().unwrap().clone();
     let t1 = reqs.iter().find(|r| r.get("grant_type").map(String::as_str) == Some("client_credentials")).unwrap();
     assert_eq!(t1.get("client_assertion").map(String::as_str), Some("spire-jwt-svid"));
-    assert!(lab.entra.imds.lock().unwrap().is_empty(), "IMDS was used");
 }
