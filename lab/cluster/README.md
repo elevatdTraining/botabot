@@ -50,7 +50,7 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 `${pending_ttl}` is the refresher's own shell variable).
 
 1. Checks: `lab/cluster/eks-values.sh --check`, `python3 lab/cluster/egress.py --check`.
-2. The Namespace documents of `charts`, `delegate`, `git-broker`, `llm-guard`, `mail`, `meter`,
+2. The Namespace documents of `charts`, `delegate`, `events`, `git-broker`, `llm-guard`, `mail`, `meter`,
    `polygon`, `lab/attic/attic.yaml` and `lab/attic/push-job.yaml` (only those documents, so the
    namespaces exist with their pod-security labels before anything else).
 3. `egress.yaml` (it covers every Botabot namespace, so they must exist; nothing else runs yet),
@@ -90,18 +90,34 @@ yaml` lists Botabot's ClusterIPs and 172.20.0.10 on 53 (`egress.head`), and
 ## Events (the event broker)
 
 `events.yaml` needs `lab/aws/events` applied with `eks_cluster_name = "anvil-lab"` (the queue, and
-the Pod Identity association `events/event-broker` → `botabot-event-broker`) and `egress.yaml`
-with the `events` namespace (its default-deny, and `egress-aws-event-broker`: SQS's endpoint and
-Pod Identity's agent; the gateways' `egress-in-cluster` gains `events` too). Then, from the repo
-root (`tofu output` needs the state, which is initialised in the main checkout):
+the Pod Identity association `events/event-broker` → `botabot-event-broker`). The broker must
+never start without its egress policy, so the order is: the `events` Namespace document alone,
+then `egress.yaml` (the namespace's default-deny and `egress-aws-event-broker`: SQS's endpoint and
+Pod Identity's agent; the gateways' `egress-in-cluster` gains `events` too), then the rest of
+`events.yaml`, then `kagent-gateway.yaml`. The `tailscale` namespace's policies in `egress.yaml`
+still follow step 13's timing: on their own, watching kubectl and the tailnet URL. From the repo
+root (`tofu output` needs the state, which is initialised in the main checkout), `kubectl diff`
+before each apply:
 
 ```sh
+k() { kubectl --context anvil-lab "$@"; }
+# ns_docs yes|no: the documents of stdin that are (yes) or aren't (no) the Namespace.
+ns_docs() { python3 -c 'import sys; w = sys.argv[1] == "yes"; d = sys.stdin.read().split("\n---\n")
+print("\n---\n".join(x for x in d if ("\nkind: Namespace\n" in "\n" + x + "\n") == w))' "$1"; }
 QUEUE_URL=$(cd lab/aws/events && nix develop ../../.. -c tofu output -raw queue_url) \
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
 AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) BOTABOT_CLIENT_ID=$(jq -r .botabot_client_id lab/out/lab.json) \
-  envsubst '$QUEUE_URL $ISSUER $JWKS_URI $AUDIENCE $BOTABOT_CLIENT_ID' < lab/cluster/events.yaml |
-  kubectl --context anvil-lab apply -f -
-kubectl --context anvil-lab apply -f lab/cluster/kagent-gateway.yaml   # the route's `events` rule
+  envsubst '$QUEUE_URL $ISSUER $JWKS_URI $AUDIENCE $BOTABOT_CLIENT_ID' < lab/cluster/events.yaml > /tmp/events.yaml
+# 1. the Namespace document only
+ns_docs yes < /tmp/events.yaml | k apply -f -
+# 2. egress.yaml without the tailscale namespace's policies (those at step 13's timing)
+python3 -c 'import sys; d = open(sys.argv[1]).read().split("\n---\n")
+print("\n---\n".join(x for x in d[1:] if "\"namespace\": \"tailscale\"" not in x))' lab/cluster/egress.yaml | k apply -f -
+# 3. the rest of events.yaml
+ns_docs no < /tmp/events.yaml | k apply -f -
+# 4. the route's `events` rule
+k apply -f lab/cluster/kagent-gateway.yaml
+rm /tmp/events.yaml
 ```
 
 Then the broker is Ready (`kubectl -n events get pods`), its log shows no `queue drain failed`, and

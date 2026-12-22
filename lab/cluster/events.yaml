@@ -159,11 +159,16 @@ spec:
     - {group: "", kind: Service, name: event-broker}
 ---
 # /events: Botabot.Admin, and only the Botabot app's own tokens (azp). kagent-entra (kagent-auth.yaml)
-# covers the whole route with "User or Admin"; this policy, on the `events` section, repeats the
-# JWT provider so it holds whether agentgateway merges the route's and the section's policies
-# (then both must pass: Admin and the app) or lets the section's replace the route's (then this
-# alone, and it checks the token itself). No token or a bad one: 401; a valid token without both:
-# 403. The broker needs no token, so it isn't forwarded.
+# covers the whole route with an Allow for "User or Admin". This policy, on the `events` section,
+# is a Deny of everything else, so it holds however agentgateway combines the two:
+#   - both kept, all must pass (AND): kagent-entra's Allow and this Deny's "not denied";
+#   - both kept, any Allow lets a request in (OR): a Deny that matches still refuses it, so a
+#     Botabot.User token can't ride in on kagent-entra's Allow (an Allow here could be outvoted);
+#   - this section's policy replaces the route's: this Deny alone, with its own JWT provider
+#     (repeated for that case, so the token is still checked; Strict: no token or a bad one, 401).
+# The has() guards keep the expression from erroring on a token without roles or azp: such a
+# token is denied, never let through by an evaluation error. A valid token without both: 403.
+# The broker needs no token, so it isn't forwarded (preserveToken: false).
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -183,7 +188,7 @@ spec:
             remote:
               url: ${JWKS_URI}
     authorization:
-      action: Allow
+      action: Deny
       policy:
         matchExpressions:
-          - '"Botabot.Admin" in jwt.roles && jwt.azp == "${BOTABOT_CLIENT_ID}"'
+          - '!(has(jwt.roles) && "Botabot.Admin" in jwt.roles && has(jwt.azp) && jwt.azp == "${BOTABOT_CLIENT_ID}")'
