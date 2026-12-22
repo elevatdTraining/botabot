@@ -36,7 +36,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: guard
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/llm-guard@sha256:12f8dcaf20a5093272ced2b65e9c4460ddb53a2c786278b57fe1bd1ffe27c4fb
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/llm-guard@sha256:f01c34f2f529d84d2a50ef0b46de7d33a900fd95a7ab9b6a6b67bc33fc354ccb
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:

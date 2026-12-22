@@ -48,7 +48,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: charts-mcp
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/charts-mcp@sha256:6fd7deec40f7be9bb436a2005b1905f18a69a30e915e9a3baca6de7cb64b3c22
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/charts-mcp@sha256:81b3b20a85defa98a83cab1a2a199af8333b5de3640180052786b28cb1d0a0f7
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
