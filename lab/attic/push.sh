@@ -39,7 +39,7 @@ k() { kubectl --context "$CTX" "$@"; }
 here=$(cd "$(dirname "$0")" && pwd)
 
 # The token must be there and non-empty (its length is checked, never its value).
-len=$(k -n attic-push get secret attic-push-token -o jsonpath='{.data.token}' 2>/dev/null | wc -c | tr -d ' ')
+len=$({ k -n attic-push get secret attic-push-token -o jsonpath='{.data.token}' 2>/dev/null || true; } | wc -c | tr -d ' ')
 [ "${len:-0}" -gt 8 ] || {
   echo "no usable Secret attic-push/attic-push-token (missing or empty): see this script's head comment;" \
        "delete an empty one before making it again" >&2; exit 1; }
