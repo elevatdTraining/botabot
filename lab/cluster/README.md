@@ -104,7 +104,8 @@ k() { kubectl --context anvil-lab "$@"; }
 # ns_docs yes|no: the documents of stdin that are (yes) or aren't (no) the Namespace.
 ns_docs() { python3 -c 'import sys; w = sys.argv[1] == "yes"; d = sys.stdin.read().split("\n---\n")
 print("\n---\n".join(x for x in d if ("\nkind: Namespace\n" in "\n" + x + "\n") == w))' "$1"; }
-QUEUE_URL=$(cd lab/aws/events && nix develop ../../.. -c tofu output -raw queue_url) \
+# nix develop prints its shell banner on stdout, so take the JSON only (a -raw value would include the banner).
+QUEUE_URL=$(cd lab/aws/events && nix develop ../../.. -c tofu output -json 2>/dev/null | sed -n "/^{/,\$p" | jq -r .queue_url.value) \
 ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
 AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) BOTABOT_CLIENT_ID=$(jq -r .botabot_client_id lab/out/lab.json) \
   envsubst '$QUEUE_URL $ISSUER $JWKS_URI $AUDIENCE $BOTABOT_CLIENT_ID' < lab/cluster/events.yaml > /tmp/events.yaml
