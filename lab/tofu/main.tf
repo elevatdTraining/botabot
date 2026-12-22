@@ -302,6 +302,14 @@ resource "azuread_app_role_assignment" "server_owner_user" {
   resource_object_id  = azuread_service_principal.server.object_id
 }
 
+# The lab's owners are also its admins: /events (lab/cluster/events.yaml) needs Botabot.Admin.
+resource "azuread_app_role_assignment" "server_owner_admin" {
+  for_each            = toset(local.owners)
+  app_role_id         = random_uuid.server_role_admin.result
+  principal_object_id = each.value
+  resource_object_id  = azuread_service_principal.server.object_id
+}
+
 # ---------------------------------------------------------------------------
 # Botabot desktop app (public client, auth code + PKCE on a loopback port)
 # ---------------------------------------------------------------------------
