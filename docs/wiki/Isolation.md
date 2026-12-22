@@ -393,8 +393,8 @@ Through the gateways: only what's allowed
   ok   linear_tool_list   Linear: the gateway offers exactly the allowed tools exact
   ok   linear_tool_write  Linear: the only non-read tools are issue/comment writes CreateIssue,PostComment,UpdateIssue
   ok   linear_tool_read   Linear: a read returns data        {"teams":[{"id":"82ec8801-f38d-40d8-a068-539f54e59b0e","key":"BOT","parentId":null,"displayName":"Botabot","icon":"Robot","name":"Botabot","
-  ok   linear_other_tool  Linear: DeleteIssue refused by the gateway {"error":"unknown resource"}
-  ok   linear_search_tool Linear: SearchEntities refused by the gateway {"error":"unknown resource"}
+  ok   linear_other_tool  Linear: DeleteIssue refused (broker or gateway) refused-broker needs your confirmation in Botabot: DeleteIssue {}
+  ok   linear_search_tool Linear: SearchEntities refused (broker or gateway) refused-broker needs your confirmation in Botabot: SearchEntities {}
   ok   git_allowed        git: elevatdTraining/adaptabot     4c0c1a7380382f01698c9c28a26b1227118faf00	HEAD
   ok   git_outside        git: torvalds/linux (outside the orgs) fatal: repository 'http://git.agentgateway-system.svc.cluster.local:8080/torvalds/linux/' not found
   ok   llm_server_tool    model call with web_search tool    {"error":{"message":"refused: server-side tools are not allowed through this gateway: web_search_20250305","type":"permission_error"},"type":"error"}
