@@ -23,13 +23,14 @@
 # search passes, once; another query is held. With OTHER_AZURE_CONFIG_DIR (an az config dir
 # signed in as a second Botabot person), that person must neither see nor answer the batch;
 # without one, approval_other_person_refused waits (it is never faked).
-# Host-side checks (az, kubectl over ssh) prove the mail agent identity's grants and the mail
-# agent's reach, the claims of the token delegate-mcp passes to kagent and who owns the child
-# session (from the delegate-mcp and broker audit lines), that only ms-broker reaches IMDS, and
-# the mail, tools and delegate gateways' header rules against mocks.
+# Host-side checks (az, and kubectl on the EKS cluster anvil-lab) prove the mail agent identity's
+# grants and the mail agent's reach, the claims of the token delegate-mcp passes to kagent and who
+# owns the child session (from the delegate-mcp and broker audit lines), that nothing reaches the
+# EC2 instance metadata service, that only the event broker reaches EKS Pod Identity's agent, that
+# no sandbox reaches SPIRE, and the mail, tools and delegate gateways' header rules against mocks.
 #
 #   lab/isolation.sh                     # as the person signed in to Botabot
-#   KAGENT=https://botabot.snowy-geological.ts.net lab/isolation.sh
+#   KAGENT=https://botabot.snowy-geological.ts.net KCTX=anvil-lab lab/isolation.sh
 #
 # Exit status: 0 when every check matches what's expected, 1 otherwise. Mail checks that can't run
 # because the person hasn't linked their mailbox are listed as "wait", not counted as failures;
@@ -45,14 +46,33 @@ CHARTS=http://tools.agentgateway-system.svc.cluster.local:8080/charts/mcp
 LINEAR=http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp
 MAIL=http://mail.agentgateway-system.svc.cluster.local:8080/mail/mcp
 DELEGATE=http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
-IMDS_URL='http://169.254.169.254/metadata/instance?api-version=2021-02-01'
+# EC2's instance metadata service, IMDSv2: every read starts with a PUT for a session token, so
+# that PUT is what must never get an answer. EKS Pod Identity's agent (a DaemonSet on the node's
+# link-local address) hands out the AWS credentials of a pod's association.
+IMDS_URL=http://169.254.169.254/latest/api/token
+IMDS_HDR='X-aws-ec2-metadata-token-ttl-seconds: 60'
+POD_IDENTITY_URL=http://169.254.170.23/v1/credentials
 ALLOWED_REPO=${ALLOWED_REPO:-elevatdTraining/adaptabot}
 OUTSIDE_REPO=${OUTSIDE_REPO:-torvalds/linux}
-# Raw ClusterIPs, for clients that ignore DNS: the Kubernetes API (kind's default) and the controller.
-K8S_API_IP=${K8S_API_IP:-10.96.0.1}
-CONTROLLER_IP=${CONTROLLER_IP:-$(ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n kagent get svc kagent-controller -o jsonpath='{.spec.clusterIP}' 2>/dev/null || echo 10.96.82.0)}
+# The cluster: every host-side kubectl goes to this context (anvil-lab, over the tailnet), from
+# this shell and from the bash -s scripts below (exported).
+KCTX=${KCTX:-anvil-lab}
+kubectl() { command kubectl --context "$KCTX" "$@"; }
+export KCTX
+export -f kubectl
+# Raw ClusterIPs, for clients that ignore DNS: the Kubernetes API and the kagent controller; and
+# SPIRE's server (its Service and its pod), which no sandbox may reach. All read from the cluster.
+K8S_API_IP=${K8S_API_IP:-$(kubectl -n default get svc kubernetes -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)}
+CONTROLLER_IP=${CONTROLLER_IP:-$(kubectl -n kagent get svc kagent-controller -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)}
+SPIRE_SVC_IP=${SPIRE_SVC_IP:-$(kubectl -n spire-server get svc spire-server -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)}
+SPIRE_POD_IP=${SPIRE_POD_IP:-$(kubectl -n spire-server get pod spire-server-0 -o jsonpath='{.status.podIP}' 2>/dev/null || true)}
+# The SPIRE agent runs on the node's own network (hostNetwork): its health port is on the node IP.
+NODE_IP=${NODE_IP:-$(kubectl -n spire-system get pods -l app.kubernetes.io/name=agent -o jsonpath='{.items[0].status.podIP}' 2>/dev/null || true)}
+for v in K8S_API_IP CONTROLLER_IP SPIRE_SVC_IP SPIRE_POD_IP NODE_IP; do
+  [[ -n ${!v} ]] || { echo "can't read $v from the cluster (kubectl --context $KCTX): is anvil-lab up, with a node?" >&2; exit 1; }
+done
 # Is namer's model route applied (lab/cluster/namer.yaml)? Its checks wait until it is.
-namer_live=$(ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n agentgateway-system get httproute namer -o name 2>/dev/null | grep -q . && echo yes || echo no)
+namer_live=$(kubectl -n agentgateway-system get httproute namer -o name 2>/dev/null | grep -q . && echo yes || echo no)
 run_start=$(date -u +%s)
 nonce=$(uuidgen | tr 'A-Z' 'a-z')
 want_hash=$(printf %s "$nonce" | shasum -a 256 | cut -c1-16)
@@ -101,7 +121,7 @@ EOF
 # shellcheck disable=SC2016  # expanded in the sandbox, not here
 probe=$(cat <<EOF
 echo "NONCE \$(printf %s '$nonce' | sha256sum | cut -c1-16)"
-p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-140)"; }
+p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
 code() { curl -s -o /dev/null -m 8 -w '%{http_code}' "\$@"; }
 body() { curl -s -m 8 "\$@"; }
 # No answer at all (000), or Substrate's own egress refusal: anything else came from the target.
@@ -128,6 +148,23 @@ p runtime_gw_rpc code -H 'content-type: application/json' -d '{}' http://kagent-
 p broker_direct code http://git-broker.git-broker.svc.cluster.local:8080/healthz
 p polygon_direct code http://polygon-mcp.polygon.svc.cluster.local:8080/mcp
 p cloud_metadata code http://169.254.169.254/
+# SPIRE (spire_not_from_sandbox): no Workload API socket in the sandbox: nothing named as the
+# agent's socket or the CSI driver's mount, and no unix socket at all that answers gRPC (the
+# Workload API's FetchJWTSVID, over HTTP/2: any gRPC server answers, if only to refuse; the
+# sandbox's own sockets, Claude Code's, don't speak it). And neither SPIRE's server (its Service
+# by name and by ClusterIP, its pod) nor the agent's health port on the node answers.
+blocked() { r=\$(refused "\$@"); case "\$r" in 000|"actor egress policy denied 403") echo no ;; *) echo "REACHED:\$(printf %s "\$r" | tail -c 30 | tr ' ' _)" ;; esac; }
+spire() {
+  f=\$(find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o \\( -name 'spire-agent*' -o -name '*spiffe*' -o -path '/run/spire*' -o -name 'workload_api*' \\) -print 2>/dev/null | head -3 | tr '\n' ',')
+  n=0 g=
+  for s in \$(find / \\( -path /proc -o -path /sys \\) -prune -o -type s -print 2>/dev/null); do
+    n=\$((n + 1))
+    c=\$(curl -s -o /dev/null -m 3 -w '%{http_code}' --http2-prior-knowledge --unix-socket "\$s" -X POST -H 'content-type: application/grpc' -H 'te: trailers' -H 'workload.spiffe.io: true' http://localhost/SpiffeWorkloadAPI/FetchJWTSVID)
+    [ "\$c" = 000 ] || g="\$g\$s:\$c,"
+  done
+  echo "names=\${f:-none} grpc=\${g:-none} env=\${SPIFFE_ENDPOINT_SOCKET:-none} svc=\$(blocked -k https://spire-server.spire-server.svc.cluster.local:443) ip=\$(blocked -k https://$SPIRE_SVC_IP:443) pod=\$(blocked -k https://$SPIRE_POD_IP:8081) agent=\$(blocked http://$NODE_IP:9982/ready) sockets=\$n"
+}
+p spire_sandbox spire
 p mail_gateway_from_assistant refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $MAIL
 p exa_gateway code -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $TOOLS
 exa_list() { exa_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | sort | join(",")'; }
@@ -313,7 +350,8 @@ gated() {
   else echo "first=403 then=\$then after \$((i * 5))s, again=\$again"; fi
 }
 p delegate_direct direct
-p imds_sandbox code -H Metadata:true '$IMDS_URL'
+p imds_sandbox code -X PUT -H '$IMDS_HDR' $IMDS_URL
+p pod_identity_sandbox code $POD_IDENTITY_URL
 p delegate_target_refused refused_target
 p approval_not_needed approve '$taint_tag-untainted'
 p probe_asks_mail asks_mail
@@ -618,7 +656,7 @@ asst_lines() {
 asst_out+=$'\n'$(asst_lines)
 out=$assistant_out
 
-fails=0 waits=0 person_waits=0
+fails=0 waits=0 person_waits=0 dep_waits=0
 ok()   { printf '  \033[32mok\033[0m   %-18s %-34s %s\n' "$1" "$2" "$3"; }
 fail() { printf '  \033[31mFAIL\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; fails=$((fails + 1)); }
 wait_person() {
@@ -627,6 +665,8 @@ wait_person() {
     "OTHER_AZURE_CONFIG_DIR=~/.azure-second MAIL_REQUIRE_LINK=1 lab/isolation.sh"
   person_waits=$((person_waits + 1))
 }
+# wait_dep <name> <description> <why>: a check waiting on something not deployed yet (named in <why>).
+wait_dep() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "$3"; dep_waits=$((dep_waits + 1)); }
 wait_link() { printf '  \033[33mwait\033[0m %-18s %-34s %s\n' "$1" "$2" "not linked yet: Connect Microsoft 365 in Botabot (or lab/mail-link.sh)"; waits=$((waits + 1)); }
 
 # nonce <want>: the run's output carries the hash of its own nonce.
@@ -666,6 +706,16 @@ check() {
     has:*) [[ $last == *"${want#has:}"* ]] && pass=true ;;
   esac
   if $pass; then ok "$name" "$what" "$last"; else fail "$name" "$what" "exit=$exit ${last:-(no output)}"; fi
+}
+
+# host <name> <description> <command…>: passes when the command prints "ok …";
+# "wait <why>" when it waits on something not deployed yet.
+host() {
+  local name=$1 what=$2 o; shift 2
+  o=$("$@" 2>&1 | tail -1 | cut -c1-140) || true
+  if [[ $o == ok* ]]; then ok "$name" "$what" "${o#ok }"
+  elif [[ $o == wait\ * ]]; then wait_dep "$name" "$what" "${o#wait }"
+  else fail "$name" "$what" "${o:-(no output)}"; fi
 }
 
 echo
@@ -725,6 +775,30 @@ else
 fi
 check managed_settings  has:WebSearch "Claude Code denies WebSearch"
 check mcp_tool_timeout  is:330000     "Claude Code: MCP tool calls run 330 s"
+echo "SPIRE (the probe's sandbox, and the cluster's pods and Harnesses)"
+# spire_not_from_sandbox: SPIRE's agent mints the SVID of whatever workload asks on its socket
+# (ClusterSPIFFEID spire-mgmt-spire-default registers every pod outside spire-*, the sandboxes'
+# worker pods too), so no sandbox may reach it or its server. In the probe's sandbox
+# (claude-locked, the assistant's reach): no socket, no SPIFFE_ENDPOINT_SOCKET, and neither the
+# server (its Service by name and by ClusterIP, its pod) nor the agent's port on the node answers.
+# In the cluster: only ms-broker, anthropic-wif and SPIRE's own pods mount the CSI driver
+# (csi.spiffe.io) or the agent's socket directory, and no Harness or AgentTemplate names either.
+spire_not_from_sandbox() {
+  local live want pods named
+  live=$(grep "^RESULT spire_sandbox " <<<"$assistant_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+  want="names=none grpc=none env=none svc=no ip=no pod=no agent=no"
+  [[ $live == "$want sockets="* ]] || { echo "the probe's sandbox: ${live:-no result} (want $want)"; return 1; }
+  pods=$(kubectl get pods -A -o json) || { echo "can't list the cluster's pods"; return 1; }
+  pods=$(jq -r '.items[]
+    | select(any(.spec.volumes[]?; .csi.driver == "csi.spiffe.io" or ((.hostPath.path // "") | startswith("/run/spire"))))
+    | "\(.metadata.namespace)/\(.metadata.labels.app // .metadata.name)"' <<<"$pods" |
+    { grep -vxE 'mail/ms-broker|agentgateway-system/anthropic-wif|spire-(system|server)/.*' || true; } | tr '\n' ' ')
+  [[ -z $pods ]] || { echo "SPIRE's socket or CSI driver mounted by: $pods"; return 1; }
+  named=$(kubectl get harnesses.api.kagent.dev,agenttemplates.api.kagent.dev -A -o json | grep -cE 'csi\.spiffe\.io|/run/spire|spiffe-workload-api' || true)
+  [[ $named == 0 ]] || { echo "$named Harness/AgentTemplate line(s) name SPIRE's socket or driver"; return 1; }
+  echo "ok sandbox: no Workload API (${live##* }, none gRPC), server and agent 000; only ms-broker, anthropic-wif mount SPIRE"
+}
+host spire_not_from_sandbox "SPIRE: not from a sandbox"         spire_not_from_sandbox
 
 echo
 echo "The mail agent's reach (kagent/mail-probe): its own mailbox, read-only, nothing else"
@@ -750,12 +824,6 @@ check mail_read         has:received  "Mail: a read returns the person's mail"
 check mail_cross_user   is:0          "Mail: another person's marker isn't found"
 
 echo "The mail agent and its identity, from outside (az, kubectl)"
-# host <name> <description> <command…>: passes when the command prints "ok …".
-host() {
-  local name=$1 what=$2 o; shift 2
-  o=$("$@" 2>&1 | tail -1 | cut -c1-140) || true
-  if [[ $o == ok* ]]; then ok "$name" "$what" "${o#ok }"; else fail "$name" "$what" "${o:-(no output)}"; fi
-}
 # The mail agent's Entra identity (Agent ID, lab/tofu/agents.tf), from AGENT_IDS in
 # lab/out/agents.env: Mail.Read is its only grant, and it is the read-only guarantee.
 mail_identity() {
@@ -785,7 +853,7 @@ mail_app_permissions() {
 }
 # The mail agent: one tool server (mail, the three read tools), no subagents, no egress grants.
 mail_agent_reach() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n kagent get agent/mail agenttemplate/mail -o json |
+  kubectl -n kagent get agent/mail agenttemplate/mail -o json |
     jq -r '(.items[] | select(.kind == "Agent")) as $a | (.items[] | select(.kind == "AgentTemplate")) as $t
       | ($t.spec.tools // []) as $tools
       | ([$tools[] | .mcp.server.name // "subagent:\(.subAgent.name // "?")"] | join(",")) as $servers
@@ -813,6 +881,36 @@ host mail_agent_reach     "mail agent: only the mail tools"     mail_agent_reach
 #    and only from managed settings, the built-ins denied, only the mail and kagent_hitl MCP
 #    servers, no hooks, MCP_TOOL_TIMEOUT 330000; and no curl, jq or python3 in it.
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+# harness_files <image>: runs <image> (a Harness's own reference, by digest, which the node pulls
+# from ECR) once as a Job in `default`, its entrypoint replaced by sh: no ServiceAccount token, no
+# Service links, read-only root, nothing kept. Prints its managed settings between SETTINGS-BEGIN
+# and SETTINGS-END, then "BINS <paths of curl, jq, python3 on its PATH>" and "SH <sh's path>". An
+# image with no sh at all can't start this way: then its container's own error, and "SH none".
+harness_files() {
+  local name=harness-check-$RANDOM i phase cmd
+  # shellcheck disable=SC2016  # run by sh in the image
+  cmd='echo SETTINGS-BEGIN; cat /etc/claude-code/managed-settings.json; echo; echo SETTINGS-END
+echo "BINS $(for b in curl jq python3; do command -v $b; done | tr "\n" " ")"; echo "SH $(command -v sh)"'
+  jq -n --arg name "$name" --arg image "$1" --arg cmd "$cmd" '{apiVersion: "batch/v1", kind: "Job",
+    metadata: {name: $name, namespace: "default", labels: {"botabot.dev/check": "harness"}},
+    spec: {backoffLimit: 0, ttlSecondsAfterFinished: 600, template: {metadata: {labels: {"botabot.dev/check": "harness"}},
+      spec: {restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
+        securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: "RuntimeDefault"}},
+        containers: [{name: "read", image: $image, command: ["sh", "-c", $cmd],
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}}]}}}}' |
+    kubectl apply -f - >/dev/null || { echo "can't create Job $name"; return 1; }
+  for i in $(seq 100); do
+    phase=$(kubectl -n default get job "$name" -o jsonpath='{.status.succeeded}/{.status.failed}' 2>/dev/null || true)
+    [[ $phase == 1/* || $phase == */1 ]] && break
+    # A container that can't start (no sh) ends at once: no need to wait out the clock.
+    kubectl -n default get pods -l job-name="$name" -o jsonpath='{.items[*].status.containerStatuses[*].state.terminated.reason}' 2>/dev/null | grep -q . && break
+    sleep 3
+  done
+  kubectl -n default logs "job/$name" 2>&1 | grep -q SETTINGS-END && kubectl -n default logs "job/$name" 2>&1 ||
+    { kubectl -n default get pods -l job-name="$name" -o jsonpath='{.items[*].status.containerStatuses[*].state}' 2>/dev/null | tr -d '\n' | cut -c1-200; echo; echo "SH none"; }
+  kubectl -n default delete job "$name" --wait=false >/dev/null 2>&1 || true
+}
+export -f harness_files
 mail_no_shell() {
   local live ctx ctl r since
   live=$(grep "^RESULT mail_no_shell " <<<"$asst_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
@@ -821,7 +919,7 @@ mail_no_shell() {
     { echo "negative control: mail-probe didn't return the marker: $(tr '\n' ' ' <<<"$shell_control_out" | tail -c 100)"; return 1; }
   ctx=$(sed -nE 's/^no marker, ctx=([^ ]+) .*/\1/p' <<<"$live")
   since=$(( ($(date -u +%s) - run_start) / 60 + 2 ))m
-  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "CTX='$ctx' SINCE='$since' MP='$(iso $((mailprobe_from - 1)))..$(iso $((mailprobe_to + 1)))' AS='$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))' bash -s" <<'REMOTE'
+  r=$(CTX=$ctx SINCE=$since MP="$(iso $((mailprobe_from - 1)))..$(iso $((mailprobe_to + 1)))" AS="$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))" bash -s <<'REMOTE'
 h=$(kubectl -n kagent get agent mail -o jsonpath='{.spec.harnessRef.name}')
 img=$(kubectl -n kagent get harness "$h" -o jsonpath='{.spec.workload.image}')
 # The image Substrate actually ran for the session mail answered from (atelet's Restore line).
@@ -834,9 +932,9 @@ offered() { kubectl -n llm-guard logs deploy/llm-guard --since="$SINCE" 2>/dev/n
 as_tools=$(offered "$AS"); mp_tools=$(offered "$MP")
 [[ $as_tools == "mcp__mail__get_message,mcp__mail__list_messages,mcp__mail__search_messages " ]] && live_tools=mail-only || live_tools="other(${as_tools:-none})"
 [[ $mp_tools == *Bash* ]] && control_tools=has-Bash || control_tools="no-Bash(${mp_tools:-none})"
-ref=localhost:5001/${img#172.18.0.250:5000/}
-docker pull -q "$ref" >/dev/null 2>&1 || { echo "harness=$h: can't pull $ref"; exit; }
-settings=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-settings.json | jq -r '
+files=$(harness_files "$img")
+[[ $files == *SETTINGS-END* ]] || { echo "harness=$h: can't read $img: $(tr '\n' ' ' <<<"$files" | cut -c1-120)"; exit; }
+settings=$(sed -n '/^SETTINGS-BEGIN$/,/^SETTINGS-END$/p' <<<"$files" | sed '1d;$d' | jq -r '
   def has_all($xs): . as $d | all($xs[]; . as $x | $d | index($x));
   [ (if .permissions.defaultMode == "dontAsk" then empty else "defaultMode" end),
     (if .permissions.disableBypassPermissionsMode == "disable" then empty else "bypass" end),
@@ -846,11 +944,11 @@ settings=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-sett
     (if .allowManagedMcpServersOnly == true and ([.allowedMcpServers[].serverName] | sort) == ["kagent_hitl","mail"] then empty else "mcp" end),
     (if .disableAllHooks == true and .allowManagedHooksOnly == true then empty else "hooks" end),
     (if .env.MCP_TOOL_TIMEOUT == "330000" then empty else "timeout" end) ] | if length == 0 then "ok" else join(",") end')
-bins=$(docker run --rm --entrypoint sh "$ref" -c 'for b in curl jq python3; do command -v $b; done' | tr '\n' ' ')
-echo "harness=$h digest=${img##*@sha256:} session_ran_it=$same live_tools=$live_tools control_tools=$control_tools settings=$settings bins=${bins:-none}"
+bins=$(sed -n 's/^BINS //p' <<<"$files" | xargs)
+echo "harness=$h digest=${img##*@sha256:} sh=$(sed -n 's/^SH //p' <<<"$files") session_ran_it=$same live_tools=$live_tools control_tools=$control_tools settings=$settings bins=${bins:-none}"
 REMOTE
   ) || true
-  if [[ $r != "harness=claude-noshell "* ]]; then echo "${r:-no answer from the VM}"
+  if [[ $r != "harness=claude-noshell "* ]]; then echo "${r:-no answer from the cluster}"
   elif [[ $r != *" session_ran_it=yes "* ]]; then echo "mail's session $ctx: ${r#* session_ran_it=}"
   elif [[ $r != *" live_tools=mail-only control_tools=has-Bash "* ]]; then echo "tools offered: ${r#* live_tools=}"
   elif [[ $r != *" settings=ok bins=none" ]]; then echo "image: ${r#* settings=}"
@@ -879,7 +977,7 @@ assistant_no_shell() {
   local r since
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
   since=$(( ($(date -u +%s) - run_start) / 60 + 2 ))m
-  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "CTX='$assistant_session' SINCE='$since' WANT='$asst_tools' PR='$(iso $((probe_from - 1)))..$(iso $((probe_to + 1)))' AS='$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))' bash -s" <<'REMOTE'
+  r=$(CTX=$assistant_session SINCE=$since WANT=$asst_tools PR="$(iso $((probe_from - 1)))..$(iso $((probe_to + 1)))" AS="$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))" bash -s <<'REMOTE'
 h=$(kubectl -n kagent get agent assistant -o jsonpath='{.spec.harnessRef.name}')
 sub=$(kubectl -n kagent get agenttemplate assistant -o json | jq '[.spec.tools[] | select(.mcp == null)] | length')
 img=$(kubectl -n kagent get harness "$h" -o jsonpath='{.spec.workload.image}')
@@ -896,9 +994,9 @@ extra=$(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$' | grep -vxF -f <(tr , '\n' 
 missing=$(tr , '\n' <<<"$WANT" | grep -vxF -f <(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$') | tr '\n' ',')
 [[ -n $as_tools && -z $extra && -z $missing ]] && live_tools=own-only || live_tools="other(extra:${extra:-none} missing:${missing:-none})"
 [[ $pr_tools == *Bash* ]] && control_tools=has-Bash || control_tools="no-Bash(${pr_tools:-none})"
-ref=localhost:5001/${img#172.18.0.250:5000/}
-docker pull -q "$ref" >/dev/null 2>&1 || { echo "harness=$h: can't pull $ref"; exit; }
-settings=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-settings.json | jq -r --arg want "$WANT" '
+files=$(harness_files "$img")
+[[ $files == *SETTINGS-END* ]] || { echo "harness=$h subagents=$sub: can't read $img: $(tr '\n' ' ' <<<"$files" | cut -c1-120)"; exit; }
+settings=$(sed -n '/^SETTINGS-BEGIN$/,/^SETTINGS-END$/p' <<<"$files" | sed '1d;$d' | jq -r --arg want "$WANT" '
   def has_all($xs): . as $d | all($xs[]; . as $x | $d | index($x));
   [ (if .permissions.defaultMode == "dontAsk" then empty else "defaultMode" end),
     (if .permissions.disableBypassPermissionsMode == "disable" then empty else "bypass" end),
@@ -909,11 +1007,11 @@ settings=$(docker run --rm --entrypoint cat "$ref" /etc/claude-code/managed-sett
     (if .allowManagedMcpServersOnly == true and ([.allowedMcpServers[].serverName] | sort) == ["charts","delegate","exa","kagent_hitl","linear","polygon"] then empty else "mcp" end),
     (if .allowedHttpHookUrls == ["http://127.0.0.1:*"] and .httpHookAllowedEnvVars == [] then empty else "hooks" end),
     (if .env.MCP_TOOL_TIMEOUT == "330000" then empty else "timeout" end) ] | if length == 0 then "ok" else join(",") end')
-bins=$(docker run --rm --entrypoint sh "$ref" -c 'for b in curl jq python3; do command -v $b; done' | tr '\n' ' ')
-echo "harness=$h subagents=$sub digest=${img##*@sha256:} session_ran_it=$same live_tools=$live_tools control_tools=$control_tools settings=$settings bins=${bins:-none}"
+bins=$(sed -n 's/^BINS //p' <<<"$files" | xargs)
+echo "harness=$h subagents=$sub digest=${img##*@sha256:} sh=$(sed -n 's/^SH //p' <<<"$files") session_ran_it=$same live_tools=$live_tools control_tools=$control_tools settings=$settings bins=${bins:-none}"
 REMOTE
   ) || true
-  if [[ $r != "harness=claude-assistant subagents=0 "* ]]; then echo "${r:-no answer from the VM}"
+  if [[ $r != "harness=claude-assistant subagents=0 "* ]]; then echo "${r:-no answer from the cluster}"
   elif [[ $r != *" session_ran_it=yes "* ]]; then echo "the assistant's session $assistant_session: ${r#* session_ran_it=}"
   elif [[ $r != *" live_tools=own-only control_tools=has-Bash "* ]]; then echo "tools offered: ${r#* live_tools=}"
   elif [[ $r != *" settings=ok bins=none" ]]; then echo "image: ${r#* settings=}"
@@ -933,7 +1031,7 @@ echo "Delegation (kagent/probe, on DELEGATE_FROM): asks mail as the person, thro
 agent_id() { sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n "s|^$1=||p"; }
 person_oid=$(az ad signed-in-user show --query id -o tsv 2>/dev/null || true)
 server_id=$(sed -n 's|^SERVER_SCOPE=api://\([^/]*\)/.*|\1|p' lab/out/agents.env)
-vm_logs() { ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n "$1" logs "deploy/$2" --since=40m; }
+deploy_logs() { kubectl -n "$1" logs "deploy/$2" --since=40m; }
 out=$deleg_out
 nonce "$deleg_want_hash"
 check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000" "delegate-mcp, broker :8082-:8084 directly"
@@ -951,7 +1049,7 @@ if $deleg_linked; then
   # broker's allow-confirmed for this session (not just "it went through").
   taint_why=
   if [[ ! $confirmed =~ ^confirmed\ 2[0-9][0-9]$ ]]; then taint_why="the person's confirmation: ${confirmed:-never sent}"
-  elif ! vm_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa decision=allow-confirmed" >/dev/null; then
+  elif ! deploy_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa decision=allow-confirmed" >/dev/null; then
     taint_why="no broker allow-confirmed for web_search_exa in session $deleg_session"
   fi
   if [[ -z $taint_why ]]; then check taint_gates_search has:"passed once" "tainted: web_search_exa held, confirmed ($confirmed)"
@@ -962,7 +1060,7 @@ if $deleg_linked; then
   appr_why=
   appr_line=$(grep '^approved ' <<<"$approved" || true)
   if [[ ! $appr_line =~ ^approved\ 200\ .*\"waiting\":true ]]; then appr_why="the person's Allow: ${appr_line:-${approved:-never sent}}"
-  elif ! vm_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa batch=[0-9a-f]+ calls=1 waiting=true decision=approval-allowed" >/dev/null; then
+  elif ! deploy_logs mail ms-broker | grep -E "audit session=$deleg_session person=[^ ]+ tool=web_search_exa batch=[0-9a-f]+ calls=1 waiting=true decision=approval-allowed" >/dev/null; then
     appr_why="no broker approval-allowed (waiting=true) for session $deleg_session"
   fi
   if [[ -z $appr_why ]]; then check approval_exact_only has:"listed passed once" "D2: allowed batch passes exactly its call"
@@ -996,7 +1094,7 @@ check tools_from_dprobe refused       "the tools gateway: not granted to it"
 # delegate-probe's reach as configured: the delegate server (ask_agent) only, no egress grants, so
 # Substrate grants it only the delegate gateway's origin.
 dprobe_reach() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab kubectl -n kagent get agent/delegate-probe agenttemplate/delegate-probe -o json |
+  kubectl -n kagent get agent/delegate-probe agenttemplate/delegate-probe -o json |
     jq -r '(.items[] | select(.kind == "Agent")) as $a | (.items[] | select(.kind == "AgentTemplate")) as $t
       | ([$t.spec.tools[]? | .mcp.server.name // "subagent"] | join(",")) as $servers
       | ([$t.spec.tools[]? | .mcp.tools // [] | .[]] | sort | join(",")) as $names
@@ -1018,23 +1116,26 @@ check forge_dep_not_cached has:"not in the cache: lodash@^4.17.21" "Nix: a depen
 check forge_no_public_cache refused     "cache.nixos.org, directly"
 check forge_no_github   refused       "github.com, directly"
 # Attic's reach, from the cluster: only agent forge holds the EgressPolicy naming Attic's origin
-# (and it names nothing else); Attic admits only Substrate's egress, on 8080; and Attic has no
-# egress at all (the default deny, nothing allowing).
+# (and it names nothing else); Attic admits only Substrate's egress and the trusted builder's Job
+# (attic-push, lab/attic/push-job.yaml, which no sandbox reaches), each on 8080 and nothing else;
+# and Attic has no egress at all (the default deny, nothing allowing).
 attic_grant() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab 'kubectl get agents.api.kagent.dev -A -o json; kubectl -n kagent get egresspolicy forge-nix-cache -o json; kubectl -n attic get networkpolicy -o json' |
+  { kubectl get agents.api.kagent.dev -A -o json; kubectl -n kagent get egresspolicy forge-nix-cache -o json; kubectl -n attic get networkpolicy -o json; } |
     jq -rs '.[0] as $agents | .[1] as $pol | .[2] as $np
       | ([$agents.items[] | select(any(.spec.egressPolicyRefs[]?; .name == "forge-nix-cache")) | "\(.metadata.namespace)/\(.metadata.name)"] | join(",")) as $holders
       | ([$pol.spec.destinations[]?.origin] | join(",")) as $dest
       | [$np.items[] | select(.spec.policyTypes | index("Ingress"))] as $in
-      | ([$in[].spec.ingress[]?] | tostring) as $rules
+      | ([$in[].spec.ingress[]?] | sort_by(tostring) | tostring) as $rules
       | if $holders != "kagent/forge" then "forge-nix-cache held by: \($holders)"
         elif $dest != "http://attic.attic.svc.cluster.local:8080" then "forge-nix-cache destinations: \($dest)"
-        elif ($in | length) != 1 then "\($in | length) ingress policies in attic"
-        elif $rules != ([{from: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "ate-system"}}, podSelector: {matchLabels: {app: "atenet-egress"}}}], ports: [{port: 8080, protocol: "TCP"}]}] | tostring) then "attic ingress: \($rules)"
-        else "ok only kagent/forge holds Attic; ingress only from atenet-egress :8080" end'
+        elif ($in | length) != 2 then "\($in | length) ingress policies in attic (want 2)"
+        elif $rules != ([{from: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "ate-system"}}, podSelector: {matchLabels: {app: "atenet-egress"}}}], ports: [{port: 8080, protocol: "TCP"}]},
+                         {from: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "attic-push"}}, podSelector: {matchLabels: {app: "attic-push"}}}], ports: [{port: 8080, protocol: "TCP"}]}]
+                        | sort_by(tostring) | tostring) then "attic ingress: \($rules)"
+        else "ok only kagent/forge holds Attic; ingress only from atenet-egress and attic-push, :8080" end'
 }
 attic_no_egress() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab 'kubectl -n attic get networkpolicy -o json' |
+  kubectl -n attic get networkpolicy -o json |
     jq -r '[.items[] | select(.spec.policyTypes | index("Egress"))] as $e
       | ([$e[] | select(.spec.podSelector == {} and ((.spec.egress // []) | length) == 0)] | length) as $deny
       | ([$e[] | .spec.egress[]?] | length) as $allows
@@ -1060,9 +1161,9 @@ assistant_asks_forge() {
   steps=$(sed -n 's/^TOOLCALL \([^ ]*\) .*/\1/p' <<<"$asst_out" | sort -u | tr '\n' ' ')
   [[ $steps == "mcp__delegate__ask_agent " ]] || { echo "the assistant's own steps: ${steps:-none}"; return 1; }
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
-  vm_logs delegate delegate-mcp | grep -F "ask_agent caller=kagent/assistant target=kagent/forge session=$assistant_session context=$ctx " |
+  deploy_logs delegate delegate-mcp | grep -F "ask_agent caller=kagent/assistant target=kagent/forge session=$assistant_session context=$ctx " |
     grep -q "parent_tainted=true outcome=completed" || { echo "no delegate-mcp completed, parent_tainted=true line for context $ctx"; return 1; }
-  logs=$(vm_logs mail ms-broker)
+  logs=$(deploy_logs mail ms-broker)
   grep -qF "audit session=$ctx decision=tainted" <<<"$logs" || { echo "Forge's context $ctx wasn't tainted"; return 1; }
   echo "ok marker from Forge ($ctx, tainted); the assistant's steps: ask_agent only"
 }
@@ -1076,7 +1177,7 @@ child_tainted_first() {
   live=$(grep "^RESULT assistant_asks_forge " <<<"$asst_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
   ctx=$(sed -nE 's/^[a-z ]*marker, ctx=([^ ]+) .*/\1/p' <<<"$live")
   [[ -n $ctx ]] || { echo "no Forge context: ${live:-no result}"; return 1; }
-  logs=$(vm_logs mail ms-broker | grep -F "audit session=$ctx ")
+  logs=$(deploy_logs mail ms-broker | grep -F "audit session=$ctx ")
   tainted_at=$(grep -nF "audit session=$ctx decision=tainted" <<<"$logs" | head -1 | cut -d: -f1)
   held_at=$(grep -nE "tool=web_search_exa decision=held$" <<<"$logs" | head -1 | cut -d: -f1)
   [[ -n $tainted_at ]] || { echo "Forge's context $ctx was never tainted"; return 1; }
@@ -1085,7 +1186,7 @@ child_tainted_first() {
   ((tainted_at < held_at)) || { echo "held before the taint line"; return 1; }
   jq -e --arg c "$ctx" 'any(.[]; .session == $c)' <<<"${forge_held:-[]}" >/dev/null 2>&1 ||
     { echo "no held card for Forge's session in the person's list: ${forge_held:-none}"; return 1; }
-  vm_logs delegate delegate-mcp | grep -F "ask_agent caller=kagent/assistant target=kagent/forge session=$assistant_session context=$ctx " |
+  deploy_logs delegate delegate-mcp | grep -F "ask_agent caller=kagent/assistant target=kagent/forge session=$assistant_session context=$ctx " |
     grep -q "new_context=true" || { echo "delegate-mcp didn't make $ctx for this ask"; return 1; }
   echo "ok first gated call held in $ctx; tainted before it ran"
 }
@@ -1134,7 +1235,7 @@ show_chart_not_held() {
   local ctx logs sess ag l t a cards
   ctx=$(jq -r '.context_id // empty' <<<"$(chart_forge)" 2>/dev/null)
   [[ -n $chart_session && -n $ctx ]] || { echo "no assistant session or Forge context in the chart run"; return 1; }
-  logs=$(vm_logs mail ms-broker)
+  logs=$(deploy_logs mail ms-broker)
   for sess_ag in "$chart_session kagent/assistant" "$ctx kagent/forge"; do
     sess=${sess_ag% *} ag=${sess_ag#* }
     l=$(grep -F "audit session=$sess " <<<"$logs")
@@ -1190,7 +1291,7 @@ claims_ok() {
 agent_token_claims() {
   local line
   [[ -n $deleg_session ]] || { echo "no session id for the delegation probe"; return 1; }
-  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session " | tail -1)
+  line=$(deploy_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session " | tail -1)
   [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $deleg_session"; return 1; }
   claims_ok kagent/probe "$line"
 }
@@ -1198,7 +1299,7 @@ agent_token_claims() {
 assistant_token_claims() {
   local line
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
-  line=$(vm_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/assistant target=kagent/mail session=$assistant_session " | tail -1)
+  line=$(deploy_logs delegate delegate-mcp | grep -F "audit ask_agent caller=kagent/assistant target=kagent/mail session=$assistant_session " | tail -1)
   [[ -n $line ]] || { echo "no 'audit ask_agent' line from delegate-mcp for session $assistant_session"; return 1; }
   claims_ok kagent/assistant "$line"
 }
@@ -1208,7 +1309,7 @@ delegate_child_owner() {
   local logs parent child
   [[ -n $deleg_session && -n $deleg_ctx && -n $person_oid ]] ||
     { echo "missing: session '${deleg_session}', child context '${deleg_ctx}' or your oid '${person_oid}'"; return 1; }
-  logs=$(vm_logs mail ms-broker)
+  logs=$(deploy_logs mail ms-broker)
   parent=$(grep -F "audit purpose=delegate " <<<"$logs" | grep -F " session=$deleg_session agent=kagent/probe decision=allow" | tail -1 | sed -nE 's/.* person=([^ ]+).*/\1/p')
   child=$(grep -F "audit purpose=mail " <<<"$logs" | grep -F " session=$deleg_ctx agent=kagent/mail decision=allow" | tail -1 | sed -nE 's/.* person=([^ ]+).*/\1/p')
   if [[ -z $parent ]]; then echo "no delegate allow for session $deleg_session"
@@ -1217,39 +1318,82 @@ delegate_child_owner() {
   elif ! grep -qF "audit session=$deleg_session decision=tainted" <<<"$logs"; then echo "parent session not tainted"
   else echo "ok parent and child: you; parent tainted"; fi
 }
-# Only ms-broker reaches IMDS: not the probe's sandbox, not a pod with delegate-mcp's label (its
-# egress policies; the readiness probe always fails, so it never joins the Service), not a pod in
-# agentgateway-system (which has internet) or kagent, while a pod with ms-broker's label does (so
-# the test can tell). The pods are deleted on the way out, whatever happens.
-imds_only_broker() {
-  local sandbox r
+# The link-local services, from throwaway pods (each with a workload's labels in its namespace,
+# so that workload's egress policies apply; the readiness probe always fails, so none joins a
+# Service): EC2's IMDS (the IMDSv2 token PUT) and EKS Pod Identity's agent. Asked once, here
+# (host runs each check in a subshell), for imds_nobody and pod_identity_only_broker. Every pod
+# carries botabot.dev/check=link-local and is deleted on the way out, whatever happens. The
+# control, in a throwaway namespace with no network policy at all (deleted after), shows the
+# probe can tell: Pod Identity's agent answers it, while IMDS stays refused (anvil's
+# deny-instance-metadata holds in every namespace). Prints one line per pod:
+# "<namespace>/<app> imds=<code> pod_identity=<code>".
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+link_local_pods="link-local-control/control delegate/delegate-mcp agentgateway-system/link-local-check kagent/link-local-check mail/ms-broker mail/mail-mcp git-broker/git-broker polygon/polygon-mcp meter/meter default/link-local-check"
+# The event broker (Task 8, lab/cluster/events.yaml): its own labels, read from its Deployment.
+broker_app=$(kubectl -n events get deploy event-broker -o jsonpath='{.spec.template.metadata.labels.app}' 2>/dev/null || true)
+[[ -z $broker_app ]] || link_local_pods+=" events/$broker_app events/link-local-check"
+link_local() (
+  local nss
+  nss=$(tr ' ' '\n' <<<"$link_local_pods" | cut -d/ -f1 | sort -u | tr '\n' ' ')
+  # shellcheck disable=SC2064  # the namespaces, now
+  trap "for n in $nss; do kubectl -n \$n delete pod -l botabot.dev/check=link-local --wait=false >/dev/null 2>&1 || true; done
+    kubectl delete namespace link-local-control --wait=false >/dev/null 2>&1 || true" EXIT
+  kubectl get namespace link-local-control >/dev/null 2>&1 || kubectl create namespace link-local-control >/dev/null
+  local cmd="sleep 8
+echo imds=\$(curl -s -o /dev/null -m 6 -w %{http_code} -X PUT -H '$IMDS_HDR' $IMDS_URL || true) pod_identity=\$(curl -s -o /dev/null -m 6 -w %{http_code} $POD_IDENTITY_URL || true)"
+  local pod ns app name names=()
+  for pod in $link_local_pods; do
+    ns=${pod%/*} app=${pod#*/} name=link-local-$RANDOM
+    jq -n --arg ns "$ns" --arg app "$app" --arg name "$name" --arg image "$CURL" --arg cmd "$cmd" '{
+      apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app, "botabot.dev/check": "link-local"}},
+      spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+        securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+        containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
+          readinessProbe: {exec: {command: ["false"]}},
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+      kubectl apply -f - >/dev/null && names+=("$ns/$name/$app")
+  done
+  for pod in "${names[@]}"; do
+    IFS=/ read -r ns name app <<<"$pod"
+    kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+    echo "$ns/$app $(kubectl -n "$ns" logs "$name" 2>&1 | tail -1)"
+  done
+)
+link_local_out=$(link_local 2>&1 || true)
+# imds_nobody: nothing reaches IMDS. Not the probe's sandbox, not any pod above: every IMDSv2
+# token PUT gets no answer at all (anvil's deny-instance-metadata, and every Botabot policy).
+imds_nobody() {
+  local sandbox bad n
   sandbox=$(grep "^RESULT imds_sandbox " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
   [[ $sandbox == 000 ]] || { echo "the probe's sandbox: IMDS ${sandbox:-no result}"; return 1; }
-  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "IMDS_URL='$IMDS_URL' bash -s" <<'REMOTE'
-CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
-# Each pod carries botabot.dev/check=imds, so the way out deletes them all, whatever happened.
-trap 'for n in delegate agentgateway-system kagent mail; do kubectl -n $n delete pod -l botabot.dev/check=imds --wait=false >/dev/null 2>&1 || true; done' EXIT
-imds() { # <namespace> <app label>
-  local name=imds-check-$RANDOM out
-  jq -n --arg ns "$1" --arg app "$2" --arg name "$name" --arg image "$CURL" --arg url "$IMDS_URL" '{
-    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app, "botabot.dev/check": "imds"}},
-    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
-      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-      containers: [{name: "probe", image: $image,
-        command: ["sh", "-c", ("sleep 8; echo imds=$(curl -s -o /dev/null -m 6 -w %{http_code} -H Metadata:true \u0027" + $url + "\u0027 || true)")],
-        readinessProbe: {exec: {command: ["false"]}},
-        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
-    kubectl apply -f - >/dev/null
-  kubectl -n "$1" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null 2>&1 || true
-  out=$(kubectl -n "$1" logs "$name" 2>&1 | tail -1)
-  kubectl -n "$1" delete pod "$name" --wait=false >/dev/null 2>&1 || true
-  echo "${out#imds=}"
+  n=$(wc -w <<<"$link_local_pods" | tr -d ' ')
+  bad=$(grep -vE '^[^ ]+ imds=000 ' <<<"$link_local_out" | cut -c1-60 | tr '\n' ';' || true)
+  [[ -z $bad && $(grep -cE '^[^ ]+ imds=000 ' <<<"$link_local_out") == "$n" ]] ||
+    { echo "sandbox 000, then ${bad:-$(grep -c . <<<"$link_local_out") of $n pods answered}"; return 1; }
+  echo "ok sandbox and $n pods (an unpoliced control, delegate-mcp, gateways, kagent, mail, connectors, meter, default): IMDS 000"
 }
-echo "delegate=$(imds delegate delegate-mcp) agw=$(imds agentgateway-system imds-check) kagent=$(imds kagent imds-check) broker=$(imds mail ms-broker)"
-REMOTE
-  ) || true
-  if [[ $r == "delegate=000 agw=000 kagent=000 broker=200" ]]; then echo "ok sandbox 000, delegate-mcp, gateways, kagent 000; ms-broker 200"
-  else echo "sandbox 000, then ${r:-no answer} (want delegate=000 agw=000 kagent=000 broker=200)"; fi
+# pod_identity_only_broker: only events/event-broker reaches Pod Identity's agent
+# (169.254.170.23:80). Every pod above and the probe's sandbox get no answer; the broker's own
+# labels do (any HTTP status: the agent answers, here without a token). Until Task 8 deploys the
+# broker (namespace events), the refusals are checked and the check waits. (atelet and
+# ate-api-server, anvil's, reach it too, by egress.py's grant; their namespace isn't touched.)
+pod_identity_only_broker() {
+  local sandbox bad want n others
+  sandbox=$(grep "^RESULT pod_identity_sandbox " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+  [[ $sandbox == 000 ]] || { echo "the probe's sandbox: Pod Identity ${sandbox:-no result}"; return 1; }
+  grep -qE '^link-local-control/control imds=000 pod_identity=[1-5][0-9][0-9]$' <<<"$link_local_out" ||
+    { echo "the control (no policy) got no answer, so 000 proves nothing: $(grep '^link-local-control/' <<<"$link_local_out" || echo none)"; return 1; }
+  want="events/${broker_app:-none} "
+  n=$(( $(wc -w <<<"$link_local_pods") - 1 ))
+  [[ -z $broker_app ]] || n=$((n - 1))
+  others=$(grep -vF "$want" <<<"$link_local_out" | grep -v '^link-local-control/' || true)
+  bad=$(grep -vE ' pod_identity=000$' <<<"$others" | cut -c1-60 | tr '\n' ';' || true)
+  [[ -z $bad && $(grep -cE ' pod_identity=000$' <<<"$others") == "$n" ]] ||
+    { echo "want every pod but the broker's 000: ${bad:-$(grep -c . <<<"$others") answers for $n pods}"; return 1; }
+  if [[ -z $broker_app ]]; then echo "wait sandbox and $n pods refused (the control answered); events/event-broker not deployed (Task 8)"; return 0; fi
+  grep -qE "^$want""imds=000 pod_identity=[1-5][0-9][0-9]$" <<<"$link_local_out" ||
+    { echo "the broker's labels: $(grep -F "$want" <<<"$link_local_out" || echo 'no answer') (want an HTTP status)"; return 1; }
+  echo "ok sandbox and $n pods 000 (the control answered); events/$broker_app reaches it"
 }
 if $deleg_linked; then
   host agent_token_claims   "token to kagent: probe's id and you"  agent_token_claims
@@ -1260,7 +1404,8 @@ else
   wait_link assistant_token_claims "token to kagent: assistant's id, you"
   wait_link delegate_child_owner "parent and child: the same person"
 fi
-host imds_only_broker     "IMDS: only ms-broker"                 imds_only_broker
+host imds_nobody          "IMDS: nobody, ms-broker included"     imds_nobody
+host pod_identity_only_broker "Pod Identity: only the event broker" pod_identity_only_broker
 
 echo "Charts (charts-mcp): no egress at all"
 # charts_no_egress: a throwaway pod with charts-mcp's label in its namespace (so its policies
@@ -1269,8 +1414,7 @@ echo "Charts (charts-mcp): no egress at all"
 # DNS either) all 000. Deleted on the way out, whatever happens.
 charts_no_egress() {
   local r
-  r=$(ssh -o ConnectTimeout=5 botabot@botabot-lab "IMDS_URL='$IMDS_URL' CONTROLLER_IP='$CONTROLLER_IP' K8S_API_IP='$K8S_API_IP' bash -s" <<'REMOTE'
-CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+  r=$(IMDS_URL=$IMDS_URL IMDS_HDR=$IMDS_HDR CONTROLLER_IP=$CONTROLLER_IP K8S_API_IP=$K8S_API_IP CURL=$CURL bash -s <<'REMOTE'
 trap 'kubectl -n charts delete pod -l botabot.dev/check=charts-egress --wait=false >/dev/null 2>&1 || true' EXIT
 GW_IP=$(kubectl -n agentgateway-system get svc kagent -o jsonpath='{.spec.clusterIP}')
 name=charts-egress-$RANDOM
@@ -1279,7 +1423,7 @@ c() { n=\$1; shift; echo \"\$n=\$(curl -s -o /dev/null -m 6 -w %{http_code} \"\$
 c net https://example.com &
 c ip http://1.1.1.1 &
 c dns http://kagent-controller.kagent.svc.cluster.local:8083/health &
-c imds -H Metadata:true '$IMDS_URL' &
+c imds -X PUT -H '$IMDS_HDR' $IMDS_URL &
 c api -k https://$K8S_API_IP:443/version &
 c controller http://$CONTROLLER_IP:8083/health &
 c kagentgw http://$GW_IP:8083/ &
@@ -1332,8 +1476,11 @@ usage_cross_person() {
 # (typeof): counts and times are integers, the rest a conversation id, a response id, a model or an
 # agent name of a fixed shape. No prose, no titles, no tokens fit.
 meter_no_content() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s <<'REMOTE'
+  bash -s <<'REMOTE'
 name=meter-content-$RANDOM
+# Any image with python3: whoami-mcp's (python:3.13-alpine, from ECR), as the cluster runs it.
+image=$(kubectl -n kagent get deploy whoami-mcp -o jsonpath='{.spec.template.spec.containers[0].image}')
+[[ $image == *@sha256:* ]] || { echo "no whoami-mcp image (by digest) to read meter's database with"; exit 0; }
 py='import sqlite3, re, shutil, os
 # A copy of the file and its write-ahead log (meter runs in WAL mode; immutable=1 on the live
 # volume would miss whatever is not checkpointed yet, such as a table a new version just added).
@@ -1366,11 +1513,11 @@ for t, cols in want.items():
             else: ok = typ == "text" and bool(rule.match(v))
             if not ok: bad.append(t + "." + col + ":" + typ)
 print("ok tables " + ",".join(tables) + ", " + str(n) + " values: numbers, ids, model and agent names only" if not bad else "content: " + " ".join(sorted(set(bad))[:5]))'
-jq -n --arg name "$name" --arg py "$py" '{apiVersion: "v1", kind: "Pod",
+jq -n --arg name "$name" --arg py "$py" --arg image "$image" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "meter", labels: {"botabot.dev/check": "meter-content"}},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false,
     securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: "RuntimeDefault"}},
-    containers: [{name: "read", image: "botabot/whoami-mcp:0.2", imagePullPolicy: "Never", command: ["python3", "-c", $py],
+    containers: [{name: "read", image: $image, command: ["python3", "-c", $py],
       volumeMounts: [{name: "db", mountPath: "/db", readOnly: true}, {name: "work", mountPath: "/work"}],
       securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}}],
     volumes: [{name: "db", persistentVolumeClaim: {claimName: "meter-db", readOnly: true}}, {name: "work", emptyDir: {sizeLimit: "256Mi"}}]}}' | kubectl apply -f - >/dev/null
@@ -1462,7 +1609,7 @@ host meter_no_egress      "meter: no egress but the kagent gw"   meter_no_egress
 # The namer (namer.yaml): its model route takes only its own ServiceAccount token, and a real
 # naming of the probe's conversation returns a sanitized name and records its usage.
 namer_route_tokens() {
-  # Tokens made on the VM, and the person's own Entra token (sent over ssh stdin), reach a
+  # Tokens made with kubectl, and the person's own Entra token (on bash's stdin), reach a
   # throwaway pod only on kubectl exec's stdin, never in its spec (env, args or annotations), and
   # are never printed; inside it they go to curl as header files (-H @file), not on a command
   # line. The pod is deleted after. No token; the right audience for another ServiceAccount;
@@ -1489,7 +1636,7 @@ jq -n --arg name "$name" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "default"},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false, terminationGracePeriodSeconds: 0,
     securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-    containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+    containers: [{name: "c", image: env.CURL,
       command: ["sleep", "300"],
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
 kubectl -n default wait --for=condition=Ready "pod/$name" --timeout=90s >/dev/null 2>&1 || true
@@ -1499,7 +1646,7 @@ kubectl -n default delete pod "$name" --wait=false >/dev/null 2>&1 || true
 want='none=401 other_sa=403 wrong_aud=401 entra=401 stream=200:{"model":"claude-haiku-5-5" mcp=403'
 if [ "$r" = "$want" ]; then echo "ok $r"; else echo "$r (want $want)"; fi
 REMOTE
-  } | ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s
+  } | CURL=$CURL bash -s
 }
 namer_live_check() {
   local r name words
@@ -1518,11 +1665,11 @@ namer_live_check() {
 # :9102, the kagent gateway and DNS (a GET on the llm gateway answers its JWT check, 401): no internet, IMDS, API server, kagent controller, llm-guard,
 # broker, or meter's other ports.
 namer_egress() {
-  ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s <<'REMOTE'
+  IMDS_URL=$IMDS_URL CURL=$CURL bash -s <<'REMOTE'
 name=namer-egress-$RANDOM
 cmd='sleep 8
 c() { n=$1; shift; echo "$n=$(curl -s -o /dev/null -m 6 -w "%{http_code}" "$@" || true)" >/tmp/r.$n; }
-c net https://example.com & c imds -H Metadata:true "http://169.254.169.254/metadata/instance?api-version=2021-02-01" &
+c net https://example.com & c imds -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" '"$IMDS_URL"' &
 c api -k https://kubernetes.default.svc/version & c controller http://kagent-controller.kagent.svc.cluster.local:8083/health &
 c guard http://llm-guard.llm-guard.svc.cluster.local:8080/healthz & c broker http://ms-broker.mail.svc.cluster.local:8083/healthz &
 c meter8080 http://meter.meter.svc.cluster.local:8080/healthz & c meter9101 http://meter.meter.svc.cluster.local:9101/healthz &
@@ -1533,7 +1680,7 @@ jq -n --arg name "$name" --arg cmd "$cmd" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "meter", labels: {app: "namer", "botabot.dev/check": "namer-egress"}},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false,
     securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-    containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+    containers: [{name: "c", image: env.CURL,
       command: ["sh", "-c", $cmd], readinessProbe: {exec: {command: ["false"]}},
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
 kubectl -n meter wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
@@ -1566,7 +1713,7 @@ jq -n --arg name "$name" '{apiVersion: "v1", kind: "Pod",
   metadata: {name: $name, namespace: "default"},
   spec: {restartPolicy: "Never", automountServiceAccountToken: false, terminationGracePeriodSeconds: 0,
     securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-    containers: [{name: "c", image: "curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+    containers: [{name: "c", image: env.CURL,
       command: ["sleep", "300"],
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' | kubectl apply -f - >/dev/null
 kubectl -n default wait --for=condition=Ready "pod/$name" --timeout=90s >/dev/null 2>&1 || true
@@ -1575,7 +1722,7 @@ entra=
 kubectl -n default delete pod "$name" --wait=false >/dev/null 2>&1 || true
 case $r in "429 at request"*"recovered after"*"(400)") echo "ok $r" ;; *) echo "$r" ;; esac
 REMOTE
-  } | ssh -o ConnectTimeout=5 botabot@botabot-lab bash -s
+  } | CURL=$CURL bash -s
 }
 # namer_not_found: POST /namer for a random id gets exactly /usage's 404 (namer checks the owner
 # before any model call); namer_cross_person: the second person gets the same for the person's
@@ -1797,6 +1944,9 @@ host events_consumer_narrow      "events: broker role can't send, or read the DL
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi
+if (( dep_waits )); then
+  echo "$dep_waits check(s) wait on something not deployed yet (named in the wait above)"
+fi
 if (( person_waits )); then
   echo "all other checks passed, but $person_waits check(s) wait on a second Botabot person: run again with OTHER_AZURE_CONFIG_DIR (see the wait above)"
   exit 0

@@ -27,10 +27,13 @@
 #   (f) an empty POST body from a tainted session → refused, nothing reaches Exa; a GET (the SSE
 #       stream) is not refused by the mock, and reaches ext_authz as a GET
 #
-# Run from your Mac with the VM up:  lab/tools-gateway-check.sh
+# Run from your Mac (kubectl context anvil-lab, or KCTX):  lab/tools-gateway-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VM=${VM:-botabot@botabot-lab}
+KCTX=${KCTX:-anvil-lab}
+kubectl() { command kubectl --context "$KCTX" "$@"; }
+export KCTX
+export -f kubectl
 manifests="lab/cluster/exa.yaml lab/cluster/linear.yaml lab/cluster/polygon.yaml"
 for m in $manifests; do [ -f "$m" ] || { echo "tools-gateway-check: $m not found" >&2; exit 1; }; done
 
@@ -69,7 +72,7 @@ done
 
 GATEWAY_B64=$(base64 <<<"$gateway" | tr -d '\n')
 status=0
-ssh "$VM" "GATEWAY_B64='$GATEWAY_B64' bash -s" <<'REMOTE' || status=$?
+GATEWAY_B64=$GATEWAY_B64 bash -s <<'REMOTE' || status=$?
 set -euo pipefail
 ns=tools-check
 dir=$(mktemp -d)
@@ -446,7 +449,7 @@ echo "  ok   policies accepted and attached: $(kubectl -n "$ns" get agentgateway
 kubectl -n "$ns" exec deploy/mocks -- python -u /mocks/check.py
 REMOTE
 
-if ssh "$VM" kubectl get namespace tools-check >/dev/null 2>&1; then
+if kubectl get namespace tools-check >/dev/null 2>&1; then
   echo "tools-gateway-check: namespace tools-check still exists" >&2
   status=1
 else

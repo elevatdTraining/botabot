@@ -32,10 +32,13 @@
 #       session, and tools/list shows only the three allowed tools)
 #   (g) no gateway token exchange is left (no oauthTokenExchange in mail.yaml's gateway objects)
 #
-# Run from your Mac with the VM up:  lab/mail-gateway-check.sh
+# Run from your Mac (kubectl context anvil-lab, or KCTX):  lab/mail-gateway-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VM=${VM:-botabot@botabot-lab}
+KCTX=${KCTX:-anvil-lab}
+kubectl() { command kubectl --context "$KCTX" "$@"; }
+export KCTX
+export -f kubectl
 manifest=lab/cluster/mail.yaml
 [ -f "$manifest" ] || { echo "mail-gateway-check: $manifest not found" >&2; exit 1; }
 
@@ -73,7 +76,7 @@ done
 
 GATEWAY_B64=$(base64 <<<"$gateway" | tr -d '\n')
 status=0
-ssh "$VM" "GATEWAY_B64='$GATEWAY_B64' bash -s" <<'REMOTE' || status=$?
+GATEWAY_B64=$GATEWAY_B64 bash -s <<'REMOTE' || status=$?
 set -euo pipefail
 ns=mail-check
 dir=$(mktemp -d)
@@ -413,7 +416,7 @@ kubectl -n "$ns" exec deploy/mocks -- python -u /mocks/check.py
 REMOTE
 
 # The throwaway namespace must be gone, whatever happened above.
-if ssh "$VM" kubectl get namespace mail-check >/dev/null 2>&1; then
+if kubectl get namespace mail-check >/dev/null 2>&1; then
   echo "mail-gateway-check: namespace mail-check still exists" >&2
   status=1
 else
