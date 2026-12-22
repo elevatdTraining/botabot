@@ -285,7 +285,7 @@ first (`k -n NAMESPACE delete secret NAME`).
     ```sh
     step lab/attic/attic.yaml
     k -n attic rollout status deploy/attic --timeout=5m
-    k -n attic exec deploy/attic -- atticadm -f /config/server.toml make-token --sub builder --validity 1y --pull forge --push forge --create-cache forge --configure-cache forge > "$CUTOVER_TMP/attic-token"
+    k -n attic exec deploy/attic -- atticadm -f /config/server.toml make-token --sub builder --validity 1y --pull forge --push forge --create-cache forge --configure-cache forge --configure-cache-retention forge > "$CUTOVER_TMP/attic-token"
     if [ -s "$CUTOVER_TMP/attic-token" ]; then k -n attic-push create secret generic attic-push-token --from-file=token="$CUTOVER_TMP/attic-token"; else echo "make-token gave nothing: no Secret made"; fi
     rm -f "$CUTOVER_TMP/attic-token"
     ```
