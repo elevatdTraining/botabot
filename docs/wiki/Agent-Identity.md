@@ -33,9 +33,10 @@ sequenceDiagram
 
 Built and live (BOT-16, 2026-12-14). One blueprint, `botabot-lab-agents`, and one agent identity
 each for `kagent/assistant`, `kagent/mail`, `kagent/probe`, `kagent/delegate-probe` and
-`kagent/mail-probe` (`lab/tofu/agents.tf`). The blueprint's credential is the VM's user-assigned
-managed identity `botabot-lab-broker`, read through IMDS; only `ms-broker` may reach IMDS, so no
-secret exists anywhere. The blueprint can't be an auth-code client (AADSTS82018), so a separate
+`kagent/mail-probe` (`lab/tofu/agents.tf`). The blueprint's credential is `ms-broker`'s SPIRE
+JWT-SVID on anvil-lab (`spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker`, issuer
+`https://oidc.lab.anvilruntime.com`), a federated credential, so no secret exists anywhere. (On
+the retired Azure VM it was the VM's managed identity, through IMDS.) The blueprint can't be an auth-code client (AADSTS82018), so a separate
 link app, `botabot-lab-link` (`lab/tofu/link.tf`), handles the one-time "Connect Microsoft 365"
 sign-in. `ms-broker` does the exchange below and hands gateways a finished token; the agent
 only ever sees a placeholder. What uses it: mail (`docs/wiki/Mail-Architecture.md`) and agent

@@ -18,7 +18,7 @@ flowchart LR
     Link["Connect Microsoft 365<br/>(app or mail-link.sh)<br/>+ browser"]
   end
 
-  subgraph VM["botabot-lab VM · kind · Tailscale only"]
+  subgraph VM["anvil-lab (EKS) · Tailscale only"]
     KGW["kagent gateway<br/>(Entra-checked)"]:::gw
     subgraph KA["kagent"]
       Ctl["kagent<br/>controller"]
@@ -55,7 +55,7 @@ flowchart LR
 4. The agent's tool call leaves the sandbox through Substrate egress, which adds the session's actor token, to the `mail` gateway.
 5. The gateway strips any `x-user-assertion` and asks the broker (ext_authz) whose session this is.
 6. The broker asks kagent which person created the session and which agent is calling.
-7. The broker does the Agent ID exchange itself: the VM's managed identity (UAMI `botabot-lab-broker`, via IMDS) gets a blueprint token T1 with `fmi_path` naming the agent identity, then the broker redeems that person's link for a Graph token as that agent (on-behalf-of). It hands the gateway a finished Graph token.
+7. The broker does the Agent ID exchange itself: its SPIRE JWT-SVID (`spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker`, federated on the blueprint) gets a blueprint token T1 with `fmi_path` naming the agent identity, then the broker redeems that person's link for a Graph token as that agent (on-behalf-of). It hands the gateway a finished Graph token.
 8. The gateway checks the tool against the allow-list and calls `mail-mcp` with only that Graph token. It does no exchange of its own.
 9. `mail-mcp` accepts only Graph-audience tokens, reads `/me/...` from Graph and returns capped plain text, marked untrusted.
 
@@ -64,7 +64,7 @@ flowchart LR
 | `mail` agent sandbox | nothing secret (a placeholder header at most) | the `mail` gateway only; no internet, no DNS for Microsoft |
 | Substrate egress | signs a short-lived actor token for the session | the `mail` gateway origin |
 | `mail` gateway | no credential: the broker's finished Graph token passes through | the broker's `:8081`, `mail-mcp` |
-| `ms-broker` | each person's refresh token for the link app (Kubernetes Secrets in `mail`); the only pod that may use IMDS (its managed identity is the blueprint credential, no secret) | kagent, `login.microsoftonline.com`, IMDS |
+| `ms-broker` | each person's refresh token for the link app (Kubernetes Secrets in `mail`); the only workload whose SPIRE JWT-SVID the blueprint trusts (the blueprint credential, no secret) | kagent, `login.microsoftonline.com`, SPIRE's Workload API (spiffe-helper sidecar) |
 | `mail-mcp` | nothing: it uses the Graph token on each request and forgets it | `graph.microsoft.com` |
 
 ## Linking Microsoft 365 (once per person)
@@ -111,7 +111,7 @@ sequenceDiagram
   G->>G: PreRouting: drop any x-user-assertion the caller sent
   G->>B: ext_authz (Authorization only)
   B->>B: actor token → kagent: session, agent, creator oid
-  B->>E: 1. UAMI (IMDS) → T1 for the blueprint, fmi_path = this agent identity
+  B->>E: 1. SPIRE JWT-SVID → T1 for the blueprint, fmi_path = this agent identity
   B->>E: 2. agent identity + T1 + the person's link token (OBO), scope Graph Mail.Read
   E-->>B: Graph token as kagent/mail for that person (cached)
   B-->>G: 200 + Authorization: Bearer <Graph token>
@@ -139,7 +139,7 @@ When it fails, the agent is told what to do: an unlinked person gets "hasn't con
 
 `lab/isolation.sh` checks each of these; the delegation and confirmation checks are in `docs/wiki/Isolation.md`.
 
-Other routes: the broker still serves the pre-Agent-ID `/mail/link`, `/mail/status`, `/mail/unlink` and `/mail/callback` paths as aliases of `/link/m365/...`. `/mail/callback` is no longer published on the tailnet (`lab/vm.sh tailnet` turns it off); the aliases are legacy and can be removed.
+Other routes: the broker still serves the pre-Agent-ID `/mail/link`, `/mail/status`, `/mail/unlink` and `/mail/callback` paths as aliases of `/link/m365/...`. `/mail/callback` is not published: the `kagent` gateway has no route for it (`lab/cluster/kagent-gateway.yaml`); the aliases are legacy and can be removed.
 
 ## Gateway OBO spike (agentgateway v1.8.1, 2026-12-14)
 

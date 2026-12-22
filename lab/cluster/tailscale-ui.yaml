@@ -1,7 +1,7 @@
 # NOT APPLIED until the UI has an Entra sign-in in front (see the kagent UI sign-in design).
 # The kagent web UI on the tailnet, for admins only: https://kagent.<tailnet>.ts.net
 #
-# The Tailscale operator (lab/tailscale-operator.sh installs it, pinned) sees this Ingress, starts
+# The Tailscale operator (anvil's, chart 1.106.6, namespace tailscale) sees this Ingress, starts
 # a proxy pod in the `tailscale` namespace, and joins it to the tailnet as the device
 # `kagent`, tagged tag:botabot-lab, with a Let's Encrypt certificate for its MagicDNS name.
 # Nothing here is on the public internet: no Funnel (that would need the

@@ -398,6 +398,12 @@ When done: `rm -rf "$CUTOVER_TMP"`.
 
 ## e. Rollback
 
+**Retired (Task 9, 2026-12-22).** Steps 4 to 6 no longer work: `lab/vm.sh`, `lab/kind.yaml` and
+`lab/tailscale-operator.sh` are deleted, and once `lab/tofu`'s Task 9 plan is applied the VM's
+managed identity `botabot-lab-broker` and its federated credentials are gone, so ms-broker on the
+VM could not sign in to Entra. The scripts are in git history (before the Task 9 commits) if ever
+needed. Steps 1 to 3 still undo Botabot's objects on anvil-lab.
+
 1. Off the tailnet (the operator removes device `botabot`):
    ```sh
    k delete -f lab/cluster/tailnet.yaml

@@ -2,8 +2,8 @@
 
 What runs on anvil-lab, the EKS cluster shared with anvil (kube context `anvil-lab`; anvil installs
 kagent 1.0.1, Agent Substrate, agentgateway v1.8.1, SPIRE and the Tailscale operator), on top of
-that platform. Until the cutover (2026-12-22) it ran on the Azure VM (`lab/vm.sh`, kind); the VM is
-deallocated, not deleted, and is the rollback.
+that platform. Until the cutover (2026-12-22) it ran on a kind cluster on an Azure VM; that path
+is retired (Task 9 of `docs/superpowers/plans/2026-12-22-lab-on-eks.md`).
 
 | File | What it adds |
 |---|---|
@@ -34,8 +34,8 @@ deallocated, not deleted, and is the rollback.
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every Botabot namespace (not the platform's: kube-system, spire-*, cert-manager are anvil's), in-cluster reach an allowlist (Botabot's own pods, CoreDNS on 53, the Kubernetes API on 443), HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS). Check with `python3 egress.py --check` and `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
 | `lab/attic/` (`attic.yaml`, `push.sh`, `push-job.yaml`) | Attic, the lab's Nix cache and Forge's only substituter (no network of its own; its PVC takes the default StorageClass, EBS gp3 on anvil-lab). `push.sh` fills it: a Job in namespace `attic-push` (internet 443 for the build, Attic on 8080, nothing else) builds a flake's closure and pushes it. Needs the `attic-token-key` and `attic-push-token` Secrets (`push.sh`'s head comment). |
-| `tailnet.yaml` | The lab on the tailnet: the Tailscale Ingress `botabot`, https://botabot.snowy-geological.ts.net, in front of the `kagent` gateway (Botabot's kagent URL, and the GitHub and Microsoft 365 sign-in callbacks). Replaces `lab/vm.sh tailnet`. |
-| `tailscale-ui.yaml` (not applied) | The kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). The operator is anvil's on anvil-lab (`lab/tailscale-operator.sh` installed the VM's). |
+| `tailnet.yaml` | The lab on the tailnet: the Tailscale Ingress `botabot`, https://botabot.snowy-geological.ts.net, in front of the `kagent` gateway (Botabot's kagent URL, and the GitHub and Microsoft 365 sign-in callbacks). Replaced the Azure VM's `tailscale serve`. |
+| `tailscale-ui.yaml` (not applied) | The kagent web UI at `https://kagent.<tailnet>.ts.net`, waiting for a sign-in (below). The operator is anvil's. |
 
 Apply in the order of "Apply order on anvil-lab" below (the table is grouped by topic, not by
 dependency). For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the two SPIRE federated credentials), then `mail.yaml` (its ms-broker is pinned to b9a9313, the first build that reads `BLUEPRINT_ASSERTION_FILE`; an older image would use IMDS, which is closed on EKS). On the kind lab `anthropic-wif.yaml` needed IDs from the Claude Console; on anvil-lab model access uses a SPIRE JWT-SVID: register the issuer and rule in the Console first, see "Model access without a key" below.
@@ -75,7 +75,7 @@ values on a command line. The templates are rendered with `envsubst` and an expl
     (after `lab/aws/events`' apply with `eks_cluster_name = "anvil-lab"`: its Pod Identity
     association; "Events" below).
 11. The agents: `k8s-helper.yaml`, `forge.yaml`, `assistant.yaml`, `probe.yaml`.
-12. `tailnet.yaml`, once the VM is deallocated and its `botabot-lab` device removed; then
+12. `tailnet.yaml` (no `botabot` device may exist on the tailnet yet: see its head); then
     `lab/attic/push.sh lab/forge/ts-starter` (after the `attic-push-token` Secret).
 13. The `tailscale` namespace's part of `egress.yaml`, on its own, watching that kubectl and
     `https://botabot.snowy-geological.ts.net/mcp` still answer. Every Botabot egress policy carries
@@ -223,15 +223,7 @@ the owner reaches `tag:botabot-lab`; the policy's tests check that other members
 | `https://botabot.<tailnet>.ts.net` | The `kagent` gateway: Botabot's kagent URL (`https://botabot.snowy-geological.ts.net`), and the GitHub and Microsoft 365 sign-in callbacks. HTTPS 443 only. Tagged `tag:botabot-lab`. | Tailscale Ingress `botabot` (`tailnet.yaml`), a proxy pod in `tailscale` |
 | `anvil-lab` | anvil's Tailscale operator (chart 1.106.6, namespace `tailscale`, keyless sign-in) and the cluster's API server proxy. Its proxies default to `tag:k8s`; Botabot's carry `tag:botabot-lab` (the Ingress's `tailscale.com/tags`). | anvil (`infra/eks/install`) |
 | agentgateway's admin UI | Not on the tailnet any more: it listens on 127.0.0.1:15000 inside the `llm` pod, which no proxy can reach. `kubectl --context anvil-lab -n agentgateway-system port-forward deploy/llm 15000`, then http://localhost:15000/ui. (`svc:agentgateway` in `infra/tailnet` has no host now.) | |
-| `botabot-lab`, `botabot-lab-operator` | The Azure VM and its kind cluster's operator: offline, devices removed at the cutover. `lab/vm.sh tailnet` and `lab/tailscale-operator.sh` bring them back (rollback). | `lab/vm.sh` |
 | `https://kagent.<tailnet>.ts.net` | The kagent web UI. **Not applied:** it needs an Entra sign-in in front first (`docs/superpowers/specs/2026-12-14-kagent-ui-signin-design.md`). | `tailscale-ui.yaml` (not applied) |
-
-**The VM's operator (rollback only).** `lab/tailscale-operator.sh` (from your Mac, VM up) installs it with a pinned chart
-(`tailscale/tailscale-operator` 1.106.5 from `https://pkgs.tailscale.com/helmcharts`). Its device is
-`botabot-lab-operator`, apart from the other cluster's `tailscale-operator`. Its OAuth client
-(Devices: Core, Auth Keys, Services; tagged `tag:k8s-operator`) comes from `infra/tailnet`, which
-writes `lab/out/tailscale.env`; the script sends it over ssh stdin into the `operator-oauth` Secret,
-so it never appears in helm values. `lab/tailscale-operator.sh status` shows the pods and Ingresses.
 
 **Why the kagent UI waits.** Its nginx forwards `/api`, `/a2a` and `/mcp` to the controller with no
 token, and kagent in trusted-proxy mode would believe it. So the controller's NetworkPolicy
@@ -303,22 +295,9 @@ kubectl --context anvil-lab -n git-broker rollout restart deploy/git-broker
 (`github-oauth-bubble` for BubbleTimeCapsule, once it has an App; it has none yet). In each organization, add a **ruleset** on default
 branches: require a pull request, block force pushes and deletions.
 
-The broker image is built on the VM from `lab/git-broker/` (`docker build -t
-botabot/git-broker:<version> .`, then `kind load docker-image`).
-
-## The whoami image
-
-`whoami-mcp` uses Python plus `grpcurl`, built on the VM and loaded into kind:
-
-```sh
-mkdir -p ~/whoami-img && cd ~/whoami-img
-cat > Dockerfile <<'EOF'
-FROM fullstorydev/grpcurl:v1.9.3-alpine AS grpcurl
-FROM python:3.13-alpine
-COPY --from=grpcurl /bin/grpcurl /usr/local/bin/grpcurl
-EOF
-docker build -t botabot/whoami-mcp:0.2 . && kind load docker-image botabot/whoami-mcp:0.2 --name botabot-lab
-```
+The broker image, like every Botabot image (`whoami-mcp` from `lab/whoami-mcp/` too), is built by
+CI (`.github/workflows/lab-images.yml`), pushed to ECR and pinned by digest with
+`lab/cluster/pin-images.sh <commit-sha>`.
 
 ## How agent identity works here
 
@@ -334,12 +313,12 @@ session id, and the exact config revision the session runs.
 
 ## Demo: same tool, two agents, different answers
 
-Open Botabot with the tunnel up (`lab/vm.sh tunnel`), and in New Session pick the kagent
-backend and both agents, `kagent/forge` and `kagent/k8s-helper`. Keep a terminal on the VM with
-the audit log running:
+Open Botabot (kagent URL `https://botabot.snowy-geological.ts.net`), and in New Session pick the
+kagent backend and both agents, `kagent/forge` and `kagent/k8s-helper`. Keep a terminal with the
+audit log running:
 
 ```sh
-kubectl -n kagent logs -f deploy/whoami-mcp
+kubectl --context anvil-lab -n kagent logs -f deploy/whoami-mcp
 ```
 
 1. **Every agent has an identity.** Ask both sessions:

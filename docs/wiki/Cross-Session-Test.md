@@ -1,5 +1,9 @@
 # Runbook: can one sandbox reach another session's tasks?
 
+> Written for the retired Azure VM (kind, `ssh botabot@botabot-lab`, `kind load`). On anvil-lab,
+> run the `kubectl` commands from your Mac with `--context anvil-lab`, and use an image the cluster
+> can pull (ECR, `.github/workflows/lab-images.yml`) instead of `kind load`. Not re-run there yet.
+
 The open question from the isolation review. The runtime gateway (`kagent-runtime`) forwards the
 task API (`kagent.runtime.v1.TaskStoreService`) to the controller. This runbook tests whether the
 controller ties each call to the **caller's own** session, so sandbox A can't read or write

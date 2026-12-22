@@ -1,7 +1,6 @@
 # The lab on the tailnet: https://botabot.<tailnet>.ts.net (https://botabot.snowy-geological.ts.net)
 # is the `kagent` gateway (kagent-gateway.yaml), for Botabot and for the two sign-in callbacks.
-# Replaces `lab/vm.sh tailnet` (the Azure VM's `tailscale serve`); on anvil-lab nothing is
-# port-forwarded.
+# It replaced the retired Azure VM's `tailscale serve`; on anvil-lab nothing is port-forwarded.
 #
 # The Tailscale operator (anvil's, chart 1.106.6, namespace `tailscale`) sees this Ingress, starts a
 # proxy pod in `tailscale` and joins it to the tailnet as the device `botabot`, with a Let's Encrypt

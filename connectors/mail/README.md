@@ -42,10 +42,12 @@ responses capped at 16 MiB.
 
     cargo test -p mail-mcp
 
-## Build and load (on the lab VM)
+## Build and deploy
 
-The build context is the repo root, because the crate is a workspace member;
+CI builds and pushes the image to ECR (`.github/workflows/lab-images.yml`), and
+`lab/cluster/pin-images.sh <commit-sha>` pins it by digest in `lab/cluster/mail.yaml`. The build
+context is the repo root, because the crate is a workspace member;
 `Dockerfile.dockerignore` limits it to the files the build needs (`connectors/core`,
 `connectors/mail` and the other members' `Cargo.toml`).
 
-    docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.1 . && kind load docker-image --name botabot-lab botabot/mail-mcp:0.1
+    docker build -f connectors/mail/Dockerfile -t botabot/mail-mcp:0.1 .

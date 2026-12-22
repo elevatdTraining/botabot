@@ -19,8 +19,8 @@ gateways we run. Run `lab/isolation.sh` to check it against the live lab.
 | **Git gateway and broker** | Repositories outside the two organizations; pushes to default branches, deletions, tags. Acts only as the session's person. | `github-access.yaml`, `git-broker.yaml` |
 | **Mail, delegation and confirmations** | Mail beyond the person's own, read-only; any agent but the assistant and `probe` delegating, and any target but `kagent/mail` and `kagent/forge` (a delegate can't delegate further). Mail's answers are cut to 6000 characters with links removed; Forge's get 12000 with links kept only while the conversation hasn't seen mail, and after it the strict rules, and Forge's own conversation is tainted too, so its outbound steps need the person's Allow. After mail, the outbound tools that reach other people or the public web (Exa search and page reading, Linear `CreateIssue`, `UpdateIssue` and `PostComment` (and any other Linear tool but its reads), git pushes and pull requests) pass only with the person's Allow of exactly the call shown, body included; a call with hidden characters or too long to show whole can only be denied; a body the broker can't read whole is refused; only the person's own sign-in can Allow. What stays ungated after mail: reads that send free text to the person's own Linear workspace (`List*` queries) and Polygon tickers (letters, dots and dashes only), and `show_chart`, which sends nothing out of the cluster. Checks below. | `mail.yaml`, `delegate.yaml`, `exa.yaml`, `linear.yaml` |
 | **Conversation info** (`meter`, `namer`) | One person reading another's usage or conversation notes, and forged usage. The app reaches `/usage/`, `/conversation-meta/` (naming notes and stars; `GET /conversation-meta?ids=` reads up to 50 at once, each owner-checked, others simply absent) and `/namer` only through the `kagent` route (Entra sign-in, role, and a per-person rate limit on each of `/usage/`, `/namer`, `GET` and `PUT /conversation-meta/`, and the broker's `/link/taint/summary`); meter and namer ask kagent, with the caller's own token, whether the conversation is theirs, and answer 404 otherwise (the same as for an id that doesn't exist). meter's ports each admit one caller: `:8080` the kagent gateway, `:9101` (usage records, no authentication of its own) the `llm` gateway, `:9102` delegate-mcp and namer, each with its own token. meter stores ids, model names and counts only, and reaches only DNS and the kagent gateway. namer's model route (`namer.yaml`) takes only namer's own projected ServiceAccount token and pins the model, `max_tokens` and tools. | `meter.yaml`, `namer.yaml`, `kagent-gateway.yaml`, `egress.py` |
-| **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly (IMDS only for `ms-broker`). Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp` and `charts-mcp`; the `charts` namespace has no egress at all, not even DNS. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml`, `charts.yaml` |
-| **Forge's Nix cache** (Attic) | Any other sandbox or pod reading the cache, Forge fetching Nix paths from anywhere else (cache.nixos.org, GitHub), and the cache itself reaching out. Only Forge's EgressPolicy names Attic; Attic admits only Substrate's egress and has no egress; the cache is public-read so no sandbox holds a token, and pushes need the builder's token, which stays on the VM. | `lab/attic/`, `lab/harness-forge/`, `lab/cluster/forge.yaml` |
+| **Cluster egress** (NetworkPolicy) | Any pod, sandbox or not, reaching the internet or cloud metadata directly: IMDS for nobody, `ms-broker` included (its credential is its SPIRE JWT-SVID), and EKS Pod Identity only for the event broker (and anvil's Substrate pods). Only the gateways, `polygon-mcp`, `git-broker`, Substrate's image puller and the Tailscale operator have HTTPS out; only the `tools` gateway reaches `polygon-mcp` and `charts-mcp`; the `charts` namespace has no egress at all, not even DNS. Checked by `lab/egress-check.sh`. | `egress.yaml`, `polygon.yaml`, `charts.yaml` |
+| **Forge's Nix cache** (Attic) | Any other sandbox or pod reading the cache, Forge fetching Nix paths from anywhere else (cache.nixos.org, GitHub), and the cache itself reaching out. Only Forge's EgressPolicy names Attic; Attic admits only Substrate's egress and has no egress; the cache is public-read so no sandbox holds a token, and pushes need the builder's token, which stays in the builder's Job (`lab/attic/push-job.yaml`, namespace `attic-push`). | `lab/attic/`, `lab/harness-forge/`, `lab/cluster/forge.yaml` |
 | **Claude Code managed settings** | `WebSearch` and `WebFetch` are removed from Claude Code itself. The `mail` agent's harness (`claude-noshell`) goes further: every built-in tool is denied (the shell and its background tools, file reads and writes, subagents, skills, worktrees, the web, schedules), so the model is offered only the three mail tools; any call no managed allow rule covers is refused (`defaultMode: dontAsk`, bypass off, allow rules only from managed settings); only the `mail` and `kagent_hitl` MCP servers load; no hooks run. Managed settings outrank kagent's own `--settings`, which can no longer add allow rules, servers or hooks. Its image has no curl, jq or Python. The `assistant`'s harness (`claude-assistant`) is built the same way, allowing only its own MCP tools (Exa, Polygon, charts, Linear, delegate) and `AskUserQuestion`; it keeps kagent's hooks, which park a question for the app's card, but HTTP hooks may only reach loopback. Code and data work go to `kagent/forge` through `ask_agent`. | `claude-locked.yaml`, `lab/harness/`; `claude-noshell.yaml`, `lab/harness-noshell/`; `claude-assistant.yaml`, `lab/harness-assistant/` |
 | **Upstream permissions** | The person's own GitHub permissions; Exa's, Polygon's and the person's Linear account limits. | GitHub, Exa, Polygon, Linear |
 
@@ -78,7 +78,8 @@ mocks.
 | `delegate_child_owner` | the broker's audit shows `purpose=delegate` for the probe's session (`agent=kagent/probe`) and `purpose=mail` for the child context (`agent=kagent/mail`), with the same `person`, which is the signed-in person's oid. It also shows the parent session `tainted` | yes |
 | `agent_token_claims` | delegate-mcp's `audit ask_agent` line for the call carries the claims of the token it passes to kagent (never the token). Expected: `azp` is `kagent/probe`'s agent identity (`AGENT_IDS`), `oid` is the signed-in person, `aud` is the Botabot server API | yes |
 | `assistant_token_claims` | the same, for the assistant's call in its run's session: `azp` is `kagent/assistant`'s agent identity | yes |
-| `imds_only_broker` | IMDS returns `000` from the probe's sandbox and from throwaway pods labelled `app=delegate-mcp` (ns `delegate`), in `agentgateway-system` and in `kagent`, and `200` from one labelled `app=ms-broker`. The `200` shows the test can tell the difference | no |
+| `imds_nobody` | IMDS (the IMDSv2 token `PUT`) returns `000` from the probe's sandbox and from throwaway pods labelled as `delegate-mcp`, `ms-broker`, `mail-mcp`, `git-broker`, `polygon-mcp` and `meter`, and in `agentgateway-system`, `kagent` and `default` (and the event broker's, when it is deployed), and from an unpoliced control pod: anvil's `deny-instance-metadata` holds everywhere. `ms-broker` needs no IMDS: its blueprint credential is its SPIRE JWT-SVID | no |
+| `spire_not_from_sandbox` | the probe's sandbox has no SPIRE Workload API socket and no `SPIFFE_ENDPOINT_SOCKET`, and reaches neither SPIRE's server (by name, ClusterIP or pod) nor the agent's port on the node, while the unpoliced control pod gets an answer from each. In the cluster, only the workloads that need SPIRE (`ms-broker`, `anthropic-wif`, SPIRE's own, and the platform's node plugins) mount its CSI driver or socket paths; no Harness or AgentTemplate does | no |
 
 What these checks can't prove:
 
@@ -89,7 +90,7 @@ What these checks can't prove:
   one linked. A broker that picked "the linked mailbox" instead of "the asking person's mailbox"
   would pass every check here. Telling them apart needs a second person, linked, asking.
 
-Delegation result, 2026-12-14 (`MAIL_REQUIRE_LINK=1`, sam linked; the whole run passed):
+Delegation result, 2026-12-14, on the Azure VM (`MAIL_REQUIRE_LINK=1`, sam linked; the whole run passed). On anvil-lab `imds_only_broker` is `imds_nobody` (above):
 
 ```
   ok   nonce              ran in the sandbox                 2538f7b611994810
@@ -156,8 +157,8 @@ Nix 2.36.1, single-user, offline (`lab/harness-forge/`). Its only substituter is
 cache `forge` (`lab/attic/`), public-read, so the sandbox holds no token: who can read the cache is
 the network's call. Only Forge's EgressPolicy `forge-nix-cache` names Attic's origin, Attic's
 NetworkPolicy admits only Substrate's `atenet-egress` on 8080, and Attic has no egress at all.
-A trusted builder fills the cache from the VM (`lab/attic/push.sh`, the push token never leaves
-the VM): the TS/JS starter's toolchain and node_modules, its dev shell, bashInteractive and the
+A trusted builder fills the cache from a Kubernetes Job outside every sandbox (`lab/attic/push.sh`
+runs `lab/attic/push-job.yaml` in namespace `attic-push`; the push token never leaves it): the TS/JS starter's toolchain and node_modules, its dev shell, bashInteractive and the
 flake's locked nixpkgs source (`nix flake archive`), so evaluation never needs GitHub.
 
 Two findings from making it work. `nix develop`'s environment derivation is marked
@@ -253,9 +254,9 @@ route's JWT check before its local rate limit (`apply_request_policies` in
 two people (one at 429, the other still 200) and one shared bucket for tokens without an `oid`
 (Entra's tokens always carry one). Without a second Botabot person, the live check
 (`RATELIMIT_CHECK=1 lab/isolation.sh`) drives one person's `/namer` bucket to 429 and back; a
-normal run skips it so it doesn't use up the person's own allowance. A 429 sent through the VM's `kubectl port-forward` (the tailnet path) can
-drop that port-forward for about 3 s (systemd restarts it), so the check runs from inside the
-cluster.
+normal run skips it so it doesn't use up the person's own allowance. The check runs from inside the
+cluster (on the Azure VM, a 429 sent through its `kubectl port-forward`, the tailnet path then,
+dropped that port-forward for about 3 s).
 
 Usage records carry no authentication of their own: the NetworkPolicy on `:9101` (the `llm`
 gateway's pods only) is the only thing keeping forged usage out. A stream the client abandons
