@@ -1,4 +1,4 @@
-# Helpers for the anvil-lab cutover runbook (.superpowers/sdd/2026-12-22-lab-on-eks/cutover-runbook.md)
+# Helpers for the anvil-lab cutover runbook (docs/lab-on-eks-cutover.md)
 # and for applying lab/cluster by hand. Source it from the repo root, in bash or zsh:
 #
 #   . lab/cluster/cutover-helpers.sh
@@ -10,28 +10,40 @@
 
 k() { kubectl --context anvil-lab "$@"; }
 h() { helm --kube-context anvil-lab "$@"; }
-HOST=botabot.snowy-geological.ts.net
+TS_HOST=botabot.snowy-geological.ts.net
 
-# One private scratch directory per shell (mode 700); `rm -rf "$CUTOVER_TMP"` when done.
+# One private scratch directory per shell (mode 700); `rm -rf "$CUTOVER_TMP"` when done. If it was
+# removed, the next helper (or re-sourcing this file) makes it again, at the same path.
 CUTOVER_TMP=${CUTOVER_TMP:-$(mktemp -d)}
-chmod 700 "$CUTOVER_TMP"
-_tmp() { [ -d "$CUTOVER_TMP" ] && printf '%s\n' "$CUTOVER_TMP"; }
+_tmp() {
+  [ -d "$CUTOVER_TMP" ] || mkdir -m 700 -p "$CUTOVER_TMP" || { echo "-- cannot make $CUTOVER_TMP" >&2; return 1; }
+  chmod 700 "$CUTOVER_TMP" && printf '%s\n' "$CUTOVER_TMP"
+}
+_tmp >/dev/null
+
+# _j FILE QUERY: one value from a lab/out JSON file; fails, with a message, if jq fails or the
+# value is empty or null.
+_j() {
+  _v=$(jq -er "$2" "$1" 2>/dev/null) && [ -n "$_v" ] || { echo "-- cannot read $2 from $1" >&2; return 1; }
+  printf '%s\n' "$_v"
+}
 
 # A repo manifest as applied: the three templates rendered with an explicit variable list.
 render() {
   case "$1" in
     lab/cluster/git-broker.yaml)
-      ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-      AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) CALLBACK_URL=https://$HOST/github/callback \
-      PERSON_CLIENTS="$(jq -r .botabot_client_id lab/out/lab.json),04b07795-8ddb-461a-bbee-02f9e1bf7b46" \
+      _is=$(_j lab/out/lab.json .issuer) && _jw=$(_j lab/out/lab.json .jwks_uri) &&
+        _au=$(_j lab/out/lab.json .server.client_id) && _pc=$(_j lab/out/lab.json .botabot_client_id) || return 1
+      ISSUER=$_is JWKS_URI=$_jw AUDIENCE=$_au CALLBACK_URL=https://$TS_HOST/github/callback \
+      PERSON_CLIENTS="$_pc,04b07795-8ddb-461a-bbee-02f9e1bf7b46" \
         envsubst '$ISSUER $JWKS_URI $AUDIENCE $CALLBACK_URL $PERSON_CLIENTS' < "$1" ;;
     lab/cluster/kagent-auth.yaml)
-      ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
-      AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) \
-        envsubst '$ISSUER $JWKS_URI $AUDIENCE' < "$1" ;;
+      _is=$(_j lab/out/lab.json .issuer) && _jw=$(_j lab/out/lab.json .jwks_uri) &&
+        _au=$(_j lab/out/lab.json .server.client_id) || return 1
+      ISSUER=$_is JWKS_URI=$_jw AUDIENCE=$_au envsubst '$ISSUER $JWKS_URI $AUDIENCE' < "$1" ;;
     lab/cluster/namer.yaml)
-      SA_ISSUER=$(jq -r .sa_issuer lab/out/eks.json) SA_JWKS_URI=$(jq -r .sa_jwks_uri lab/out/eks.json) \
-        envsubst '$SA_ISSUER $SA_JWKS_URI' < "$1" ;;
+      _si=$(_j lab/out/eks.json .sa_issuer) && _sj=$(_j lab/out/eks.json .sa_jwks_uri) || return 1
+      SA_ISSUER=$_si SA_JWKS_URI=$_sj envsubst '$SA_ISSUER $SA_JWKS_URI' < "$1" ;;
     # anthropic-wif.yaml too: its ${pending_ttl} is the refresher's own shell variable.
     *) cat "$1" ;;
   esac
@@ -60,6 +72,7 @@ stepf() { _apply "$1" "$1"; }
 
 # The Namespace documents the manifests define, with the same pod-security labels, into FILE.
 namespaces_file() {
+  _tmp >/dev/null || return 1
   out=$1; : > "$out"
   for n in charts delegate git-broker llm-guard mail meter polygon; do
     k create namespace "$n" --dry-run=client -o yaml > "$out.one" &&
@@ -75,6 +88,7 @@ namespaces_file() {
 
 # egress_part in|out FILE: egress.yaml's policies inside / outside namespace `tailscale`.
 egress_part() {
+  _tmp >/dev/null || return 1
   python3 -c 'import json,sys
 want = sys.argv[1] == "in"
 for l in open("lab/cluster/egress.yaml"):
@@ -98,13 +112,28 @@ copy_secret() {
   done
 }
 # copied_check NAMESPACE: the same github-oauth-/github-link-/m365-link- names on both sides.
+# Says "all copied" only if both listings worked, the VM's list is not empty, and (git-broker)
+# it includes github-oauth-elevatd. Returns non-zero otherwise.
 copied_check() {
+  d=$(_tmp) || return 1
   pat='github-oauth-|github-link-|m365-link-'
-  ssh botabot@botabot-lab "kubectl -n $1 get secret -o name" | grep -E "$pat" | sort > "$(_tmp)/vm.names"
-  k -n "$1" get secret -o name | grep -E "$pat" | sort > "$(_tmp)/eks.names"
-  if diff "$(_tmp)/vm.names" "$(_tmp)/eks.names"; then
-    echo "$1: all copied ($(wc -l < "$(_tmp)/vm.names" | tr -d ' ') Secrets)"
-  else echo "$1: NOT all copied (above: < only on the VM, > only on anvil-lab)"; fi
+  if ! ssh botabot@botabot-lab "kubectl -n $1 get secret -o name" > "$d/vm.all" 2>/dev/null; then
+    echo "$1: NOT checked: listing the VM's Secrets failed (ssh or kubectl on the VM)"; return 1
+  fi
+  if ! k -n "$1" get secret -o name > "$d/eks.all" 2>/dev/null; then
+    echo "$1: NOT checked: listing anvil-lab's Secrets failed"; return 1
+  fi
+  grep -E "$pat" "$d/vm.all" | sort > "$d/vm.names"; grep -E "$pat" "$d/eks.all" | sort > "$d/eks.names"
+  rm -f "$d/vm.all" "$d/eks.all"
+  if [ ! -s "$d/vm.names" ]; then
+    echo "$1: NOT checked: the VM lists none of these Secrets (expected some)"; return 1
+  fi
+  if [ "$1" = git-broker ] && ! grep -qx 'secret/github-oauth-elevatd' "$d/vm.names"; then
+    echo "$1: NOT checked: the VM has no github-oauth-elevatd"; return 1
+  fi
+  if diff "$d/vm.names" "$d/eks.names"; then
+    echo "$1: all copied ($(wc -l < "$d/vm.names" | tr -d ' ') Secrets)"
+  else echo "$1: NOT all copied (above: < only on the VM, > only on anvil-lab)"; return 1; fi
 }
 
 # kagent_upgrade: Botabot's five kagent keys (install/values/kagent.yaml) on top of what is

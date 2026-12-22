@@ -43,7 +43,7 @@ dependency). For `mail.yaml` on anvil-lab: first `tofu apply` in `lab/tofu` (the
 
 Everything with `--context anvil-lab`, from the repo root on your Mac; `kubectl diff -f` before each
 `apply -f`. `. lab/cluster/cutover-helpers.sh` (bash or zsh) gives `step FILE` (render, refuse an
-empty result, diff, ask, apply) and the other helpers the cutover used. Secrets come from `lab/out/` by file (`--from-env-file` or `--from-file`), never as
+empty result, diff, ask, apply) and the other helpers the cutover used (`docs/lab-on-eks-cutover.md`). Secrets come from `lab/out/` by file (`--from-env-file` or `--from-file`), never as
 values on a command line. The templates are rendered with `envsubst` and an explicit variable list
 (`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`); `anthropic-wif.yaml` is applied as is (its
 `${pending_ttl}` is the refresher's own shell variable).
