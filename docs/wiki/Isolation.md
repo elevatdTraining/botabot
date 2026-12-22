@@ -303,6 +303,41 @@ Earlier result, 2026-12-15 after fix round 1 (`MAIL_REQUIRE_LINK=1`, meter 0.1.1
   ok   namer_ratelimit    namer: per-person limit, then 429  429 at request 15; recovered after 15s (400)
 ```
 
+### Events
+
+The event broker (`docs/superpowers/specs/2026-12-18-event-broker-design.md`) brings Linear and
+GitHub events into the lab for the app's Events page. Its parts and what keeps each narrow:
+
+- **The receiver** (`lab/aws/events`, a Lambda function URL, the one public way in): it checks each
+  delivery's signature (and Linear's timestamp, 60 s), keeps ids, a link and a 200-character title,
+  never the raw payload, and puts a CloudEvent on SQS. Its role can send to the queue and read its
+  two signing secrets, nothing else.
+- **The queue** (SQS, with a dead-letter queue after 5 receives): no resource policy; only the
+  broker's role can receive and delete.
+- **The broker** (`lab/cluster/events.yaml`, namespace `events`): credentials from EKS Pod Identity
+  (role `botabot-event-broker`, that queue only, no key). Egress: DNS, TCP 443 to the SQS VPC
+  endpoint's address and Pod Identity's agent (`egress.py`); no internet, no IMDS, nothing else in
+  the cluster. Ingress: the kagent gateway's pods on 8080 only. It has no auth of its own.
+- **The route** (`/events` on the `kagent` gateway): kagent-entra's sign-in, then
+  `kagent-events-admin`: `Botabot.Admin`, and the token's `azp` must be the Botabot app. Agents'
+  tokens for a person (azp = the agent's identity) pass kagent-entra but not this, so no agent pulls
+  untrusted event titles into its context with nobody behind the request.
+
+| Check | Expected |
+|---|---|
+| `events_forged` | a Linear and a GitHub delivery with a wrong signature: 401 each, queue depth unchanged |
+| `events_replay` | a correctly signed Linear delivery 5 minutes old: 401, and the receiver logged "stale or untimed" |
+| `events_unknown_path` | `/other` on the receiver: 404 |
+| `events_receiver_cannot_read` | the receiver's role can't `ReceiveMessage` on the queue (its own policies; no queue policy) |
+| `events_consumer_narrow` | the broker's role can't `SendMessage`, or `ReceiveMessage` on the dead-letter queue |
+| `events_no_inbound` | the broker's port gets no answer from the probe's sandbox, a pod in `default` (whose egress admits `events`) or a pod in `agentgateway-system` without the kagent gateway's label; the control, a pod with that label, gets 200 |
+| `events_broker_egress` | a pod with the broker's labels: IMDS, the internet (by name and by address), the Kubernetes API, the kagent controller and the kagent gateway all `000`; SQS answers, from the endpoint's address |
+| `pod_identity_only_broker` | (Pod Identity section) only the broker's labels reach Pod Identity's agent |
+| `events_needs_admin` | `/events` with no token 401; with a `Botabot.User` app token 403 (yours while you aren't an admin, else a second person's: `OTHER_BOTABOT_TOKEN_FILE`) |
+| `events_not_for_agents` | an Admin token from another client (the Azure CLI's, standing in for an agent's: no agent's token reaches the script) passes kagent-entra (`/link/taint/pending` 200) and gets 403 on `/events`. Waits while your account isn't an admin |
+| `events_end_to_end` | a new issue in the Linear team Events test is listed in `/events` (the app's sign-in, admin) within 2 minutes, once; its event re-sent to the queue as is is consumed and still listed once |
+| `events_dlq_empty` | the dead-letter queue holds 0 messages (a store the broker can't write leaves messages undeleted, and after 5 receives they land there) |
+
 ### The 330 s MCP tool timeout
 
 Claude Code drops an MCP tool call at 60 s unless `MCP_TOOL_TIMEOUT` says otherwise; both

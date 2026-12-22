@@ -56,6 +56,7 @@ flowchart TB
       METER["meter (Rust)<br/>usage per conversation<br/>ids and counts only"]:::conn
       NAMER["namer (Rust)<br/>short conversation names<br/>Haiku, no tools"]:::conn
       ATTIC["Attic<br/>Nix cache, Forge's only source<br/>public-read, no egress"]:::conn
+      EVB["event-broker (Rust)<br/>Linear and GitHub events<br/>SQLite, admins only"]:::conn
     end
   end
 
@@ -66,6 +67,10 @@ flowchart TB
     LIN["Linear"]:::ext
     GH["GitHub"]:::ext
     GRAPH["Microsoft Graph"]:::ext
+    subgraph AWS["AWS (lab/aws/events)"]
+      RCV["event receiver<br/>Lambda function URL<br/>checks signatures"]:::ext
+      SQS["SQS queue<br/>+ dead-letter queue"]:::ext
+    end
   end
 
   UI -- 1 --> Srv
@@ -101,6 +106,11 @@ flowchart TB
   METER -. owner check .-> KGW
   KGW -- 17 --> MSB
   EGRESS -- 19 --> ATTIC
+  LIN -- 20 --> RCV
+  GH -- 20 --> RCV
+  RCV --> SQS
+  EVB -- 20 --> SQS
+  KGW -- 20 --> EVB
 ```
 
 **What happens, by number:**
@@ -124,6 +134,7 @@ flowchart TB
 17. Held-call counts: the Info pane asks `ms-broker` (`GET /link/taint/summary`, through the `kagent` gateway) how many calls waited for the person's Allow in a conversation and how many were allowed or denied. The broker keeps those counts per session, checks that the conversation is the caller's, and keeps them after the held calls are settled.
 18. Charts: `show_chart` on the `tools` gateway goes to `charts-mcp`, which only checks the chart against the v1 schema (at most 8 series and 2,000 points; over a cap is refused, never cut) and answers `shown` or `invalid: ...`. It holds nothing, stores nothing, logs only the chart type and point count, and its namespace has no egress, not even DNS. The route's ext_authz asks `ms-broker`, whose `CHARTS_FROM` lets only `kagent/assistant` and `kagent/forge` through. The app draws the chart from the call's arguments, which kagent keeps in the conversation's history, so a chart is still there when you reopen the conversation. Forge makes the big ones: `delegate-mcp` reads Forge's stored task and adds a `chart:` line (Forge conversation and call ids, never the data) to its answer, the assistant shows it with `{"ref": ...}`, and the app loads it only from one of this conversation's own Forge children, with the person's sign-in, and validates it again. Anything else shows "This chart couldn't be loaded".
 19. Nix for Forge: Forge runs on the `claude-forge` harness (`claude-locked` plus Nix 2.36.1, single-user, no sandbox of its own: gVisor is the sandbox). Its only substituter is the lab's Attic cache `forge`, which a trusted builder fills from the VM (`lab/attic/push.sh`: the TS/JS starter's toolchain and node_modules, its dev shell, and the flake's nixpkgs source). The cache is public-read and the sandbox holds no token; only Forge's EgressPolicy names Attic's origin, Attic admits only Substrate's egress, and has no egress itself. cache.nixos.org and GitHub don't resolve from the sandbox, and a path the cache lacks fails instead of being built or fetched. Forge starts each TS/JS project from the starter's `ts-app` flake template (`forge-new-app`), which reuses the starter's cached dev shell and node_modules, so a project can have its own name.
+20. Events: Linear and GitHub send signed webhooks to the event receiver, a Lambda function URL in AWS (`lab/aws/events`). It checks each signature (and Linear's timestamp), turns the delivery into a CloudEvent (ids, a link and a 200-character title, never the raw payload) and puts it on an SQS queue; it can't read the queue. In the cluster, `event-broker` (namespace `events`) long-polls that queue with EKS Pod Identity credentials (a role for that one queue: receive, delete, read its attributes), through the VPC's SQS endpoint, stores each event in SQLite on its volume for 30 days (the id dedupes a re-delivery) and only then deletes the message; after five failed receives a message moves to the dead-letter queue. The app's Events page asks it, `GET /events` through the `kagent` gateway, which answers only `Botabot.Admin` tokens issued to the Botabot app itself: an agent's token for the same person is refused, so no agent pulls event text into its context with nobody behind the request. The broker reaches only DNS, SQS's endpoint and Pod Identity's agent, and only the kagent gateway reaches it.
 
 **In the app:** the sidebar lists conversations (names from `namer`, or the person's own via Rename) with "+ New conversation" at the bottom; Ctrl/⌘-1 to 8 jump to the first eight and Ctrl/⌘-9 to the last. The Info pane (Ctrl/⌘-I, or the ⓘ button) shows usage, activity, held calls, accounts used and what protected the conversation. Charts from `show_chart` are drawn natively in the transcript (line, area, bar, candlestick, pie); one the app can't draw shows "This chart couldn't be drawn" with its values in a table.
 
@@ -135,6 +146,7 @@ flowchart TB
 | A sandbox | its granted origins on agentgateway: `kagent-runtime`, `llm`, `tools` (allowed tools only), `git`, and per agent `mail` or `delegate`; Forge also the lab's Attic cache (read-only) | the internet, cloud metadata, the Kubernetes API, the kagent controller, connectors directly |
 | agentgateway | the connectors, and HTTPS out (each gateway only to its own services) | — |
 | A connector or broker | its one upstream over HTTPS | everything else outside (egress NetworkPolicy) |
+| `event-broker` | SQS through the VPC's endpoint, Pod Identity's agent (its AWS credentials), DNS | the internet, cloud metadata, every other pod and Service; only the `kagent` gateway reaches it |
 | Any other pod | in-cluster services | the internet (default-deny egress in every namespace) |
 
 `lab/isolation.sh` proves the sandbox row from inside a live sandbox; `lab/egress-check.sh` proves the egress policy; `docs/wiki/Isolation.md` lists every layer.

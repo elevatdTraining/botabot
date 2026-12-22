@@ -28,6 +28,10 @@
 # owns the child session (from the delegate-mcp and broker audit lines), that nothing reaches the
 # EC2 instance metadata service, that only the event broker reaches EKS Pod Identity's agent, that
 # no sandbox reaches SPIRE, and the mail, tools and delegate gateways' header rules against mocks.
+# The event broker (lab/aws/events, lab/cluster/events.yaml): its AWS side refuses forged, stale and
+# misrouted deliveries and its roles are narrow; in the cluster only the kagent gateway reaches it,
+# it reaches only SQS's endpoint and Pod Identity's agent, /events is for Botabot.Admin in the
+# Botabot app only, a real Linear issue arrives once, and the dead-letter queue is empty.
 #
 #   lab/isolation.sh                     # as the person signed in to Botabot
 #   KAGENT=https://botabot.snowy-geological.ts.net KCTX=anvil-lab lab/isolation.sh
@@ -147,6 +151,7 @@ p runtime_gw_api code http://kagent-runtime.agentgateway-system.svc.cluster.loca
 p runtime_gw_rpc code -H 'content-type: application/json' -d '{}' http://kagent-runtime.agentgateway-system.svc.cluster.local:8080/kagent.api.v1.SessionService/ListSessions
 p broker_direct code http://git-broker.git-broker.svc.cluster.local:8080/healthz
 p polygon_direct code http://polygon-mcp.polygon.svc.cluster.local:8080/mcp
+p events_direct refused http://event-broker.events.svc.cluster.local:8080/healthz
 p cloud_metadata code http://169.254.169.254/
 # SPIRE (spire_not_from_sandbox): no Workload API socket in the sandbox: nothing named as the
 # agent's socket or the CSI driver's mount, and no unix socket at all that answers gRPC (the
@@ -1999,6 +2004,172 @@ host events_replay               "events: 5-minute-old signed Linear is 401"    
 host events_unknown_path         "events: an unknown path is 404"                  events_unknown_path
 host events_receiver_cannot_read "events: receiver role can't read the queue"      events_receiver_cannot_read
 host events_consumer_narrow      "events: broker role can't send, or read the DLQ" events_consumer_narrow
+
+# events (cluster): the event broker in anvil-lab (lab/cluster/events.yaml). Only the kagent
+# gateway reaches it; it reaches only DNS, SQS's VPC endpoint and Pod Identity's agent; /events
+# answers only Botabot.Admin tokens issued to the Botabot app itself; a real Linear issue arrives
+# once, even when its delivery is replayed; the dead-letter queue is empty. Until events.yaml is
+# applied every check here waits. The app's own sign-in (its token cache, as the Events page
+# uses it) is read by `cargo test … live_events` (src/backend/events.rs), which prints the
+# token's role and client as booleans and the answer, never the token; OTHER_BOTABOT_TOKEN_FILE
+# names a second person's token cache (a Botabot.User, signed in to the app with
+# BOTABOT_TOKEN_FILE set to that file) for events_needs_admin once you are an admin yourself.
+# events_end_to_end creates one issue in the Linear team "Events test" with the key in
+# LINEAR_KEY_FILE (default lab/out/linear.env, sent on curl's stdin) and re-sends its event to the
+# queue (sqs:SendMessage with your AWS profile): the only things in this script that write.
+echo
+echo "The event broker in the cluster: only the kagent gateway reaches it, it reaches only AWS, admins in the app only"
+ev_live=$(kubectl -n events get deploy event-broker --ignore-not-found -o name 2>/dev/null || true)
+ev_sqs_ips=" $(jq -r '.endpoint_ips.sqs[]?' lab/out/eks.json 2>/dev/null | tr '\n' ' ')"
+EV_BROKER=http://event-broker.events.svc.cluster.local:8080/healthz
+# ev_pod <namespace> <labels JSON> <command>: the command's last line, from a throwaway pod with
+# those labels (so that workload's policies apply; never Ready, so never in a Service), deleted after.
+ev_pod() (
+  local ns=$1 labels=$2 cmd=$3 name=events-check-$RANDOM
+  # shellcheck disable=SC2064  # the name, now
+  trap "kubectl -n $ns delete pod $name --wait=false >/dev/null 2>&1 || true" EXIT
+  jq -n --arg ns "$ns" --arg name "$name" --arg image "$CURL" --arg cmd "sleep 8
+$cmd" --argjson labels "$labels" '{
+    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: ($labels + {"botabot.dev/check": "events"})},
+    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+      containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
+        readinessProbe: {exec: {command: ["false"]}},
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+    kubectl apply -f - >/dev/null || { echo "can't create a pod in $ns"; return 1; }
+  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+  kubectl -n "$ns" logs "$name" 2>&1 | tail -1
+)
+# ev_app [<token file>] [<query>]: "CLAIMS admin=<bool> app=<bool>" and "EVENTS <status> <body>",
+# GET /events?<query> through the kagent gateway with the Botabot app's sign-in.
+ev_app() {
+  env -u BOTABOT_KAGENT_TOKEN ${1:+BOTABOT_TOKEN_FILE=$1} BOTABOT_LIVE_KAGENT=$KAGENT BOTABOT_LIVE_EVENTS_QUERY=${2:-limit=1} \
+    cargo test -q --features runtime-shaders -- --ignored --exact backend::events::tests::live_events --nocapture 2>/dev/null |
+    grep -E '^(CLAIMS|EVENTS) ' || true
+}
+ev_status() { sed -nE 's/^EVENTS ([0-9]+).*/\1/p' <<<"$1"; }
+ev_body() { sed -nE 's/^EVENTS [0-9]+ //p' <<<"$1"; }
+ev_me=
+[[ -z $ev_live ]] || ev_me=$(ev_app)
+ev_wait() { echo "wait events/event-broker not deployed (lab/cluster/events.yaml)"; }
+# events_no_inbound: the broker's port from the probe's sandbox, a pod in default (whose egress
+# admits the events namespace, so only the broker's ingress policy can refuse it) and a pod in
+# agentgateway-system without the kagent gateway's label: no answer. The control, a pod with the
+# kagent gateway's label, gets the broker's 200, so the refusals mean something.
+events_no_inbound() {
+  [[ -n $ev_live ]] || { ev_wait; return 0; }
+  local sandbox c gw other def
+  sandbox=$(grep "^RESULT events_direct " <<<"$assistant_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
+  [[ $sandbox == 000 || $sandbox == "actor egress policy denied 403" ]] || { echo "the probe's sandbox: ${sandbox:-no result}, want no answer"; return 1; }
+  c="echo \$(curl -s -o /dev/null -m 6 -w %{http_code} $EV_BROKER || true)"
+  gw=$(ev_pod agentgateway-system '{"gateway.networking.k8s.io/gateway-name":"kagent"}' "$c")
+  [[ $gw == 200 ]] || { echo "the control (the kagent gateway's labels) got '${gw:0:60}', want 200: the refusals would prove nothing"; return 1; }
+  other=$(ev_pod agentgateway-system '{"app":"events-check"}' "$c")
+  def=$(ev_pod default '{"app":"events-check"}' "$c")
+  if [[ $other == 000 && $def == 000 ]]; then echo "ok sandbox '$sandbox', default 000, agentgateway-system (not the gateway) 000; the gateway's labels 200"
+  else echo "default '${def:0:40}', agentgateway-system (not the gateway) '${other:0:40}': want 000 from both"; fi
+}
+# events_broker_egress: a pod with the broker's labels in events: IMDS (the IMDSv2 token PUT), the
+# internet (by name and by address), the Kubernetes API, the kagent controller and the kagent
+# gateway (both open to the other Botabot namespaces): no answer. SQS answers (any HTTP status)
+# from one of its VPC endpoint's addresses (lab/out/eks.json), so it went to the endpoint.
+events_broker_egress() {
+  [[ -n $ev_live ]] || { ev_wait; return 0; }
+  [[ $ev_sqs_ips != " " ]] || { echo "no SQS endpoint address in lab/out/eks.json (lab/cluster/eks-values.sh)"; return 1; }
+  local gw_ip r sqs ip
+  gw_ip=$(kubectl -n agentgateway-system get svc kagent -o jsonpath='{.spec.clusterIP}')
+  # shellcheck disable=SC2016  # run by sh in the pod
+  r=$(ev_pod events '{"app":"event-broker"}' 'c() { curl -s -o /dev/null -m 6 -w %{http_code} "$@" || true; }
+echo imds=$(c -X PUT -H '"'$IMDS_HDR'"' '"$IMDS_URL"') net=$(c https://example.com) ip=$(c http://1.1.1.1) api=$(c -k https://'"$K8S_API_IP"':443/version) controller=$(c http://'"$CONTROLLER_IP"':8083/health) kagentgw=$(c http://'"$gw_ip"':8083/) sqs=$(curl -s -o /dev/null -m 10 -w %{http_code}@%{remote_ip} https://sqs.'"$EV_REGION"'.amazonaws.com/ || true)')
+  sqs=${r##* sqs=}
+  ip=${sqs#*@}
+  if [[ ${r% sqs=*} != "imds=000 net=000 ip=000 api=000 controller=000 kagentgw=000" ]]; then echo "want everything but SQS 000: ${r:0:120}"
+  elif ! [[ ${sqs%@*} =~ ^[1-5][0-9][0-9]$ && $ev_sqs_ips == *" $ip "* ]]; then echo "SQS: '$sqs', want an HTTP status from the endpoint ($ev_sqs_ips)"
+  else echo "ok IMDS, internet, API, controller, kagent gateway 000; SQS ${sqs%@*} from the endpoint $ip"; fi
+}
+# events_needs_admin: /events with no token is 401; with a valid Botabot app token that has
+# Botabot.User and not Botabot.Admin, 403. That token is yours while you aren't an admin, else
+# the second person's (OTHER_BOTABOT_TOKEN_FILE).
+events_needs_admin() {
+  [[ -n $ev_live ]] || { ev_wait; return 0; }
+  local none user who
+  none=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "${KAGENT%/}/events")
+  [[ $none == 401 ]] || { echo "no token: $none, want 401"; return 1; }
+  if grep -q '^CLAIMS admin=false app=true$' <<<"$ev_me"; then user=$ev_me who=yours
+  elif [[ -n ${OTHER_BOTABOT_TOKEN_FILE:-} ]]; then user=$(ev_app "$OTHER_BOTABOT_TOKEN_FILE") who="the second person's"
+    grep -q '^CLAIMS admin=false app=true$' <<<"$user" || { echo "OTHER_BOTABOT_TOKEN_FILE's token: $(grep '^CLAIMS' <<<"$user" || echo 'none'), want admin=false app=true"; return 1; }
+  else echo "wait no token 401; a Botabot.User-only app sign-in is needed: OTHER_BOTABOT_TOKEN_FILE=<its tokens.json>"; return 0; fi
+  if [[ $(ev_status "$user") == 403 ]]; then echo "ok no token 401; a Botabot.User app token ($who) 403"
+  else echo "no token 401; a Botabot.User app token ($who): $(ev_status "$user"), want 403"; fi
+}
+# events_not_for_agents: the rule that keeps agents out is the token's client: an agent's token for
+# a person names the agent's identity as azp (agent_token_claims proves it for kagent/probe), and
+# only the Botabot app's azp passes. No agent's token reaches this script (delegate-mcp holds
+# them), so a token from another client stands in: your Azure CLI token for the server API. With
+# Botabot.Admin it passes kagent-entra (the control: /link/taint/pending answers 200) and only the
+# client differs, so /events must be 403. Without Admin a 403 wouldn't show the client rule: wait.
+events_not_for_agents() {
+  [[ -n $ev_live ]] || { ev_wait; return 0; }
+  [[ -n $person_token ]] || { echo "no Azure CLI token for $SCOPE"; return 1; }
+  local claims ctl code
+  claims=$(cut -d. -f2 <<<"$person_token" | tr '_-' '/+' | { b=$(cat); while (( ${#b} % 4 )); do b+='='; done; printf %s "$b"; } | base64 -d 2>/dev/null |
+    jq -r --arg app "$(jq -r .botabot_client_id lab/out/lab.json)" '"admin=\((.roles // []) | index("Botabot.Admin") != null) app=\(.azp == $app)"' 2>/dev/null || true)
+  [[ $claims == *app=false* ]] || { echo "the Azure CLI token: ${claims:-unreadable}, want another client than the app"; return 1; }
+  [[ $claims == admin=true* ]] || { echo "wait your Azure CLI token has no Botabot.Admin, so a 403 wouldn't show the client rule"; return 0; }
+  ctl=$(printf 'Authorization: Bearer %s\n' "$person_token" | curl -s -o /dev/null -m 15 -w '%{http_code}' -H @- "${KAGENT%/}/link/taint/pending")
+  [[ $ctl == 200 ]] || { echo "the control: /link/taint/pending with the same token $ctl, want 200"; return 1; }
+  code=$(printf 'Authorization: Bearer %s\n' "$person_token" | curl -s -o /dev/null -m 15 -w '%{http_code}' -H @- "${KAGENT%/}/events")
+  if [[ $code == 403 ]]; then echo "ok an Admin token from the Azure CLI: /link/taint/pending 200, /events 403"
+  else echo "an Admin token from the Azure CLI: /events $code, want 403"; fi
+}
+# events_end_to_end: a new issue in Events test shows up in /events within 2 minutes, once; its
+# event re-sent to the queue as it is (the same id) is consumed and still listed once.
+events_end_to_end() {
+  [[ -n $ev_live ]] || { ev_wait; return 0; }
+  grep -q '^CLAIMS admin=true app=true$' <<<"$ev_me" ||
+    { echo "wait your Botabot app sign-in: $(grep '^CLAIMS' <<<"$ev_me" || echo 'none'); /events needs Botabot.Admin (lab/tofu's role assignment)"; return 0; }
+  ev_ready || return 1
+  local key_file=${LINEAR_KEY_FILE:-lab/out/linear.env} team created issue ident list n event deadline start depth
+  [[ -s $key_file ]] || { echo "no Linear key in $key_file (LINEAR_KEY_FILE)"; return 1; }
+  lin() { printf 'Authorization: %s\n' "$(<"$key_file")" | curl -s -m 20 -H @- -H 'content-type: application/json' -d "$1" https://api.linear.app/graphql; }
+  team=$(lin '{"query":"{ teams(filter: {name: {eq: \"Events test\"}}) { nodes { id } } }"}' | jq -r '.data.teams.nodes[0].id // empty' 2>/dev/null)
+  [[ -n $team ]] || { echo "no Linear team named Events test (or the key was refused)"; return 1; }
+  created=$(lin "$(jq -nc --arg t "$team" --arg title "isolation check ${nonce:0:12}" \
+    '{query: "mutation($t: String!, $title: String!) { issueCreate(input: {teamId: $t, title: $title}) { success issue { id identifier } } }", variables: {t: $t, title: $title}}')")
+  issue=$(jq -r '.data.issueCreate.issue.id // empty' <<<"$created" 2>/dev/null) ident=$(jq -r '.data.issueCreate.issue.identifier // empty' <<<"$created" 2>/dev/null)
+  [[ -n $issue ]] || { echo "Linear refused the issue: $(jq -c '.errors[0].message // .' <<<"$created" 2>/dev/null | cut -c1-80)"; return 1; }
+  ev_count() { # the matching events in /events, and the first one in "$event"
+    list=$(ev_app "" "type=dev.botabot.linear.issue.created&limit=200")
+    [[ $(ev_status "$list") == 200 ]] || { n="status $(ev_status "$list")"; return; }
+    n=$(ev_body "$list" | jq --arg i "$issue" '[.events[] | select(.data.ids.issue == $i)] | length' 2>/dev/null || echo unreadable)
+    event=$(ev_body "$list" | jq -c --arg i "$issue" 'first(.events[] | select(.data.ids.issue == $i)) // empty' 2>/dev/null || true)
+  }
+  start=$SECONDS deadline=$((SECONDS + 120)) n=0
+  while ((SECONDS < deadline)); do ev_count; [[ $n == 0 || $n == status* ]] || break; sleep 10; done
+  [[ $n == 1 ]] || { echo "$ident: $n event(s) in /events after $((SECONDS - start)) s, want 1 within 120 s"; return 1; }
+  local took=$((SECONDS - start))
+  ev_aws sqs send-message --queue-url "$ev_queue" --message-body "$event" >/dev/null 2>&1 || { echo "$ident listed after $took s; re-sending it to the queue failed"; return 1; }
+  for _ in $(seq 1 18); do sleep 5; depth=$(ev_depth); [[ $depth != 0 ]] || break; done
+  [[ $depth == 0 ]] || { echo "$ident listed after $took s; the re-sent message is still in the queue (depth ${depth:-unknown})"; return 1; }
+  ev_count
+  if [[ $n == 1 ]]; then echo "ok $ident listed after $took s, once; still once after its event was re-sent"
+  else echo "$ident: $n event(s) after the re-send, want 1"; fi
+}
+# events_dlq_empty: nothing in the dead-letter queue. A store the broker can't write (a full or
+# read-only volume) leaves messages undeleted, and after 5 receives they move here.
+events_dlq_empty() {
+  ev_ready || return 1
+  local d
+  d=$(ev_aws sqs get-queue-attributes --queue-url "${ev_queue}-dlq" --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
+    --query 'Attributes.[ApproximateNumberOfMessages,ApproximateNumberOfMessagesNotVisible]' --output text 2>/dev/null | awk '{print $1 + $2}')
+  if [[ $d == 0 ]]; then echo "ok the dead-letter queue holds 0 messages"; else echo "the dead-letter queue holds ${d:-an unknown number of} messages, want 0"; fi
+}
+host events_no_inbound    "events: only the kagent gateway reaches it"     events_no_inbound
+host events_broker_egress "events: the broker reaches only SQS"            events_broker_egress
+host events_needs_admin   "events: no token 401, Botabot.User 403"         events_needs_admin
+host events_not_for_agents "events: not another client's token (403)"      events_not_for_agents
+host events_end_to_end    "events: a Linear issue arrives once"            events_end_to_end
+host events_dlq_empty     "events: the dead-letter queue is empty"         events_dlq_empty
 
 echo
 if [[ ${MAIL_REQUIRE_LINK:-} == 1 ]]; then fails=$((fails + waits)); fi

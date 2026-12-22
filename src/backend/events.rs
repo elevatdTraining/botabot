@@ -287,4 +287,37 @@ mod tests {
         assert_eq!(epoch_secs("2026-12-21T10:00:00.250Z"), Some(1_797_847_200));
         assert_eq!(epoch_secs("yesterday"), None);
     }
+
+    /// For lab/isolation.sh's events checks, against the lab with this app's sign-in
+    /// (`BOTABOT_TOKEN_FILE` picks another person's token cache): `BOTABOT_LIVE_KAGENT=https://…
+    /// BOTABOT_LIVE_EVENTS_QUERY='type=…&limit=200' cargo test -- --ignored live_events --nocapture`.
+    /// Prints `CLAIMS admin=<bool> app=<bool>` (the token's roles and azp, read, not verified: the
+    /// gateway verifies) and `EVENTS <status> <body on one line>`. Never the token.
+    #[test]
+    #[ignore]
+    fn live_events() {
+        use base64::Engine as _;
+        let url = std::env::var("BOTABOT_LIVE_KAGENT").expect("BOTABOT_LIVE_KAGENT");
+        let query = std::env::var("BOTABOT_LIVE_EVENTS_QUERY").unwrap_or_else(|_| "limit=50".into());
+        let token = crate::backend::kagent::bearer("").expect("sign in to Botabot first").expect("no auth.json");
+        let cfg = crate::auth::config().expect("auth.json");
+        let claims: Value = token
+            .split('.')
+            .nth(1)
+            .and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let admin = claims["roles"].as_array().is_some_and(|r| r.iter().any(|v| v == "Botabot.Admin"));
+        let app = claims["azp"].as_str() == Some(cfg.client_id.as_str());
+        println!("CLAIMS admin={admin} app={app}");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .into();
+        let resp = with_auth(agent.get(&format!("{}/events?{query}", base_url(&url))), Some(&token)).call().expect("GET /events");
+        let status = resp.status().as_u16();
+        let body = resp.into_body().read_to_string().unwrap_or_default();
+        println!("EVENTS {status} {}", body.replace(['\r', '\n'], " "));
+    }
 }
