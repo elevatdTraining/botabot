@@ -72,7 +72,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/git-broker@sha256:283d56a2de77b634668c010c9a78cc9325928319c24399b91502279867eebfd5
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/git-broker@sha256:075c844aaa6030815e74699b4f8afe85e4fd025c8fec25147646f01a674d2490
           ports:
             - {name: http, containerPort: 8080}
           env:
