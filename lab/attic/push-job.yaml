@@ -52,7 +52,7 @@ spec:
             - |
               export NIX_CONFIG="experimental-features = nix-command flakes
               accept-flake-config = false"
-              mkdir /work && tar -C /work -xzf /src/src.tgz && cd /work
+              mkdir /work && tar --no-same-owner -C /work -xzf /src/src.tgz && cd /work
               { [ -d .git ] || { git init -q && git add -A; }; } 2>/dev/null || true
               attic() { nix run nixpkgs#attic-client -- "$@"; }
               attic login lab http://attic.attic.svc.cluster.local:8080 "$(cat /run/attic/token)" >/dev/null

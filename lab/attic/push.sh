@@ -23,7 +23,7 @@
 #   t=$(mktemp -d) && chmod 700 "$t"
 #   kubectl --context anvil-lab -n attic exec deploy/attic -- atticadm -f /config/server.toml \
 #       make-token --sub builder --validity 1y --pull forge --push forge --create-cache forge \
-#       --configure-cache forge > "$t/token"
+#       --configure-cache forge --configure-cache-retention forge > "$t/token"
 #   [ -s "$t/token" ] && kubectl --context anvil-lab -n attic-push create secret generic \
 #       attic-push-token --from-file=token="$t/token"
 #   rm -rf "$t"

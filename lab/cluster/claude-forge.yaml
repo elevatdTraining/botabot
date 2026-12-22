@@ -16,6 +16,6 @@ spec:
     image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-forge@sha256:10d66502683dbce71f4f445f6f3360f9796c188f91cc850b432f432f7e613780
   substrate:
     snapshotPolicy:
-      location: s3://ate-snapshots/kagent/
+      location: s3://anvil-lab-substrate-676607241783/kagent/
     workerPoolRef:
       name: kagent-default

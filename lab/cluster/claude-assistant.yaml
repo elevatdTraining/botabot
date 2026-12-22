@@ -23,6 +23,6 @@ spec:
     image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-assistant@sha256:6c6b838648ba34dbd7d75b9ceba51cab5af951f9798b974459699cfa3dbf2ae2
   substrate:
     snapshotPolicy:
-      location: s3://ate-snapshots/kagent/
+      location: s3://anvil-lab-substrate-676607241783/kagent/
     workerPoolRef:
       name: kagent-default
