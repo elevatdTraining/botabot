@@ -360,12 +360,12 @@ first (`k -n NAMESPACE delete secret NAME`).
    ms-broker's image is distroless (no shell), so its file is checked from an ephemeral container
    with the broker's uid, through the shared process namespace. This is untested; the indirect
    proof is a successful Connect Microsoft 365 and no assertion-file error in
-   `k -n mail logs deploy/ms-broker -c ms-broker`. An ephemeral container stays in the pod's spec
+   `k -n mail logs deploy/ms-broker -c broker`. An ephemeral container stays in the pod's spec
    (stopped) until the pod is replaced, so the last line replaces it:
    ```sh
    pod=$(k -n mail get pod -l app=ms-broker -o name | head -1)
    printf '{"securityContext":{"runAsUser":65532,"runAsGroup":65532,"runAsNonRoot":true}}' > "$CUTOVER_TMP/dbg.json"
-   k -n mail debug "$pod" -q -i --profile=restricted --custom="$CUTOVER_TMP/dbg.json" --target=ms-broker --image=alpine/k8s:1.37.3@sha256:13dc944ef9f90986517337e9145e0f25457a825ff2b5c285e06252542326e5aa -- sh -c "$JWT_OK" /proc/1/root/run/spire/jwt/token
+   k -n mail debug "$pod" -q -i --profile=restricted --custom="$CUTOVER_TMP/dbg.json" --target=broker --image=alpine/k8s:1.37.3@sha256:13dc944ef9f90986517337e9145e0f25457a825ff2b5c285e06252542326e5aa -- sh -c "$JWT_OK" /proc/1/root/run/spire/jwt/token
    k -n mail rollout restart deploy/ms-broker
    ```
 5. **Anthropic exchange:** the refresher's first exchange must be `refreshed Anthropic token,
