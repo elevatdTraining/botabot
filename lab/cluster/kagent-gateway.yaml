@@ -106,6 +106,14 @@ spec:
         - {method: POST, path: {type: Exact, value: /namer}}
       backendRefs:
         - {kind: Service, name: namer, namespace: meter, port: 8080}
+    # The event list (events.yaml): GET /events and GET /events/<id> from the event broker. A named
+    # rule, so its own policy (kagent-events-admin, events.yaml) can narrow it to Botabot.Admin and
+    # the Botabot app's own tokens; kagent-entra still applies. Other methods match nothing: 404.
+    - name: events
+      matches:
+        - {method: GET, path: {type: PathPrefix, value: /events}}
+      backendRefs:
+        - {kind: Service, name: event-broker, namespace: events, port: 8080}
 ---
 # Per person (the verified token's oid), per gateway pod: /usage/ up to 120 a minute (the Info
 # pane sums every member of a conversation, and refreshes), /namer up to 10 a minute (a

@@ -23,12 +23,13 @@ deallocated, not deleted, and is the rollback.
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
 | `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). In a session tainted by mail, both tools wait for the person's confirmation (ext_authz to `ms-broker :8084` with the request body; Linear's writes too; that ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up). `lab/tools-gateway-check.sh` proves the header rules against mocks: Exa never sees `authorization`, Linear sees only its key, Polygon never sees a caller's token. Needs the `exa-api-key` Secret (see the file). |
 | `polygon.yaml` + `connectors/polygon/` | US market data through Polygon only: our own MCP wrapper (`connectors/polygon/`, Rust, built and `kind`-loaded like `llm-guard`) holds the key in its pod env and calls `api.polygon.io`; the `tools` gateway allows four read-only tools and logs every call. Needs the `polygon-api-key` Secret (see the file). |
-| `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows the create/update/comment/read tools only (`save_issue`, `save_comment`, all `get_*`/`list_*`), and refuses deletes/admin. Needs the `linear-api-key` Secret (see the file). |
+| `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows only the tools it names exactly (`CreateIssue`, `UpdateIssue`, `PostComment`, and Linear's `Get*`/`List*` reads and `RetrieveEntities`, each by name; after mail ms-broker holds every Linear call but those reads), and refuses deletes/admin, search, file readers and any tool Linear adds later. Needs the `linear-api-key` Secret (see the file). |
 | `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` (see the file); the link and confirmation routes are in `kagent-gateway.yaml`, the callback reaches it through `tailnet.yaml`. |
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
 | `namer.yaml` | A short name for a conversation from Haiku (`POST /namer` on the `kagent` route). namer calls a namer-only route on `llm` with its projected ServiceAccount token (audience `llm-namer`); that route pins the model, `max_tokens` and tools, keeps llm-guard, and uses the same WIF credential. Rendered with the cluster's ServiceAccount issuer and JWKS URL (head comment). |
+| `events.yaml` + `connectors/event-broker/` | The event broker: Linear and GitHub events (from `lab/aws/events`'s receiver and SQS queue) for the app's Events page. One replica, SQLite on a PVC, credentials from EKS Pod Identity (role `botabot-event-broker`, the queue only). `GET /events` through the `kagent` route's `events` rule, for `Botabot.Admin` and the Botabot app's own tokens only (`kagent-events-admin`). Reaches only DNS, SQS's VPC endpoint and Pod Identity's agent (`egress.py`); only the kagent gateway reaches it. Rendered with envsubst ("Events" below). |
 | `eks-values.sh` | Writes `lab/out/eks.json` (git-ignored): the VPC and node-subnet CIDRs, Service CIDR, EKS API server ENIs, interface-endpoint addresses, and the cluster's service-account issuer, read from the cluster, the anvil repo's `tofu output` and EC2 (read-only). `egress.py` takes its ranges from it. `--check` re-reads everything and exits 1 if eks.json or egress.yaml no longer match the cluster (AWS rotates the control-plane ENIs): run it before applying and after cluster changes. `python3 egress.py --check` asserts the isolation invariants. |
 | `egress.yaml` (from `egress.py`) | No internet from the cluster: default-deny egress in every Botabot namespace (not the platform's: kube-system, spire-*, cert-manager are anvil's), in-cluster reach an allowlist (Botabot's own pods, CoreDNS on 53, the Kubernetes API on 443), HTTPS out only for the gateways, `polygon-mcp`, `git-broker`, `mail-mcp` and `ms-broker`, Substrate's `atelet` (image pulls from ECR, snapshots in S3) and `ate-api-server` (S3), and the Tailscale operator; `delegate-mcp` reaches only the `kagent` gateway and the broker's taint API. Cloud metadata (IMDS) is blocked for every pod (also by the platform's `deny-instance-metadata`; ms-broker's Entra credential comes from SPIRE, not IMDS). Check with `python3 egress.py --check` and `lab/egress-check.sh`. |
 | `probe.yaml` | The isolation proof's probe: the assistant's exact reach, runs `lab/isolation.sh`'s checks inside a live sandbox. |
@@ -45,11 +46,11 @@ Everything with `--context anvil-lab`, from the repo root on your Mac; `kubectl 
 `apply -f`. `. lab/cluster/cutover-helpers.sh` (bash or zsh) gives `step FILE` (render, refuse an
 empty result, diff, ask, apply) and the other helpers the cutover used (`docs/lab-on-eks-cutover.md`). Secrets come from `lab/out/` by file (`--from-env-file` or `--from-file`), never as
 values on a command line. The templates are rendered with `envsubst` and an explicit variable list
-(`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`); `anthropic-wif.yaml` is applied as is (its
+(`git-broker.yaml`, `kagent-auth.yaml`, `namer.yaml`, `events.yaml`); `anthropic-wif.yaml` is applied as is (its
 `${pending_ttl}` is the refresher's own shell variable).
 
 1. Checks: `lab/cluster/eks-values.sh --check`, `python3 lab/cluster/egress.py --check`.
-2. The Namespace documents of `charts`, `delegate`, `git-broker`, `llm-guard`, `mail`, `meter`,
+2. The Namespace documents of `charts`, `delegate`, `events`, `git-broker`, `llm-guard`, `mail`, `meter`,
    `polygon`, `lab/attic/attic.yaml` and `lab/attic/push-job.yaml` (only those documents, so the
    namespaces exist with their pod-security labels before anything else).
 3. `egress.yaml` (it covers every Botabot namespace, so they must exist; nothing else runs yet),
@@ -70,7 +71,9 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 8. `whoami-mcp.yaml`; the harnesses `claude-locked.yaml`, `claude-noshell.yaml`,
    `claude-assistant.yaml`, `claude-forge.yaml`.
 9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`.
-10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`.
+10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`, `events.yaml`
+    (after `lab/aws/events`' apply with `eks_cluster_name = "anvil-lab"`: its Pod Identity
+    association; "Events" below).
 11. The agents: `k8s-helper.yaml`, `forge.yaml`, `assistant.yaml`, `probe.yaml`.
 12. `tailnet.yaml`, once the VM is deallocated and its `botabot-lab` device removed; then
     `lab/attic/push.sh lab/forge/ts-starter` (after the `attic-push-token` Secret).
@@ -83,6 +86,45 @@ Then check: every Deployment Available, every Agent Ready, `kubectl get policyen
 yaml` lists Botabot's ClusterIPs and 172.20.0.10 on 53 (`egress.head`), and
 `https://botabot.snowy-geological.ts.net/mcp` answers 401 without a token. Botabot's kagent URL is
 `https://botabot.snowy-geological.ts.net`.
+
+## Events (the event broker)
+
+`events.yaml` needs `lab/aws/events` applied with `eks_cluster_name = "anvil-lab"` (the queue, and
+the Pod Identity association `events/event-broker` → `botabot-event-broker`). The broker must
+never start without its egress policy, so the order is: the `events` Namespace document alone,
+then `egress.yaml` (the namespace's default-deny and `egress-aws-event-broker`: SQS's endpoint and
+Pod Identity's agent; the gateways' `egress-in-cluster` gains `events` too), then the rest of
+`events.yaml`, then `kagent-gateway.yaml`. The `tailscale` namespace's policies in `egress.yaml`
+still follow step 13's timing: on their own, watching kubectl and the tailnet URL. From the repo
+root (`tofu output` needs the state, which is initialised in the main checkout), `kubectl diff`
+before each apply:
+
+```sh
+k() { kubectl --context anvil-lab "$@"; }
+# ns_docs yes|no: the documents of stdin that are (yes) or aren't (no) the Namespace.
+ns_docs() { python3 -c 'import sys; w = sys.argv[1] == "yes"; d = sys.stdin.read().split("\n---\n")
+print("\n---\n".join(x for x in d if ("\nkind: Namespace\n" in "\n" + x + "\n") == w))' "$1"; }
+# nix develop prints its shell banner on stdout, so take the JSON only (a -raw value would include the banner).
+QUEUE_URL=$(cd lab/aws/events && nix develop ../../.. -c tofu output -json 2>/dev/null | sed -n "/^{/,\$p" | jq -r .queue_url.value) \
+ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) BOTABOT_CLIENT_ID=$(jq -r .botabot_client_id lab/out/lab.json) \
+  envsubst '$QUEUE_URL $ISSUER $JWKS_URI $AUDIENCE $BOTABOT_CLIENT_ID' < lab/cluster/events.yaml > /tmp/events.yaml
+# 1. the Namespace document only
+ns_docs yes < /tmp/events.yaml | k apply -f -
+# 2. egress.yaml without the tailscale namespace's policies (those at step 13's timing)
+python3 -c 'import sys; d = open(sys.argv[1]).read().split("\n---\n")
+print("\n---\n".join(x for x in d[1:] if "\"namespace\": \"tailscale\"" not in x))' lab/cluster/egress.yaml | k apply -f -
+# 3. the rest of events.yaml
+ns_docs no < /tmp/events.yaml | k apply -f -
+# 4. the route's `events` rule
+k apply -f lab/cluster/kagent-gateway.yaml
+rm /tmp/events.yaml
+```
+
+Then the broker is Ready (`kubectl -n events get pods`), its log shows no `queue drain failed`, and
+`GET https://botabot.snowy-geological.ts.net/events` answers 401 without a token, 403 for a
+`Botabot.User` or a token from any other client than the Botabot app, and the list for an admin
+in the app (the Events page). `lab/isolation.sh`'s "events (cluster)" section checks all of it.
 
 ## Model access without a key (Anthropic WIF)
 

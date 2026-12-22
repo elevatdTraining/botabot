@@ -930,9 +930,9 @@ async fn request_approval_waits_for_the_answer() {
     assert_eq!(seen[3].0, "/approval/b2?session=sess-1&wait=120");
 
     // The broker's refusal is passed on; nothing waits.
-    e.approvals(&[(StatusCode::BAD_REQUEST, json!({"error": "get_issue doesn't need asking first"}))]);
-    let v = request_approval(&e.url, ASSISTANT, json!([{"tool": "get_issue", "arguments": {}}]), "r").await;
-    assert_eq!(v["error"], "get_issue doesn't need asking first", "{v}");
+    e.approvals(&[(StatusCode::BAD_REQUEST, json!({"error": "ListIssues doesn't need asking first"}))]);
+    let v = request_approval(&e.url, ASSISTANT, json!([{"tool": "ListIssues", "arguments": {}}]), "r").await;
+    assert_eq!(v["error"], "ListIssues doesn't need asking first", "{v}");
     assert_eq!(e.taints().len(), 7);
     // The audit line names the caller, session, tools and outcome; never the arguments or reason.
     let lines = log_lines();

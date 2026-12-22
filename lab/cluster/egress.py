@@ -10,8 +10,8 @@ here = pathlib.Path(__file__).parent
 # (kube-system, kube-public, kube-node-lease, spire-*, cert-manager) belong to the anvil platform and
 # are neither policed nor reachable from here (see UNPOLICED). podcertificate-controller-system is
 # Substrate's, but we policed it on kind and it needs only the API server, so it stays.
-NAMESPACES = ["agentgateway-system", "ate-system", "attic", "attic-push", "charts", "default", "delegate", "git-broker", "kagent",
-              "llm-guard", "mail", "meter", "podcertificate-controller-system", "polygon", "tailscale"]
+NAMESPACES = ["agentgateway-system", "ate-system", "attic", "attic-push", "charts", "default", "delegate", "events", "git-broker",
+              "kagent", "llm-guard", "mail", "meter", "podcertificate-controller-system", "polygon", "tailscale"]
 UNPOLICED = ["cert-manager", "kube-node-lease", "kube-public", "kube-system", "spire-mgmt", "spire-server",
              "spire-system"]
 if "--list-namespaces" in sys.argv:
@@ -76,6 +76,9 @@ NARROW = {
     "meter": [DNS,
               {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
                "ports": [{"protocol": "TCP", "port": 8083}]}],
+    # events (events.yaml): DNS only in the cluster. The event broker's only other reach is AWS,
+    # below (AWS_ONLY): it calls nothing in the cluster, the kagent gateway calls it.
+    "events": [DNS],
 }
 # Namespaces with no egress at all, not even DNS: only the default deny. attic (lab/attic) serves
 # from local storage and dials nothing. charts-mcp (charts.yaml)
@@ -102,6 +105,17 @@ INTERNET = [
     ("tailscale", {}, HTTPS + [{"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478},
                                {"protocol": "UDP", "port": 41641}], []),
 ]
+
+# Pods that reach AWS through the VPC's interface endpoints and nothing on the internet:
+# (namespace, app label, extra egress rules). Named egress-aws-<app>.
+#   events/event-broker: SQS through its interface endpoint (private DNS on, so
+#   sqs.us-east-2.amazonaws.com resolves to the endpoint's ENI, TCP 443 only) and its credentials
+#   from Pod Identity's agent (169.254.170.23:80; the agent itself calls eks-auth, not the pod).
+AWS_ONLY = [
+    ("events", "event-broker",
+     [POD_IDENTITY, {"to": [{"ipBlock": {"cidr": ip}} for ip in ENDPOINT_IPS["sqs"]], "ports": HTTPS}]),
+]
+
 
 def np(name, ns, selector, egress=None):
     spec = {"podSelector": selector, "policyTypes": ["Egress"]}
@@ -133,6 +147,11 @@ def render():
         assert (ns, name) not in seen, (ns, name)
         seen.add((ns, name))
         docs.append(np(name, ns, sel, rules))
+    for ns, app, rules in AWS_ONLY:
+        name = f"egress-aws-{app}"
+        assert (ns, name) not in seen, (ns, name)
+        seen.add((ns, name))
+        docs.append(np(name, ns, {"matchLabels": {"app": app}}, rules))
     return docs
 
 
@@ -150,9 +169,10 @@ def check(docs):
     """Invariants of the isolation boundary. Raises AssertionError."""
     node_nets = [ipaddress.ip_network(c) for c in EKS["node_subnet_cidrs"]]
     platform = set(UNPOLICED)
-    pod_identity_ok = {("ate-system", "atelet"), ("ate-system", "ate-api-server")}
+    pod_identity_ok = {("ate-system", "atelet"), ("ate-system", "ate-api-server"), ("events", "event-broker")}
     https = [{"protocol": "TCP", "port": 443}]
     all_ecr = sum((ENDPOINT_IPS[k] for k in ("ecr.api", "ecr.dkr")), [])
+    sqs = ENDPOINT_IPS["sqs"]
     for d in docs:
         ns, name = d["metadata"]["namespace"], d["metadata"]["name"]
         assert ns in NAMESPACES and ns not in platform, f"policy in a platform namespace: {ns}/{name}"
@@ -175,7 +195,7 @@ def check(docs):
                         sel = d["spec"]["podSelector"].get("matchLabels", {}).get("app")
                         assert (ns, sel) in pod_identity_ok, f"Pod Identity agent reachable from {ns}/{name}"
                         assert rule.get("ports") == [{"protocol": "TCP", "port": 80}], f"{ns}/{name}: Pod Identity not port 80 only"
-                    elif block["cidr"] in API_ENDPOINTS + [API_SERVICE] + all_ecr:
+                    elif block["cidr"] in API_ENDPOINTS + [API_SERVICE] + all_ecr + sqs:
                         assert rule.get("ports") == https, f"{ns}/{name}: {block['cidr']} not port 443 only"
                     else:
                         assert False, f"{ns}/{name}: unexpected address {net}"
@@ -198,13 +218,17 @@ def check(docs):
                 else:
                     assert not named & platform, f"{ns}/{name} reaches platform namespaces {sorted(named & platform)}"
                     assert named <= set(NAMESPACES), f"{ns}/{name} reaches {sorted(named - set(NAMESPACES))}"
-    for name, ips in ENDPOINT_IPS.items():     # interface endpoints: only atelet, only ecr
+    # Interface endpoints: ecr.api and ecr.dkr for atelet only, sqs for the event broker only, the
+    # rest (sts, eks-auth) for nobody.
+    endpoint_users = {"ecr.api": ("ate-system", "atelet"), "ecr.dkr": ("ate-system", "atelet"),
+                      "sqs": ("events", "event-broker")}
+    for name, ips in ENDPOINT_IPS.items():
         for d in docs:
             for peer in peers(d):
                 b = peer.get("ipBlock")
                 if b and b["cidr"] in ips:
                     assert (d["metadata"]["namespace"], d["spec"]["podSelector"].get("matchLabels", {}).get("app")) == \
-                        ("ate-system", "atelet") and name in ("ecr.api", "ecr.dkr"), f"{name} endpoint reachable from {d['metadata']['name']}"
+                        endpoint_users.get(name), f"{name} endpoint reachable from {d['metadata']['namespace']}/{d['metadata']['name']}"
 
 
 if __name__ == "__main__":

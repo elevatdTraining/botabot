@@ -1126,6 +1126,19 @@ impl Lab {
         self.tools(Some(&actor(session)), rpc(tool, args).to_string()).await
     }
 
+    /// A `tools/call` on the Linear route (ext_authz asked on LINEAR_PATH, linear.yaml).
+    async fn linear_tool(&self, session: &str, tool: &str, args: Value) -> Reply {
+        let body = rpc(tool, args).to_string();
+        send(
+            crate::tools_authz_router(self.broker.clone()),
+            "POST",
+            crate::taint::LINEAR_PATH,
+            Some(&actor(session)),
+            body,
+        )
+        .await
+    }
+
     /// The internal taint API (`:8083`).
     async fn taint_api(&self, path: &str, body: Value) -> Reply {
         send(crate::taint_router(self.broker.clone()), "POST", path, None, body.to_string()).await
@@ -1217,7 +1230,7 @@ async fn confirm_allows_once() {
     let lab = lab().await;
     lab.taint("session-assist").await;
     let args = json!({"title": "Bug", "team": "BOT"});
-    assert_eq!(lab.tool("assist", "save_issue", args.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "CreateIssue", args.clone()).await.status, StatusCode::FORBIDDEN);
     let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
     assert!(lab.pending("oid-a").await.is_empty());
@@ -1226,22 +1239,62 @@ async fn confirm_allows_once() {
 
     // Key order doesn't make it another call.
     let reordered = json!({"team": "BOT", "title": "Bug"});
-    assert_eq!(lab.tool("assist", "save_issue", reordered).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "CreateIssue", reordered).await.status, StatusCode::OK);
     // Once.
-    assert_eq!(lab.tool("assist", "save_issue", args).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "CreateIssue", args).await.status, StatusCode::FORBIDDEN);
     assert_eq!(lab.pending("oid-a").await.len(), 1);
+}
+
+/// On the Linear route D1 denies by default: after mail Linear's three writes, the old snake_case
+/// ones, a delete and a tool nobody has heard of are each held; only the reads pass. Off it (the
+/// Exa route) only GATED_TOOLS are held, as before. request_approval takes GATED_TOOLS only: any
+/// other Linear call is still held by the gate when it's made.
+#[tokio::test]
+async fn linear_route_denies_by_default() {
+    let lab = lab().await;
+    lab.taint("session-assist").await;
+    let held = [
+        ("CreateIssue", json!({"title": "Bug", "team": "BOT"})),
+        ("UpdateIssue", json!({"id": "BOT-1", "state": "Done"})),
+        ("PostComment", json!({"issueId": "BOT-1", "body": "hi"})),
+        ("save_issue", json!({"title": "Bug"})),
+        ("save_comment", json!({"body": "hi"})),
+        ("DeleteIssue", json!({"id": "BOT-1"})),
+        ("SomeNewTool", json!({})),
+    ];
+    for (tool, args) in &held {
+        let r = lab.linear_tool("assist", tool, args.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{tool}: {}", r.body);
+        assert!(r.json()["error"].as_str().unwrap().starts_with(&format!("{CONFIRM}{tool} ")), "{}", r.body);
+    }
+    assert_eq!(lab.pending("oid-a").await.len(), held.len());
+    for read in crate::taint::LINEAR_READS {
+        let r = lab.linear_tool("assist", read, json!({"query": "x"})).await;
+        assert_eq!(r.status, StatusCode::OK, "{read}: {}", r.body);
+    }
+    // An untainted session's calls pass, whatever the tool.
+    assert_eq!(lab.linear_tool("assist-b", "DeleteIssue", json!({})).await.status, StatusCode::OK);
+    // Off the Linear route, unchanged: only GATED_TOOLS are held.
+    assert_eq!(lab.tool("assist", "DeleteIssue", json!({})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "SomeNewTool", json!({})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "PostComment", json!({"body": "x"})).await.status, StatusCode::FORBIDDEN);
+    for other in ["DeleteIssue", "SearchEntities", "RetrieveEntities", "SomeNewTool"] {
+        let calls = json!([{"tool": other, "arguments": {}}]);
+        let r = lab.ask_approval("session-assist", "kagent/assistant", calls, "why").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{other}: {}", r.body);
+    }
 }
 
 #[tokio::test]
 async fn deny_drops_it() {
     let lab = lab().await;
     lab.taint("session-assist").await;
-    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "PostComment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
     let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
     assert!(lab.pending("oid-a").await.is_empty());
     assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "PostComment", json!({"body": "hi"})).await.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -1295,12 +1348,12 @@ async fn batch_with_one_gated_is_refused() {
     lab.taint("session-assist").await;
     let batch = json!([
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        rpc("get_issue", json!({"id": "BOT-1"})),
-        rpc("save_comment", json!({"issueId": "BOT-1", "body": "x"})),
+        rpc("ListIssues", json!({"id": "BOT-1"})),
+        rpc("PostComment", json!({"issueId": "BOT-1", "body": "x"})),
     ]);
     let r = lab.tools(Some(&actor("assist")), batch.to_string()).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    assert_eq!(r.json()["error"], format!("{CONFIRM}save_comment {{\"body\":\"x\",\"issueId\":\"BOT-1\"}}"));
+    assert_eq!(r.json()["error"], format!("{CONFIRM}PostComment {{\"body\":\"x\",\"issueId\":\"BOT-1\"}}"));
     // Confirming the held call lets the same batch through once.
     let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(lab.confirm("oid-a", &id, true).await.status, StatusCode::NO_CONTENT);
@@ -1325,7 +1378,7 @@ async fn unparsable_body_refused_when_tainted() {
     let lab = lab().await;
     lab.taint("session-assist").await;
     let unreadable = format!("{CONFIRM}unreadable request");
-    let dup = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_issue","name":"save_comment","arguments":{}}}"#;
+    let dup = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ListIssues","name":"PostComment","arguments":{}}}"#;
     for body in [
         "{not json",
         "\"tools/call\"",
@@ -1455,8 +1508,8 @@ async fn housekeeping_passes() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        rpc("get_issue", json!({"id": "BOT-1"})),
-        json!([rpc("list_issues", json!({})), {"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
+        rpc("ListIssues", json!({"id": "BOT-1"})),
+        json!([rpc("ListTeams", json!({})), {"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
     ] {
         let r = lab.tools(Some(&actor("assist")), body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.body);
@@ -1733,7 +1786,7 @@ async fn untainted_session_needs_no_approval() {
     let many: Vec<Value> = (0..21).map(|i| search(&format!("q{i}"))).collect();
     for (calls, reason) in [
         (json!([]), "why"),
-        (json!([{"tool": "get_issue", "arguments": {}}]), "why"),
+        (json!([{"tool": "ListIssues", "arguments": {}}]), "why"),
         (json!([{"tool": "web_search_exa"}]), "why"),
         (Value::Array(many), "why"),
         (json!([search("a")]), ""),
@@ -1810,7 +1863,7 @@ async fn summaries_mark_truncation_and_carry_the_full_call() {
     let short = pending.iter().find(|p| p["tool"] == "web_search_exa").unwrap();
     assert_eq!(short["summary"], "{\"query\":\"short\"}");
     // A batch call too long to show in full is refused, never half shown.
-    let huge = json!([{"tool": "save_issue", "arguments": {"description": "x".repeat(5000)}}]);
+    let huge = json!([{"tool": "CreateIssue", "arguments": {"description": "x".repeat(5000)}}]);
     let r = lab.ask_approval("session-assist", "kagent/assistant", huge, "r").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(r.json()["error"].as_str().unwrap().contains("too long"), "{}", r.body);
@@ -2002,12 +2055,12 @@ async fn hidden_characters_can_never_be_allowed() {
     assert!(r.json()["error"].as_str().unwrap().contains("hidden characters"), "{}", r.body);
     // Ordinary text with line breaks and tabs is fine, and shown exactly.
     let text = "line one\n\tline two";
-    let r = lab.tool("assist", "save_comment", json!({"issueId": "BOT-1", "body": text})).await;
+    let r = lab.tool("assist", "PostComment", json!({"issueId": "BOT-1", "body": text})).await;
     assert!(r.json()["error"].as_str().unwrap().starts_with(CONFIRM), "{}", r.body);
     let p = lab.pending("oid-a").await;
     assert!(p[0]["refused"].is_null(), "{p:?}");
     assert_eq!(lab.confirm("oid-a", p[0]["id"].as_str().unwrap(), true).await.status, StatusCode::NO_CONTENT);
-    let r = lab.tool("assist", "save_comment", json!({"issueId": "BOT-1", "body": text})).await;
+    let r = lab.tool("assist", "PostComment", json!({"issueId": "BOT-1", "body": text})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     // Untainted, nothing is the gate's business.
     assert_eq!(lab.tool("assist-b", "web_search_exa", json!({"query": "a\u{E0061}"})).await.status, StatusCode::OK);
@@ -2216,7 +2269,7 @@ async fn summary_counts_holds_and_answers() {
     assert_eq!(lab.counts("session-assist").await, counts(1, 1, 0, 0, true));
 
     // Denied.
-    assert_eq!(lab.tool("assist", "save_comment", json!({"body": "x"})).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(lab.tool("assist", "PostComment", json!({"body": "x"})).await.status, StatusCode::FORBIDDEN);
     let id = lab.pending("oid-a").await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(lab.confirm("oid-a", &id, false).await.status, StatusCode::NO_CONTENT);
     assert_eq!(lab.counts("session-assist").await, counts(2, 1, 1, 0, true));

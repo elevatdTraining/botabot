@@ -560,7 +560,7 @@ pub struct AskArgs {
 /// One outbound call the assistant plans: the tool and the exact arguments it will send.
 #[derive(Deserialize, Serialize, JsonSchema, Clone, Debug)]
 pub struct PlannedCall {
-    /// The tool's name, e.g. web_search_exa, web_fetch_exa, save_issue or save_comment.
+    /// The tool's name, e.g. web_search_exa, web_fetch_exa, CreateIssue, UpdateIssue or PostComment.
     pub tool: String,
     /// The exact arguments the call will have. Only an identical call is approved.
     pub arguments: serde_json::Map<String, Value>,

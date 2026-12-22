@@ -7,7 +7,8 @@
 //!   `POST /taint/check {actor_token, op, summary}` answers git-broker:
 //!   `{"allow": bool, "message"?}`; ops starting `git push ` or `pull request ` are gated.
 //! - **`:8084`** (the tools gateway's ext_authz, with the request's body): the JSON-RPC body (one
-//!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]). With none,
+//!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]; on the Linear
+//!   route, [`LINEAR_PATH`], every tool but [`LINEAR_READS`]). With none,
 //!   the call passes without asking anyone. Otherwise the actor token is resolved to its session;
 //!   untainted, it passes; tainted, each gated call needs a one-shot approval, or the request is
 //!   refused with 403 `needs your confirmation in Botabot: <tool> <summary>` and the call is held
@@ -69,8 +70,53 @@ use crate::identity::{IdentityError, Owner};
 use crate::store::{Counts, LinkStore};
 use crate::{Broker, bearer, error_json};
 
-/// The tools whose arguments leave the person's control (MCP tool names, exact).
-pub const GATED_TOOLS: [&str; 4] = ["web_fetch_exa", "web_search_exa", "save_issue", "save_comment"];
+/// The tools whose arguments leave the person's control (MCP tool names, exact), and the ones
+/// `request_approval` takes: Exa's two, Linear's only writes (linear.yaml's allow-list admits them
+/// by exact name; a test holds the two in step), and Linear's old snake_case writes while
+/// deployments still run them. On the Linear route ([`LINEAR_PATH`]) D1 holds more than these:
+/// every tool but [`LINEAR_READS`].
+pub const GATED_TOOLS: [&str; 7] =
+    ["web_fetch_exa", "web_search_exa", "CreateIssue", "UpdateIssue", "PostComment", "save_issue", "save_comment"];
+/// The path the Linear route's ext_authz asks on (linear.yaml `linear-taint` sets it). There D1
+/// denies by default: after mail, every `tools/call` but [`LINEAR_READS`] is held, so a Linear
+/// tool the gateway might expose later (or by mistake) still needs the person's Allow.
+pub const LINEAR_PATH: &str = "/linear/mcp";
+/// Linear's reads, which pass D1 on the Linear route: exactly the reads linear.yaml allows (every
+/// Get*/List* tool in Linear's tools/list on 2026-12-22, and RetrieveEntities), each by name. They
+/// reach only this workspace's own data.
+pub const LINEAR_READS: [&str; 31] = [
+    "GetCurrentUser",
+    "GetProjectUpdateDraft",
+    "GetRiskAssessment",
+    "GetWorkspaceUsageCreditBalance",
+    "GetWorkspaceUsageSpend",
+    "ListAutomationRepositories",
+    "ListAutomations",
+    "ListCycles",
+    "ListDocumentTemplates",
+    "ListDocuments",
+    "ListEligibleTeamsForSkillSharing",
+    "ListInboxNotifications",
+    "ListInitiativeLabels",
+    "ListIssueLabels",
+    "ListIssueTemplates",
+    "ListIssueViews",
+    "ListIssues",
+    "ListProjectLabels",
+    "ListProjectTemplates",
+    "ListProjectUpdates",
+    "ListProjectViews",
+    "ListProjects",
+    "ListReviewCriteria",
+    "ListTeamMembers",
+    "ListTeamResources",
+    "ListTeams",
+    "ListUserSkills",
+    "ListUsers",
+    "ListWorkspaceResources",
+    "ListWorkspaceUsageSessions",
+    "RetrieveEntities",
+];
 /// The path the charts route's ext_authz asks on (charts.yaml): every request there is checked
 /// against `CHARTS_FROM`, and never for taint. It must stay unique to the charts route: no other
 /// route may reach `:8084` with this path, so no catch-all route on the tools gateway may send
@@ -727,7 +773,7 @@ pub(crate) fn is_format(c: char) -> bool {
 }
 
 /// A JSON value that refuses duplicate object keys: different parsers keep different duplicates
-/// (`{"name":"get_issue","name":"save_issue"}`), so a body with any is unreadable.
+/// (`{"name":"ListIssues","name":"CreateIssue"}`), so a body with any is unreadable.
 struct Strict(Value);
 
 impl<'de> Deserialize<'de> for Strict {
@@ -792,8 +838,15 @@ impl<'de> Visitor<'de> for StrictVisitor {
 /// `Err` when the body can't be read with certainty. An empty body has none on a GET (the SSE
 /// stream) or a DELETE (closing the MCP session); on a POST it's unreadable: the gateway may have
 /// dropped a body too big to forward, so it fails closed.
-fn gated_calls(method: &Method, body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
-    tool_calls(method, body, |name| GATED_TOOLS.contains(&name))
+///
+/// Which calls are gated depends on the route: on [`LINEAR_PATH`] every tool but
+/// [`LINEAR_READS`] (deny by default), elsewhere (Exa) the [`GATED_TOOLS`].
+fn gated_calls(method: &Method, path: &str, body: &[u8]) -> Result<Vec<(String, Value)>, ()> {
+    if path == LINEAR_PATH {
+        tool_calls(method, body, |name| GATED_TOOLS.contains(&name) || !LINEAR_READS.contains(&name))
+    } else {
+        tool_calls(method, body, |name| GATED_TOOLS.contains(&name))
+    }
 }
 
 /// The `tools/call`s in a JSON-RPC body whose tool name `pick` chooses, as (tool, arguments);
@@ -1268,7 +1321,7 @@ async fn tools_check<S: LinkStore>(
     if uri.path() == CHARTS_PATH {
         return charts_check(&b, &method, &headers, &body).await;
     }
-    let calls = gated_calls(&method, &body);
+    let calls = gated_calls(&method, uri.path(), &body);
     if matches!(calls, Ok(ref c) if c.is_empty()) {
         // Housekeeping and ungated tools: nothing to decide.
         return StatusCode::OK.into_response();
@@ -1419,18 +1472,155 @@ mod tests {
 
     #[test]
     fn gated_calls_reads_batches_and_refuses_the_odd() {
-        let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "save_issue"}}]);
-        let got = gated_calls(&Method::POST, body.to_string().as_bytes()).unwrap();
-        assert_eq!(got, vec![("save_issue".to_string(), Value::Null)]);
-        assert!(gated_calls(&Method::GET, b"  \n").unwrap().is_empty());
-        assert!(gated_calls(&Method::POST, b"  \n").is_err(), "an empty POST is unreadable");
+        let body = json!([{"method": "tools/list"}, {"method": "tools/call", "params": {"name": "CreateIssue"}}]);
+        let got = gated_calls(&Method::POST, "/mcp", body.to_string().as_bytes()).unwrap();
+        assert_eq!(got, vec![("CreateIssue".to_string(), Value::Null)]);
+        assert!(gated_calls(&Method::GET, "/mcp", b"  \n").unwrap().is_empty());
+        assert!(gated_calls(&Method::POST, "/mcp", b"  \n").is_err(), "an empty POST is unreadable");
         // A body as long as the gateway's cap may be a cut one, even if its prefix parses.
         let mut cut = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec();
         cut.resize(FORWARDED_MAX, b' ');
-        assert!(gated_calls(&Method::POST, &cut).is_err());
-        assert!(gated_calls(&Method::POST, &cut[..FORWARDED_MAX - 1]).unwrap().is_empty());
+        assert!(gated_calls(&Method::POST, "/mcp", &cut).is_err());
+        assert!(gated_calls(&Method::POST, "/mcp", &cut[..FORWARDED_MAX - 1]).unwrap().is_empty());
         for bad in [&b"nope"[..], b"null", b"[null]", br#"{"a":1,"a":2}"#, br#"{"method":"tools/call","params":[]}"#] {
-            assert!(gated_calls(&Method::POST, bad).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(gated_calls(&Method::POST, "/mcp", bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    /// On the Linear route D1 denies by default: every tool but the reads is gated, a new or
+    /// unknown one included; elsewhere (Exa) only GATED_TOOLS are, exactly as before.
+    #[test]
+    fn linear_route_gates_all_but_reads() {
+        let names = |path: &str, tool: &str| {
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool}});
+            gated_calls(&Method::POST, path, body.to_string().as_bytes()).unwrap().len()
+        };
+        for t in [
+            "CreateIssue",
+            "UpdateIssue",
+            "PostComment",
+            "save_issue",
+            "save_comment",
+            "DeleteIssue",
+            "SearchEntities",
+            "SomeNewTool",
+            "web_search_exa",
+            "listissues",
+        ] {
+            assert_eq!(names(LINEAR_PATH, t), 1, "{t} isn't gated on the Linear route");
+        }
+        for t in LINEAR_READS {
+            assert_eq!(names(LINEAR_PATH, t), 0, "{t} is gated on the Linear route");
+        }
+        for t in ["DeleteIssue", "SomeNewTool", "ListIssues", "get_code_context_exa"] {
+            assert_eq!(names("/exa/mcp", t), 0, "{t} is gated off the Linear route");
+        }
+        for t in GATED_TOOLS {
+            assert_eq!(names("/exa/mcp", t), 1, "{t}");
+            assert!(!LINEAR_READS.contains(&t), "{t} is both gated and a read");
+        }
+        // Only the exact path is the Linear route; anything else keeps the old rule.
+        assert_eq!(names("/linear/mcp/", "DeleteIssue"), 0);
+    }
+
+    /// linear.yaml, parsed: its `linear-tools` policy is an Allow that names each tool exactly
+    /// (no prefix, so a tool Linear adds later is refused); its reads are [`LINEAR_READS`] and its
+    /// other names are exactly the Linear writes in [`GATED_TOOLS`]; no other policy in
+    /// lab/cluster targets the Linear backend; and `linear-taint` asks on [`LINEAR_PATH`].
+    #[test]
+    fn linear_allow_list_matches_the_broker() {
+        use std::collections::BTreeSet;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/cluster");
+        let docs = |file: &std::path::Path| -> Vec<Value> {
+            let yaml = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
+            serde_saphyr::from_multiple::<Value>(&yaml).unwrap_or_else(|e| panic!("parsing {}: {e}", file.display()))
+        };
+        let linear = docs(&dir.join("linear.yaml"));
+        let named = |kind: &str, name: &str| {
+            linear
+                .iter()
+                .find(|d| d["kind"] == kind && d["metadata"]["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no {kind} {name}"))
+        };
+        let policy = named("AgentgatewayPolicy", "linear-tools");
+        assert_eq!(
+            policy["spec"]["targetRefs"],
+            json!([{"group": "agentgateway.dev", "kind": "AgentgatewayBackend", "name": "linear"}])
+        );
+        let authz = &policy["spec"]["backend"]["mcp"]["authorization"];
+        assert_eq!(authz["action"], "Allow");
+        assert_eq!(
+            authz["policy"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["matchExpressions".to_string()])
+        );
+        let exprs = authz["policy"]["matchExpressions"].as_array().expect("matchExpressions is a list");
+        let allowed: BTreeSet<&str> = exprs
+            .iter()
+            .map(|e| {
+                let e = e.as_str().unwrap_or_else(|| panic!("{e}: not a string"));
+                let name = e.strip_prefix("mcp.tool.name == \"").and_then(|r| r.strip_suffix('"'));
+                let name =
+                    name.unwrap_or_else(|| panic!("{e}: only exact `mcp.tool.name == \"…\"` matches are allowed"));
+                assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{e}");
+                name
+            })
+            .collect();
+        assert_eq!(allowed.len(), exprs.len(), "a name is listed twice");
+        let reads: BTreeSet<&str> = LINEAR_READS.into_iter().collect();
+        let writes: BTreeSet<&str> = allowed.difference(&reads).copied().collect();
+        assert_eq!(writes, BTreeSet::from(["CreateIssue", "PostComment", "UpdateIssue"]), "Linear's non-read tools");
+        assert_eq!(
+            allowed.intersection(&reads).copied().collect::<BTreeSet<_>>(),
+            reads,
+            "linear.yaml's reads are LINEAR_READS"
+        );
+        let gated_linear: BTreeSet<&str> =
+            GATED_TOOLS.into_iter().filter(|t| !t.ends_with("_exa") && !t.starts_with("save_")).collect();
+        assert_eq!(gated_linear, writes, "every Linear write the gateway allows is in GATED_TOOLS, and only those");
+        // Deletes, other writes, search and file readers, the old snake_case names and a tool
+        // Linear might add later are all off the list.
+        for refused in [
+            "DeleteIssue",
+            "DeleteComment",
+            "EditComment",
+            "CreateProject",
+            "UpdateProject",
+            "BulkUpdateIssue",
+            "SearchEntities",
+            "SearchDocumentation",
+            "ReadFile",
+            "ExtractImages",
+            "ViewImage",
+            "PrepareFileUpload",
+            "save_issue",
+            "save_comment",
+            "list_teams",
+            "GetIssueSecrets",
+            "ListEverything",
+            "SomeNewTool",
+        ] {
+            assert!(!allowed.contains(refused), "{refused} is allowed");
+        }
+        // The Linear route's ext_authz asks on LINEAR_PATH.
+        let taint = named("AgentgatewayPolicy", "linear-taint");
+        assert_eq!(taint["spec"]["traffic"]["extAuth"]["http"]["path"], format!("\"{LINEAR_PATH}\""));
+        // No other policy anywhere in lab/cluster targets the Linear backend (or widens it).
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.retain(|f| f.extension().is_some_and(|x| x == "yaml"));
+        files.sort();
+        let mut others = Vec::new();
+        for f in &files {
+            for d in docs(f) {
+                let targets_linear = d["spec"]["targetRefs"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|r| r["kind"] == "AgentgatewayBackend" && r["name"] == "linear"));
+                if d["kind"] == "AgentgatewayPolicy" && targets_linear && d["metadata"]["name"] != "linear-tools" {
+                    others.push(format!("{}: {}", f.display(), d["metadata"]["name"]));
+                }
+            }
+        }
+        assert!(others.is_empty(), "other policies on the Linear backend: {others:?}");
+        assert!(files.len() > 5, "found only {} manifests", files.len());
     }
 }

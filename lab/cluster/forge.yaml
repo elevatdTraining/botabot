@@ -55,8 +55,9 @@ data:
     polygon_ticker_details, polygon_ticker_news) when you have them. The data is delayed / end-of-day
     and limited to about 5 calls a minute, so be sparing: don't loop over many tickers or dates, and
     if a call is rate-limited or errors, say so rather than retrying hard.
-    Linear issues: create, update and comment with the Linear tools (save_issue, save_comment, and
-    the get_/list_ reads) when you have them. Everything you create is recorded as the person you're
+    Linear issues: create, update and comment with the Linear tools (CreateIssue, UpdateIssue,
+    PostComment, the Get*/List* reads, and RetrieveEntities for an issue's description and comments)
+    when you have them. Everything you create is recorded as the person you're
     helping, so confirm the team and the title before you create an issue, and be sparing with calls.
     Python 3 (with pandas), curl, jq and git are installed.
     Nix is installed, offline: its only source is the lab's cache, which holds the TypeScript
@@ -142,7 +143,7 @@ spec:
         server:
           kind: RemoteMCPServer
           name: linear
-        tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
+        tools: [CreateIssue, UpdateIssue, PostComment, GetCurrentUser, ListIssues, ListTeams, ListIssueLabels, ListProjects, ListUsers, RetrieveEntities]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

@@ -5017,6 +5017,7 @@ dependencies = [
  "reqwest",
  "rsa 0.9.10",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.10.9",
  "time",

@@ -17,7 +17,8 @@
 #   (a) Exa: tools/call web_search_exa with the caller's actor token → ext_authz sees the token
 #       and the JSON-RPC body (forwardBody is on); Exa sees no authorization at all, and its key
 #       in x-api-key
-#   (b) Linear: tools/call save_comment → ext_authz sees the body; Linear sees exactly one
+#   (b) Linear: tools/call PostComment → ext_authz sees the body, asked on /linear/mcp (the
+#       broker's deny-by-default Linear route); Linear sees exactly one
 #       authorization, its key ("Bearer <key>"), never the actor token
 #   (c) a held call (broker 403) → the caller gets the broker's 403 and body; nothing reaches echo
 #   (d) Polygon (no D1 gate): no ext_authz call, and polygon-mcp never sees the caller's token
@@ -27,10 +28,13 @@
 #   (f) an empty POST body from a tainted session → refused, nothing reaches Exa; a GET (the SSE
 #       stream) is not refused by the mock, and reaches ext_authz as a GET
 #
-# Run from your Mac with the VM up:  lab/tools-gateway-check.sh
+# Run from your Mac (kubectl context anvil-lab, or KCTX):  lab/tools-gateway-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VM=${VM:-botabot@botabot-lab}
+KCTX=${KCTX:-anvil-lab}
+kubectl() { command kubectl --context "$KCTX" "$@"; }
+export KCTX
+export -f kubectl
 manifests="lab/cluster/exa.yaml lab/cluster/linear.yaml lab/cluster/polygon.yaml"
 for m in $manifests; do [ -f "$m" ] || { echo "tools-gateway-check: $m not found" >&2; exit 1; }; done
 
@@ -69,7 +73,7 @@ done
 
 GATEWAY_B64=$(base64 <<<"$gateway" | tr -d '\n')
 status=0
-ssh "$VM" "GATEWAY_B64='$GATEWAY_B64' bash -s" <<'REMOTE' || status=$?
+GATEWAY_B64=$GATEWAY_B64 bash -s <<'REMOTE' || status=$?
 set -euo pipefail
 ns=tools-check
 dir=$(mktemp -d)
@@ -89,7 +93,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LOG = {"authz": [], "echo": []}
 LOCK = threading.Lock()
-TOOLS = ["web_search_exa", "web_fetch_exa", "save_comment", "save_issue", "list_teams",
+TOOLS = ["web_search_exa", "web_fetch_exa", "PostComment", "CreateIssue", "UpdateIssue", "ListTeams",
          "polygon_previous_close"]
 HELD = {"error": "needs your confirmation in Botabot: web_search_exa query=\"x\""}
 
@@ -293,9 +297,11 @@ report(got is not None and got.get("host") == "echo-exa" and got.get("authorizat
 
 # (b) Linear
 n = len(logs("authz"))
-status, got, raw = call("linear", "ok", "save_comment", {"issueId": "x", "body": "x"})
-seen = [r for r in logs("authz")[n:] if "save_comment" in r["body"]]
+status, got, raw = call("linear", "ok", "PostComment", {"issueId": "x", "body": "x"})
+seen = [r for r in logs("authz")[n:] if "PostComment" in r["body"]]
 report(status == 200 and bool(seen), "(b) ext_authz sees the Linear body", f"caller {status}; {len(seen)} with the body")
+report(bool(seen) and all(r["path"] == "/linear/mcp" for r in seen),
+       "    ext_authz is asked on /linear/mcp (the broker's Linear route)", f"paths {[r['path'] for r in seen]}")
 report(got is not None and got.get("host") == "echo-linear"
        and got.get("authorizations") == ["Bearer linear-check-key"],
        "    Linear gets exactly its key, never the actor token", f"echo saw {got}")
@@ -446,7 +452,7 @@ echo "  ok   policies accepted and attached: $(kubectl -n "$ns" get agentgateway
 kubectl -n "$ns" exec deploy/mocks -- python -u /mocks/check.py
 REMOTE
 
-if ssh "$VM" kubectl get namespace tools-check >/dev/null 2>&1; then
+if kubectl get namespace tools-check >/dev/null 2>&1; then
   echo "tools-gateway-check: namespace tools-check still exists" >&2
   status=1
 else

@@ -42,7 +42,7 @@ spec:
         server:
           kind: RemoteMCPServer
           name: linear
-        tools: [save_issue, save_comment, get_issue, list_issues, list_teams, list_issue_statuses, list_issue_labels, list_projects, list_users, list_comments]
+        tools: [CreateIssue, UpdateIssue, PostComment, GetCurrentUser, ListIssues, ListTeams, ListIssueLabels, ListProjects, ListUsers, RetrieveEntities]
     # Same reach as the assistant (delegate.yaml): ask_agent, as the same person, and
     # request_approval (D2).
     - mcp:

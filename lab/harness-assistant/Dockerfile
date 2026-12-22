@@ -4,17 +4,19 @@
 # (the top settings tier; kagent passes its own as --settings, which rank below):
 #
 # - Allow rules: the assistant's own MCP tools by exact name (Exa's two, Polygon's four, charts'
-#   show_chart, Linear's ten, delegate's ask_agent and request_approval) and AskUserQuestion, so it can ask the person
+#   show_chart, Linear's ten (three writes, seven reads), delegate's ask_agent and
+#   request_approval) and AskUserQuestion, so it can ask the person
 #   (the app shows a question card). Everything else is refused without asking: defaultMode
 #   dontAsk, bypass off (kagent starts Claude Code with --dangerously-skip-permissions; with bypass
 #   disabled it runs in dontAsk), and allowManagedPermissionRulesOnly drops allow rules from every
 #   other source.
 # - The tool list: the same built-in deny list as the mail harness, minus AskUserQuestion. Checked
 #   live by lab/isolation.sh (assistant_no_shell): the tools a live assistant session offers the
-#   model must be these and nothing else (but the other Linear get_/list_ reads the gateway
+#   model must be these and nothing else (but the other Linear Get*/List* reads the gateway
 #   exposes: kagent's Claude harness offers a server's whole list, and the allow rules refuse
 #   those calls). 0.2 adds ReadMcpResourceDirTool, which the first live check caught being offered
-#   (Linear's server has resources). 0.3 adds charts' show_chart and the charts server.
+#   (Linear's server has resources). 0.3 adds charts' show_chart and the charts server. Since
+#   2026-12-22 the Linear allow rules use Linear's PascalCase names (CreateIssue, ListTeams, ...).
 # - Hooks stay on, because AskUserQuestion needs them: kagent parks the question with its HTTP
 #   PreToolUse hook ("defer") and resumes it with the person's answer
 #   (go/harness/claude/internal/driver/approval.go). Those hooks come from kagent's --settings file

@@ -692,7 +692,7 @@ mod tests {
         events.push(SessionEvent::ToolUse { id: "w1".into(), name: "mcp__tools__web_search_exa".into(), input: json!({"query": "x"}) });
         events.push(SessionEvent::ToolUse { id: "w2".into(), name: "WebSearch".into(), input: json!({"query": "y"}) });
         events.push(SessionEvent::ToolUse { id: "z".into(), name: "kagent__secret_internal_tool".into(), input: json!({}) });
-        events.push(SessionEvent::ToolUse { id: "l".into(), name: "save_issue".into(), input: json!({}) });
+        events.push(SessionEvent::ToolUse { id: "l".into(), name: "mcp__linear__CreateIssue".into(), input: json!({}) });
         let entries = crate::history::timed_entries_from_events(events, usize::MAX);
         let steps: Vec<&Step> = entries.iter().filter_map(|(_, e)| if let Entry::Tool { step, .. } = e { Some(step) } else { None }).collect();
         let f = facts(steps);
