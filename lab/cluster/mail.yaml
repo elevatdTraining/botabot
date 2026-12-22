@@ -84,7 +84,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: mail-mcp
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/mail-mcp@sha256:40f37aafe565bf1c11e3d77b92b29c0b7784c5726dc1d6cb971fca721ea09546
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/mail-mcp@sha256:068e98683c9d05a76c6a7ec3cdf210c7ee7e38795f4f012416fc810e95a35034
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -230,7 +230,7 @@ spec:
       containers:
         - name: broker
           # Pinned to b9a9313 (the first build with the SPIRE FileCredential, BLUEPRINT_ASSERTION_FILE).
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:e8ea235b0a068e7a5db2c72ac4f31237e68ae921fe5010641316139524253b78
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/ms-broker@sha256:7c76eecacd8cbb034359079d2dd00d371ec8095c145b29bcbfa78138eec80867
           ports:
             - {name: http, containerPort: 8080}      # linking and confirmations, through the kagent gateway
             - {name: authz, containerPort: 8081}     # ext_authz, for the mail gateway

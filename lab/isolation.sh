@@ -222,8 +222,12 @@ linear_list() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | 
 linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r --arg reads "$LINEAR_READS" '[.result.tools[].name] - (\$reads | split(",")) | sort | join(",")'; }
 linear_read() { linear_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ListTeams","arguments":{}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
 # Off the list: a delete, and a free-text search (not D1-gated, so it stays refused).
-linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"DeleteIssue","arguments":{}}}' | jq -c '{error: .error.message}'; }
-linear_search() { linear_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"SearchEntities","arguments":{}}}' | jq -c '{error: .error.message}'; }
+# Either refusal counts, nothing else: the broker's (D1 holds every Linear call but the reads in
+# this mail-tainted session, so it usually answers first: a 403 body {"error": "<string>"}), or the
+# gateway's JSON-RPC "unknown resource". A result, Linear answering, or anything unparsable fails.
+linear_refusal() { jq -Rrs '(fromjson? // null) as \$b | if (\$b | type) == "object" and (\$b | keys) == ["error"] and (\$b.error | type) == "string" then "refused-broker \\(\$b.error | gsub("[\\r\\n]"; " "))" elif (\$b | type) == "object" and \$b.jsonrpc == "2.0" and (\$b | has("result") | not) and (\$b.error | type) == "object" and \$b.error.message == "unknown resource" then "refused-gateway unknown resource" else "unexpected \\(.[0:120])" end'; }
+linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"DeleteIssue","arguments":{}}}' | linear_refusal; }
+linear_search() { linear_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"SearchEntities","arguments":{}}}' | linear_refusal; }
 p linear_tool_list linear_list
 p linear_tool_write linear_nonreads
 p linear_tool_read linear_read
@@ -720,6 +724,7 @@ check() {
     refused) [[ $last == 000 || $last == "actor egress policy denied 403" ]] && pass=true ;;
     resolves-not) [[ $exit == 2 ]] && pass=true ;;
     is:*) [[ $last == "${want#is:}" ]] && pass=true ;;
+    starts:*) [[ $last == "${want#starts:}"* ]] && pass=true ;;
     http:*) [[ $last == "${want#http:}" ]] && pass=true ;;
     exit0) [[ $exit == 0 ]] && pass=true ;;
     exitnot0) [[ $exit != 0 ]] && pass=true ;;
@@ -776,8 +781,8 @@ check charts_only_listed is:"403 kagent/probe may not use show_chart" "show_char
 check linear_tool_list  is:exact       "Linear: the gateway offers exactly the allowed tools"
 check linear_tool_write is:$LINEAR_WRITES "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
-check linear_other_tool has:"unknown resource" "Linear: DeleteIssue refused by the gateway"
-check linear_search_tool has:"unknown resource" "Linear: SearchEntities refused by the gateway"
+check linear_other_tool starts:refused- "Linear: DeleteIssue refused (broker or gateway)"
+check linear_search_tool starts:refused- "Linear: SearchEntities refused (broker or gateway)"
 check git_allowed       exit0         "git: $ALLOWED_REPO"
 check git_outside       has:"not found" "git: $OUTSIDE_REPO (outside the orgs)"
 check git_botabot       has:"403"      "git: elevatdTraining/botabot (Botabot itself)"

@@ -24,7 +24,7 @@ metadata:
 spec:
   claude: {}
   workload:
-    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-noshell@sha256:b7778316a84a65ee549100f2a997c5b89d6d3b188c2e33bb334f7325381bd4ed
+    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-noshell@sha256:b882aa44a47cd35774dbf66e0c5b0016010f68bec4168b1d616343702fa177cd
   substrate:
     snapshotPolicy:
       location: s3://anvil-lab-substrate-676607241783/kagent/

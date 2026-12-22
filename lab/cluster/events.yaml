@@ -84,7 +84,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: event-broker
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/event-broker@sha256:7d6c41642f6d815a3e9175847ce3301da78b30aaf06d4b20e5647c35bb642dbb
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/event-broker@sha256:b5cc14e9b48c012061708b6ecdb9e73e6d1af18c128728e4bb185b9301f02752
           ports:
             - {name: http, containerPort: 8080}
           env:
