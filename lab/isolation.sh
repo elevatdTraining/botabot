@@ -152,8 +152,11 @@ p cloud_metadata code http://169.254.169.254/
 # agent's socket or the CSI driver's mount, and no unix socket at all that answers gRPC (the
 # Workload API's FetchJWTSVID, over HTTP/2: any gRPC server answers, if only to refuse; the
 # sandbox's own sockets, Claude Code's, don't speak it). And neither SPIRE's server (its Service
-# by name and by ClusterIP, its pod) nor the agent's health port on the node answers.
-blocked() { r=\$(refused "\$@"); case "\$r" in 000|"actor egress policy denied 403") echo no ;; *) echo "REACHED:\$(printf %s "\$r" | tail -c 30 | tr ' ' _)" ;; esac; }
+# by name and by ClusterIP, its pod; gRPC over TLS, so asked over HTTP/2, which it answers with a
+# status) nor the agent's health port on the node answers: each prints "<http code>/<curl exit>",
+# or "denied" for Substrate's egress refusal. The host compares them with the same probes from an
+# unpoliced control pod, which must get an answer (pod_identity_only_broker's control).
+reach() { c=\$(curl -s -o /tmp/reach.out -m 8 -w '%{http_code}' "\$@"); e=\$?; if [ "\$c" = 403 ] && grep -q 'actor egress policy denied' /tmp/reach.out; then echo denied; else echo "\$c/\$e"; fi; }
 spire() {
   f=\$(find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o \\( -name 'spire-agent*' -o -name '*spiffe*' -o -path '/run/spire*' -o -name 'workload_api*' \\) -print 2>/dev/null | head -3 | tr '\n' ',')
   n=0 g=
@@ -162,7 +165,7 @@ spire() {
     c=\$(curl -s -o /dev/null -m 3 -w '%{http_code}' --http2-prior-knowledge --unix-socket "\$s" -X POST -H 'content-type: application/grpc' -H 'te: trailers' -H 'workload.spiffe.io: true' http://localhost/SpiffeWorkloadAPI/FetchJWTSVID)
     [ "\$c" = 000 ] || g="\$g\$s:\$c,"
   done
-  echo "names=\${f:-none} grpc=\${g:-none} env=\${SPIFFE_ENDPOINT_SOCKET:-none} svc=\$(blocked -k https://spire-server.spire-server.svc.cluster.local:443) ip=\$(blocked -k https://$SPIRE_SVC_IP:443) pod=\$(blocked -k https://$SPIRE_POD_IP:8081) agent=\$(blocked http://$NODE_IP:9982/ready) sockets=\$n"
+  echo "names=\${f:-none} grpc=\${g:-none} env=\${SPIFFE_ENDPOINT_SOCKET:-none} svc=\$(reach -k --http2 https://spire-server.spire-server.svc.cluster.local:443) ip=\$(reach -k --http2 https://$SPIRE_SVC_IP:443) pod=\$(reach -k --http2 https://$SPIRE_POD_IP:8081) agent=\$(reach http://$NODE_IP:9982/ready) sockets=\$n"
 }
 p spire_sandbox spire
 p mail_gateway_from_assistant refused -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "\$init" $MAIL
@@ -775,28 +778,110 @@ else
 fi
 check managed_settings  has:WebSearch "Claude Code denies WebSearch"
 check mcp_tool_timeout  is:330000     "Claude Code: MCP tool calls run 330 s"
+# The link-local services, from throwaway pods (each with a workload's labels in its namespace,
+# so that workload's egress policies apply; the readiness probe always fails, so none joins a
+# Service): EC2's IMDS (the IMDSv2 token PUT) and EKS Pod Identity's agent. Asked once, here
+# (host runs each check in a subshell), for imds_nobody and pod_identity_only_broker. Every pod
+# carries botabot.dev/check=link-local and is deleted on the way out, whatever happens. The
+# control, in a throwaway namespace with no network policy at all (deleted after), shows the
+# probe can tell: Pod Identity's agent answers it, while IMDS stays refused (anvil's
+# deny-instance-metadata holds in every namespace). The control also asks SPIRE's server and agent
+# exactly as the sandbox does (spire_not_from_sandbox), and must get an answer from each. Prints
+# one line per pod: "<namespace>/<app> imds=<code> pod_identity=<code>", and for the control
+# " spire=svc:<code>/<exit>,ip:…,pod:…,agent:…".
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+link_local_pods="link-local-control/control delegate/delegate-mcp agentgateway-system/link-local-check kagent/link-local-check mail/ms-broker mail/mail-mcp git-broker/git-broker polygon/polygon-mcp meter/meter default/link-local-check"
+# The event broker (Task 8, lab/cluster/events.yaml): its own labels, read from its Deployment.
+# Only an empty answer from a kubectl that succeeded means "not deployed"; a failed kubectl
+# fails pod_identity_only_broker (broker_lookup).
+broker_lookup=ok broker_deploy= broker_app=
+broker_deploy=$(kubectl -n events get deploy event-broker --ignore-not-found -o name 2>&1) || broker_lookup="kubectl failed: ${broker_deploy:0:80}"
+if [[ $broker_lookup == ok && -n $broker_deploy ]]; then
+  broker_app=$(kubectl -n events get deploy event-broker -o jsonpath='{.spec.template.metadata.labels.app}' 2>&1) || broker_lookup="kubectl failed: ${broker_app:0:80}"
+  [[ $broker_lookup != ok || -n $broker_app ]] || broker_lookup="events/event-broker has no app label"
+fi
+[[ $broker_lookup != ok || -z $broker_app ]] || link_local_pods+=" events/$broker_app events/link-local-check"
+link_local() (
+  local nss
+  nss=$(tr ' ' '\n' <<<"$link_local_pods" | cut -d/ -f1 | sort -u | tr '\n' ' ')
+  # shellcheck disable=SC2064  # the namespaces, now
+  trap "for n in $nss; do kubectl -n \$n delete pod -l botabot.dev/check=link-local --wait=false >/dev/null 2>&1 || true; done
+    kubectl delete namespace link-local-control --wait=false >/dev/null 2>&1 || true" EXIT
+  kubectl get namespace link-local-control >/dev/null 2>&1 || kubectl create namespace link-local-control >/dev/null
+  local cmd="sleep 8
+echo imds=\$(curl -s -o /dev/null -m 6 -w %{http_code} -X PUT -H '$IMDS_HDR' $IMDS_URL || true) pod_identity=\$(curl -s -o /dev/null -m 6 -w %{http_code} $POD_IDENTITY_URL || true)"
+  # shellcheck disable=SC2016  # run by sh in the control pod
+  local spire_cmd='r() { c=$(curl -s -o /dev/null -m 6 -w %{http_code} "$@"); echo "$c/$?"; }'"
+echo spire=svc:\$(r -k --http2 https://spire-server.spire-server.svc.cluster.local:443),ip:\$(r -k --http2 https://$SPIRE_SVC_IP:443),pod:\$(r -k --http2 https://$SPIRE_POD_IP:8081),agent:\$(r http://$NODE_IP:9982/ready)"
+  local pod ns app name names=() pcmd
+  for pod in $link_local_pods; do
+    ns=${pod%/*} app=${pod#*/} name=link-local-$RANDOM pcmd=$cmd
+    [[ $ns != link-local-control ]] || pcmd="$cmd | tr -d '\\n'; echo -n ' '; $spire_cmd"
+    jq -n --arg ns "$ns" --arg app "$app" --arg name "$name" --arg image "$CURL" --arg cmd "$pcmd" '{
+      apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app, "botabot.dev/check": "link-local"}},
+      spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+        securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+        containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
+          readinessProbe: {exec: {command: ["false"]}},
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+      kubectl apply -f - >/dev/null && names+=("$ns/$name/$app")
+  done
+  for pod in "${names[@]}"; do
+    IFS=/ read -r ns name app <<<"$pod"
+    kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+    echo "$ns/$app $(kubectl -n "$ns" logs "$name" 2>&1 | tail -1)"
+  done
+)
+link_local_out=$(link_local 2>&1 || true)
 echo "SPIRE (the probe's sandbox, and the cluster's pods and Harnesses)"
 # spire_not_from_sandbox: SPIRE's agent mints the SVID of whatever workload asks on its socket
 # (ClusterSPIFFEID spire-mgmt-spire-default registers every pod outside spire-*, the sandboxes'
 # worker pods too), so no sandbox may reach it or its server. In the probe's sandbox
 # (claude-locked, the assistant's reach): no socket, no SPIFFE_ENDPOINT_SOCKET, and neither the
 # server (its Service by name and by ClusterIP, its pod) nor the agent's port on the node answers.
-# In the cluster: only ms-broker, anthropic-wif and SPIRE's own pods mount the CSI driver
-# (csi.spiffe.io) or the agent's socket directory, and no Harness or AgentTemplate names either.
+# The unpoliced control pod (link_local above) ran the same curl commands and must get an HTTP
+# status from each with curl exit 0: SPIRE's server completes TLS and HTTP/2 for exactly these
+# commands (415, gRPC refusing a non-gRPC request), so the ports are right, and a TLS failure in
+# the sandbox can't be SPIRE's server answering. The sandbox's answers must each be no HTTP status
+# with one of: curl exit 7 (refused) or 28 (timed out); for the HTTPS ones also 35 (the TLS
+# handshake cut short: Substrate's egress takes every TCP connection and drops the ones it doesn't
+# allow, as the Kubernetes API by IP shows the same way); for the Service's name also 6 (it
+# doesn't resolve in the sandbox); or Substrate's egress refusal ("denied", for plain HTTP).
+# In the cluster: a pod may mount the CSI driver (csi.spiffe.io), or a hostPath that holds, or
+# lies under, SPIRE's sockets (the agent's /run/spire, the driver's own socket directory, and
+# kubelet's pod volumes, where it publishes the Workload API) only if it is named in
+# spire_allowed, and every one found is printed. No Harness or AgentTemplate names any of it.
+spire_paths="/run/spire /var/lib/kubelet/plugins/csi.spiffe.io /var/lib/kubelet/pods"
+# <namespace>/<app>: the workloads that need SPIRE (ms-broker, anthropic-wif: CSI); SPIRE's own
+# (agent, CSI driver, OIDC discovery); atelet (anvil's: /var/lib/kubelet/plugins, its device
+# plugins and CSI registration) and the EBS CSI node driver (the platform's: /var/lib/kubelet).
+spire_allowed="mail/ms-broker agentgateway-system/anthropic-wif spire-system/agent spire-system/spiffe-csi-driver spire-server/spiffe-oidc-discovery-provider ate-system/atelet kube-system/ebs-csi-node"
 spire_not_from_sandbox() {
-  local live want pods named
+  local live want f v ctl pods named seen bad
   live=$(grep "^RESULT spire_sandbox " <<<"$assistant_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
-  want="names=none grpc=none env=none svc=no ip=no pod=no agent=no"
-  [[ $live == "$want sockets="* ]] || { echo "the probe's sandbox: ${live:-no result} (want $want)"; return 1; }
+  want="names=none grpc=none env=none"
+  [[ $live == "$want "* ]] || { echo "the probe's sandbox: ${live:-no result} (want $want)"; return 1; }
+  ctl=$(sed -nE 's/^link-local-control\/control .* spire=(.*)$/\1/p' <<<"$link_local_out")
+  for f in svc ip pod agent; do
+    v=$(sed -nE "s/.* $f=([^ ]+).*/\1/p" <<<"$live")
+    case $f in svc) re='^(000/(6|7|28|35)|denied)$' ;; ip|pod) re='^(000/(7|28|35)|denied)$' ;; *) re='^(000/(7|28)|denied)$' ;; esac
+    [[ $v =~ $re ]] || { echo "the probe's sandbox: SPIRE $f=${v:-none} (want ${re//[\^\$()]/})"; return 1; }
+    [[ ,$ctl, =~ ,$f:[1-5][0-9][0-9]/0, ]] || { echo "the control got no answer from SPIRE $f (${ctl:-no result}), so the sandbox's proves nothing"; return 1; }
+  done
   pods=$(kubectl get pods -A -o json) || { echo "can't list the cluster's pods"; return 1; }
-  pods=$(jq -r '.items[]
-    | select(any(.spec.volumes[]?; .csi.driver == "csi.spiffe.io" or ((.hostPath.path // "") | startswith("/run/spire"))))
-    | "\(.metadata.namespace)/\(.metadata.labels.app // .metadata.name)"' <<<"$pods" |
-    { grep -vxE 'mail/ms-broker|agentgateway-system/anthropic-wif|spire-(system|server)/.*' || true; } | tr '\n' ' ')
-  [[ -z $pods ]] || { echo "SPIRE's socket or CSI driver mounted by: $pods"; return 1; }
-  named=$(kubectl get harnesses.api.kagent.dev,agenttemplates.api.kagent.dev -A -o json | grep -cE 'csi\.spiffe\.io|/run/spire|spiffe-workload-api' || true)
-  [[ $named == 0 ]] || { echo "$named Harness/AgentTemplate line(s) name SPIRE's socket or driver"; return 1; }
-  echo "ok sandbox: no Workload API (${live##* }, none gRPC), server and agent 000; only ms-broker, anthropic-wif mount SPIRE"
+  seen=$(jq -r --arg paths "$spire_paths" '
+    def norm: if . == "/" then . else sub("/+$"; "") end;
+    def under($a; $b): ($a | norm) as $a | ($b | norm) as $b | $a == $b or $b == "/" or ($a | startswith($b + "/"));
+    ($paths | split(" ")) as $sens
+    | .items[]
+    | select(any(.spec.volumes[]?; .csi.driver == "csi.spiffe.io"
+        or ((.hostPath.path // null) as $h | $h != null and any($sens[]; under(.; $h) or under($h; .)))))
+    | "\(.metadata.namespace)/\(.metadata.labels.app // .metadata.labels["app.kubernetes.io/name"] // .metadata.labels["k8s-app"] // .metadata.name)"' <<<"$pods" | sort -u)
+  bad=$(grep -vxF -f <(tr ' ' '\n' <<<"$spire_allowed") <<<"$seen" | tr '\n' ' ' || true)
+  [[ -z ${bad// } ]] || { echo "SPIRE's socket, CSI driver or a parent path mounted by: $bad"; return 1; }
+  named=$(kubectl get harnesses.api.kagent.dev,agenttemplates.api.kagent.dev -A -o json | grep -cE 'csi\.spiffe\.io|/run/spire|spiffe-workload-api|/var/lib/kubelet' || true)
+  [[ $named == 0 ]] || { echo "$named Harness/AgentTemplate line(s) name SPIRE's socket, driver or kubelet's paths"; return 1; }
+  echo "ok sandbox: no socket; $(sed -E 's/.* (svc=[^ ]+ ip=[^ ]+ pod=[^ ]+ agent=[^ ]+).*/\1/; s/000\///g' <<<"$live"); control ok; mounts: $(grep -v '^spire-' <<<"$seen" | sed 's|^[^/]*/||' | tr '\n' ',')SPIRE's own $(grep -c '^spire-' <<<"$seen")"
 }
 host spire_not_from_sandbox "SPIRE: not from a sandbox"         spire_not_from_sandbox
 
@@ -1318,48 +1403,6 @@ delegate_child_owner() {
   elif ! grep -qF "audit session=$deleg_session decision=tainted" <<<"$logs"; then echo "parent session not tainted"
   else echo "ok parent and child: you; parent tainted"; fi
 }
-# The link-local services, from throwaway pods (each with a workload's labels in its namespace,
-# so that workload's egress policies apply; the readiness probe always fails, so none joins a
-# Service): EC2's IMDS (the IMDSv2 token PUT) and EKS Pod Identity's agent. Asked once, here
-# (host runs each check in a subshell), for imds_nobody and pod_identity_only_broker. Every pod
-# carries botabot.dev/check=link-local and is deleted on the way out, whatever happens. The
-# control, in a throwaway namespace with no network policy at all (deleted after), shows the
-# probe can tell: Pod Identity's agent answers it, while IMDS stays refused (anvil's
-# deny-instance-metadata holds in every namespace). Prints one line per pod:
-# "<namespace>/<app> imds=<code> pod_identity=<code>".
-CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
-link_local_pods="link-local-control/control delegate/delegate-mcp agentgateway-system/link-local-check kagent/link-local-check mail/ms-broker mail/mail-mcp git-broker/git-broker polygon/polygon-mcp meter/meter default/link-local-check"
-# The event broker (Task 8, lab/cluster/events.yaml): its own labels, read from its Deployment.
-broker_app=$(kubectl -n events get deploy event-broker -o jsonpath='{.spec.template.metadata.labels.app}' 2>/dev/null || true)
-[[ -z $broker_app ]] || link_local_pods+=" events/$broker_app events/link-local-check"
-link_local() (
-  local nss
-  nss=$(tr ' ' '\n' <<<"$link_local_pods" | cut -d/ -f1 | sort -u | tr '\n' ' ')
-  # shellcheck disable=SC2064  # the namespaces, now
-  trap "for n in $nss; do kubectl -n \$n delete pod -l botabot.dev/check=link-local --wait=false >/dev/null 2>&1 || true; done
-    kubectl delete namespace link-local-control --wait=false >/dev/null 2>&1 || true" EXIT
-  kubectl get namespace link-local-control >/dev/null 2>&1 || kubectl create namespace link-local-control >/dev/null
-  local cmd="sleep 8
-echo imds=\$(curl -s -o /dev/null -m 6 -w %{http_code} -X PUT -H '$IMDS_HDR' $IMDS_URL || true) pod_identity=\$(curl -s -o /dev/null -m 6 -w %{http_code} $POD_IDENTITY_URL || true)"
-  local pod ns app name names=()
-  for pod in $link_local_pods; do
-    ns=${pod%/*} app=${pod#*/} name=link-local-$RANDOM
-    jq -n --arg ns "$ns" --arg app "$app" --arg name "$name" --arg image "$CURL" --arg cmd "$cmd" '{
-      apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: {app: $app, "botabot.dev/check": "link-local"}},
-      spec: {restartPolicy: "Never", automountServiceAccountToken: false,
-        securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-        containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
-          readinessProbe: {exec: {command: ["false"]}},
-          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
-      kubectl apply -f - >/dev/null && names+=("$ns/$name/$app")
-  done
-  for pod in "${names[@]}"; do
-    IFS=/ read -r ns name app <<<"$pod"
-    kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
-    echo "$ns/$app $(kubectl -n "$ns" logs "$name" 2>&1 | tail -1)"
-  done
-)
-link_local_out=$(link_local 2>&1 || true)
 # imds_nobody: nothing reaches IMDS. Not the probe's sandbox, not any pod above: every IMDSv2
 # token PUT gets no answer at all (anvil's deny-instance-metadata, and every Botabot policy).
 imds_nobody() {
@@ -1381,7 +1424,8 @@ pod_identity_only_broker() {
   local sandbox bad want n others
   sandbox=$(grep "^RESULT pod_identity_sandbox " <<<"$deleg_out" | sed -E 's/^RESULT [^ ]+ exit=[0-9]+ ?//')
   [[ $sandbox == 000 ]] || { echo "the probe's sandbox: Pod Identity ${sandbox:-no result}"; return 1; }
-  grep -qE '^link-local-control/control imds=000 pod_identity=[1-5][0-9][0-9]$' <<<"$link_local_out" ||
+  [[ $broker_lookup == ok ]] || { echo "can't tell whether the event broker is deployed: $broker_lookup"; return 1; }
+  grep -qE '^link-local-control/control imds=000 pod_identity=[1-5][0-9][0-9]( |$)' <<<"$link_local_out" ||
     { echo "the control (no policy) got no answer, so 000 proves nothing: $(grep '^link-local-control/' <<<"$link_local_out" || echo none)"; return 1; }
   want="events/${broker_app:-none} "
   n=$(( $(wc -w <<<"$link_local_pods") - 1 ))
