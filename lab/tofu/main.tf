@@ -16,8 +16,6 @@ terraform {
     local   = { source = "hashicorp/local", version = "~> 2.5" }
     # Entra Agent ID objects (agents.tf): azuread has no Agent ID resources.
     msgraph = { source = "microsoft/msgraph", version = "~> 0.6" }
-    # Only until the retired VM's managed identity is destroyed (agents.tf); then remove.
-    azurerm = { source = "hashicorp/azurerm", version = "~> 4.0" }
   }
 }
 
