@@ -7,7 +7,8 @@
 #                         (+ actor token)        ext_authz → ms-broker :8084 (linear-taint)
 #
 # D1: in a session tainted by mail, CreateIssue, UpdateIssue and PostComment (visible to the team)
-# need the person's confirmation in Botabot; reads pass. See exa.yaml's exa-taint.
+# need the person's confirmation in Botabot, and so would any other tool the gateway let through:
+# on this route the broker passes only the reads (LINEAR_READS) unconfirmed. See exa.yaml's exa-taint.
 #
 # Linear's hosted MCP accepts a personal API key as a bearer token, so this is the Exa pattern with
 # no wrapper. agentgateway's auth defaults to the Authorization header with the `Bearer ` prefix,
@@ -47,15 +48,19 @@ spec:
 # Writes: CreateIssue, UpdateIssue, PostComment, all D1-gated (ms-broker's GATED_TOOLS). Every other
 # write Linear offers (Create*/Update*/Delete*/Edit*/Merge*/Restore*/Retire*/Share*/Pin*/Bulk*,
 # team and automation admin, project/document/initiative mutations, PrepareFileUpload) is refused.
-# Reads: every Get*/List* tool in Linear's tools/list (2026-12-22), all readOnlyHint, each by name.
+# Reads: every Get*/List* tool in Linear's tools/list (2026-12-22), and RetrieveEntities (an issue's
+# description and comments, by ID or identifier), all readOnlyHint, each by name. ms-broker's
+# LINEAR_READS is this same list: on this route D1 holds every other tools/call after mail.
 #
 # This list, not an agent's tool list, is the boundary. Also refused, as they aren't D1-gated and
 # could carry text or fetch URLs: SearchEntities and SearchDocumentation (free text, the latter to
-# Linear's public docs search), RetrieveEntities, ReadFile, ExtractImages and ViewImage (fetch what
-# they're given), Suggest*, Query*Activity, DescribeEntityTypes and ReadSkillGuide. The reads that
+# Linear's public docs search), ReadFile, ExtractImages and ViewImage (fetch what they're given),
+# Suggest*, Query*Activity, DescribeEntityTypes and ReadSkillGuide. RetrieveEntities takes IDs,
+# identifiers or Linear URLs and reads only this workspace's entities. The reads that
 # take free text (List* `query`) reach only this workspace's own data, which D1 leaves ungated.
 # isolation.sh asserts the gateway exposes exactly the non-reads {CreateIssue, PostComment,
-# UpdateIssue}; ms-broker's tests assert this list matches GATED_TOOLS.
+# UpdateIssue}; ms-broker's tests parse this file and assert it matches GATED_TOOLS and
+# LINEAR_READS, and that no other policy targets this backend.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
@@ -103,6 +108,7 @@ spec:
             - 'mcp.tool.name == "ListUsers"'
             - 'mcp.tool.name == "ListWorkspaceResources"'
             - 'mcp.tool.name == "ListWorkspaceUsageSessions"'
+            - 'mcp.tool.name == "RetrieveEntities"'
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -138,6 +144,9 @@ spec:
       forwardBody:
         maxSize: 1048576
       http:
+        # Fixed: the broker treats /linear/mcp as the Linear route (taint.rs LINEAR_PATH), where
+        # D1 holds every tools/call but LINEAR_READS after mail (deny by default).
+        path: '"/linear/mcp"'
         allowedRequestHeaders: [authorization]
 ---
 apiVersion: api.kagent.dev/v1alpha3

@@ -4,7 +4,8 @@
 # (the top settings tier; kagent passes its own as --settings, which rank below):
 #
 # - Allow rules: the assistant's own MCP tools by exact name (Exa's two, Polygon's four, charts'
-#   show_chart, Linear's ten, delegate's ask_agent and request_approval) and AskUserQuestion, so it can ask the person
+#   show_chart, Linear's ten (three writes, seven reads), delegate's ask_agent and
+#   request_approval) and AskUserQuestion, so it can ask the person
 #   (the app shows a question card). Everything else is refused without asking: defaultMode
 #   dontAsk, bypass off (kagent starts Claude Code with --dangerously-skip-permissions; with bypass
 #   disabled it runs in dontAsk), and allowManagedPermissionRulesOnly drops allow rules from every

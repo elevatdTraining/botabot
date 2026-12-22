@@ -116,7 +116,7 @@ spec:
         server:
           kind: RemoteMCPServer
           name: linear
-        tools: [CreateIssue, UpdateIssue, PostComment, GetCurrentUser, ListIssues, ListTeams, ListIssueLabels, ListProjects, ListUsers]
+        tools: [CreateIssue, UpdateIssue, PostComment, GetCurrentUser, ListIssues, ListTeams, ListIssueLabels, ListProjects, ListUsers, RetrieveEntities]
     - mcp:
         server:
           kind: RemoteMCPServer

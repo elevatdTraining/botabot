@@ -19,6 +19,7 @@
       "mcp__linear__ListIssueLabels",
       "mcp__linear__ListProjects",
       "mcp__linear__ListUsers",
+      "mcp__linear__RetrieveEntities",
       "mcp__delegate__ask_agent",
       "mcp__delegate__request_approval",
       "AskUserQuestion"

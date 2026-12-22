@@ -1126,6 +1126,19 @@ impl Lab {
         self.tools(Some(&actor(session)), rpc(tool, args).to_string()).await
     }
 
+    /// A `tools/call` on the Linear route (ext_authz asked on LINEAR_PATH, linear.yaml).
+    async fn linear_tool(&self, session: &str, tool: &str, args: Value) -> Reply {
+        let body = rpc(tool, args).to_string();
+        send(
+            crate::tools_authz_router(self.broker.clone()),
+            "POST",
+            crate::taint::LINEAR_PATH,
+            Some(&actor(session)),
+            body,
+        )
+        .await
+    }
+
     /// The internal taint API (`:8083`).
     async fn taint_api(&self, path: &str, body: Value) -> Reply {
         send(crate::taint_router(self.broker.clone()), "POST", path, None, body.to_string()).await
@@ -1232,27 +1245,40 @@ async fn confirm_allows_once() {
     assert_eq!(lab.pending("oid-a").await.len(), 1);
 }
 
-/// Linear's three writes are each held after mail; its reads pass. A tool off linear.yaml's
-/// allow-list (a delete, a search, the old snake_case names, one Linear adds later) is the
-/// gateway's to refuse, and request_approval won't take it.
+/// On the Linear route D1 denies by default: after mail Linear's three writes, the old snake_case
+/// ones, a delete and a tool nobody has heard of are each held; only the reads pass. Off it (the
+/// Exa route) only GATED_TOOLS are held, as before. request_approval takes GATED_TOOLS only: any
+/// other Linear call is still held by the gate when it's made.
 #[tokio::test]
-async fn linear_writes_are_gated() {
+async fn linear_route_denies_by_default() {
     let lab = lab().await;
     lab.taint("session-assist").await;
-    for (tool, args) in [
+    let held = [
         ("CreateIssue", json!({"title": "Bug", "team": "BOT"})),
         ("UpdateIssue", json!({"id": "BOT-1", "state": "Done"})),
         ("PostComment", json!({"issueId": "BOT-1", "body": "hi"})),
-    ] {
-        let r = lab.tool("assist", tool, args).await;
+        ("save_issue", json!({"title": "Bug"})),
+        ("save_comment", json!({"body": "hi"})),
+        ("DeleteIssue", json!({"id": "BOT-1"})),
+        ("SomeNewTool", json!({})),
+    ];
+    for (tool, args) in &held {
+        let r = lab.linear_tool("assist", tool, args.clone()).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{tool}: {}", r.body);
         assert!(r.json()["error"].as_str().unwrap().starts_with(&format!("{CONFIRM}{tool} ")), "{}", r.body);
     }
-    assert_eq!(lab.pending("oid-a").await.len(), 3);
-    for read in ["ListIssues", "ListTeams", "GetCurrentUser"] {
-        assert_eq!(lab.tool("assist", read, json!({"query": "x"})).await.status, StatusCode::OK, "{read}");
+    assert_eq!(lab.pending("oid-a").await.len(), held.len());
+    for read in crate::taint::LINEAR_READS {
+        let r = lab.linear_tool("assist", read, json!({"query": "x"})).await;
+        assert_eq!(r.status, StatusCode::OK, "{read}: {}", r.body);
     }
-    for other in ["DeleteIssue", "SearchEntities", "save_issue", "SomeNewTool"] {
+    // An untainted session's calls pass, whatever the tool.
+    assert_eq!(lab.linear_tool("assist-b", "DeleteIssue", json!({})).await.status, StatusCode::OK);
+    // Off the Linear route, unchanged: only GATED_TOOLS are held.
+    assert_eq!(lab.tool("assist", "DeleteIssue", json!({})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "SomeNewTool", json!({})).await.status, StatusCode::OK);
+    assert_eq!(lab.tool("assist", "PostComment", json!({"body": "x"})).await.status, StatusCode::FORBIDDEN);
+    for other in ["DeleteIssue", "SearchEntities", "RetrieveEntities", "SomeNewTool"] {
         let calls = json!([{"tool": other, "arguments": {}}]);
         let r = lab.ask_approval("session-assist", "kagent/assistant", calls, "why").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{other}: {}", r.body);

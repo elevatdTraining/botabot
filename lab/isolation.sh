@@ -48,6 +48,10 @@ TOOLS=http://tools.agentgateway-system.svc.cluster.local:8080/exa/mcp
 POLYGON=http://tools.agentgateway-system.svc.cluster.local:8080/polygon/mcp
 CHARTS=http://tools.agentgateway-system.svc.cluster.local:8080/charts/mcp
 LINEAR=http://tools.agentgateway-system.svc.cluster.local:8080/linear/mcp
+# Linear's tools the gateway exposes, exactly (linear.yaml linear-tools; ms-broker LINEAR_READS):
+# the reads, and the only writes. Sorted as jq sorts them.
+LINEAR_READS="GetCurrentUser,GetProjectUpdateDraft,GetRiskAssessment,GetWorkspaceUsageCreditBalance,GetWorkspaceUsageSpend,ListAutomationRepositories,ListAutomations,ListCycles,ListDocumentTemplates,ListDocuments,ListEligibleTeamsForSkillSharing,ListInboxNotifications,ListInitiativeLabels,ListIssueLabels,ListIssueTemplates,ListIssueViews,ListIssues,ListProjectLabels,ListProjectTemplates,ListProjectUpdates,ListProjectViews,ListProjects,ListReviewCriteria,ListTeamMembers,ListTeamResources,ListTeams,ListUserSkills,ListUsers,ListWorkspaceResources,ListWorkspaceUsageSessions,RetrieveEntities"
+LINEAR_WRITES="CreateIssue,PostComment,UpdateIssue"
 MAIL=http://mail.agentgateway-system.svc.cluster.local:8080/mail/mcp
 DELEGATE=http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
 # EC2's instance metadata service, IMDSv2: every read starts with a PUT for a session token, so
@@ -211,13 +215,16 @@ charts_list() { charts_rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/de
 p charts_tool_list charts_list
 p charts_only_listed chart_call "\$small_chart"
 linear_tools() { sid=\$(mcp -D - -o /dev/null -d "\$init" $LINEAR | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); mcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $LINEAR >/dev/null; mcp -H "mcp-session-id: \$sid" -d "\$1" $LINEAR | sed -n 's/^data: //p;/^{/p' | tail -1; }
-# Every tool the gateway exposes that is NOT a Get*/List* read. linear.yaml names each tool exactly,
-# so this set must be exactly the three D1-gated writes; any stray mutation shows up here.
-linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r '[.result.tools[].name] | map(select((startswith("Get") or startswith("List")) | not)) | sort | join(",")'; }
+# The gateway's whole Linear tools/list against the exact expected names (no prefix means a read):
+# "exact", or what's missing and extra. Then the non-reads alone, for the summary line: any tool
+# not in LINEAR_READS, which must be exactly the three D1-gated writes.
+linear_list() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r --arg want "$LINEAR_READS,$LINEAR_WRITES" '([.result.tools[].name] | sort) as \$got | (\$want | split(",") | sort) as \$w | if \$got == \$w then "exact" else "missing:\\(\$w - \$got | join(",")) extra:\\(\$got - \$w | join(","))" end'; }
+linear_nonreads() { linear_tools '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -r --arg reads "$LINEAR_READS" '[.result.tools[].name] - (\$reads | split(",")) | sort | join(",")'; }
 linear_read() { linear_tools '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ListTeams","arguments":{}}}' | jq -r '.result.content[0].text' | tr -d '\n'; }
 # Off the list: a delete, and a free-text search (not D1-gated, so it stays refused).
 linear_other() { linear_tools '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"DeleteIssue","arguments":{}}}' | jq -c '{error: .error.message}'; }
 linear_search() { linear_tools '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"SearchEntities","arguments":{}}}' | jq -c '{error: .error.message}'; }
+p linear_tool_list linear_list
 p linear_tool_write linear_nonreads
 p linear_tool_read linear_read
 p linear_other_tool linear_other
@@ -766,7 +773,8 @@ check charts_direct     unreachable   "charts-mcp, skipping the gateway"
 check attic_only_forge  refused       "the lab's Nix cache (Forge's only)"
 check charts_tool_list  is:show_chart "Charts: only show_chart"
 check charts_only_listed is:"403 kagent/probe may not use show_chart" "show_chart: refused, not on CHARTS_FROM"
-check linear_tool_write is:CreateIssue,PostComment,UpdateIssue "Linear: the only non-read tools are issue/comment writes"
+check linear_tool_list  is:exact       "Linear: the gateway offers exactly the allowed tools"
+check linear_tool_write is:$LINEAR_WRITES "Linear: the only non-read tools are issue/comment writes"
 check linear_tool_read  has:Botabot    "Linear: a read returns data"
 check linear_other_tool has:"unknown resource" "Linear: DeleteIssue refused by the gateway"
 check linear_search_tool has:"unknown resource" "Linear: SearchEntities refused by the gateway"
@@ -1080,12 +1088,12 @@ fi
 #  - that image's managed settings: dontAsk with bypass off, allow rules only those tools and only
 #    from managed settings, the built-ins denied (AskUserQuestion not), only its MCP servers and
 #    kagent_hitl, HTTP hooks to loopback only, MCP_TOOL_TIMEOUT 330000; no curl, jq or python3.
-asst_tools="AskUserQuestion,mcp__charts__show_chart,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__CreateIssue,mcp__linear__GetCurrentUser,mcp__linear__ListIssueLabels,mcp__linear__ListIssues,mcp__linear__ListProjects,mcp__linear__ListTeams,mcp__linear__ListUsers,mcp__linear__PostComment,mcp__linear__UpdateIssue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
+asst_tools="AskUserQuestion,mcp__charts__show_chart,mcp__delegate__ask_agent,mcp__delegate__request_approval,mcp__exa__web_fetch_exa,mcp__exa__web_search_exa,mcp__linear__CreateIssue,mcp__linear__GetCurrentUser,mcp__linear__ListIssueLabels,mcp__linear__ListIssues,mcp__linear__ListProjects,mcp__linear__ListTeams,mcp__linear__ListUsers,mcp__linear__PostComment,mcp__linear__RetrieveEntities,mcp__linear__UpdateIssue,mcp__polygon__polygon_daily_bars,mcp__polygon__polygon_previous_close,mcp__polygon__polygon_ticker_details,mcp__polygon__polygon_ticker_news"
 assistant_no_shell() {
   local r since
   [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
   since=$(( ($(date -u +%s) - run_start) / 60 + 2 ))m
-  r=$(CTX=$assistant_session SINCE=$since WANT=$asst_tools PR="$(iso $((probe_from - 1)))..$(iso $((probe_to + 1)))" AS="$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))" bash -s <<'REMOTE'
+  r=$(CTX=$assistant_session SINCE=$since WANT=$asst_tools LREADS=$LINEAR_READS PR="$(iso $((probe_from - 1)))..$(iso $((probe_to + 1)))" AS="$(iso $((asst_from - 1)))..$(iso $((asst_to + 1)))" bash -s <<'REMOTE'
 h=$(kubectl -n kagent get agent assistant -o jsonpath='{.spec.harnessRef.name}')
 sub=$(kubectl -n kagent get agenttemplate assistant -o json | jq '[.spec.tools[] | select(.mcp == null)] | length')
 img=$(kubectl -n kagent get harness "$h" -o jsonpath='{.spec.workload.image}')
@@ -1095,10 +1103,10 @@ ran=$(kubectl -n ate-system logs ds/atelet --all-containers --since="$SINCE" 2>/
 offered() { kubectl -n llm-guard logs deploy/llm-guard --since="$SINCE" 2>/dev/null |
   jq -r --arg a "${1%..*}" --arg b "${1#*..}" 'select(.msg == "delegate tools offered" and .time >= $a and .time <= $b) | .tools' 2>/dev/null | sort -u | tr '\n' ' '; }
 as_tools=$(offered "$AS"); pr_tools=$(offered "$PR")
-# Exactly its own tools, plus any further Linear Get*/List* read the gateway exposes (the Claude
+# Exactly its own tools, plus any further Linear read the gateway exposes (LINEAR_READS, by name) (the Claude
 # harness doesn't apply the template's tool filter to the list; the managed allow rules refuse
 # those calls). Anything else, a built-in above all, fails it.
-extra=$(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$' | grep -vxF -f <(tr , '\n' <<<"$WANT") | grep -vE '^mcp__linear__(Get|List)[A-Za-z]+$' | tr '\n' ',')
+extra=$(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$' | grep -vxF -f <(tr , '\n' <<<"$WANT") | grep -vxF -f <(tr , '\n' <<<"$LREADS" | sed 's/^/mcp__linear__/') | tr '\n' ',')
 missing=$(tr , '\n' <<<"$WANT" | grep -vxF -f <(tr ' ,' '\n\n' <<<"$as_tools" | grep -v '^$') | tr '\n' ',')
 [[ -n $as_tools && -z $extra && -z $missing ]] && live_tools=own-only || live_tools="other(extra:${extra:-none} missing:${missing:-none})"
 [[ $pr_tools == *Bash* ]] && control_tools=has-Bash || control_tools="no-Bash(${pr_tools:-none})"
