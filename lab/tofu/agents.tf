@@ -12,29 +12,23 @@
 # fills. Everything else here (the blueprint's scope, URI and redirect, the permission
 # grants, the federated credential) is plain Graph, so it's msgraph resources.
 #
-# The broker's credential has no secret: a user-assigned managed identity on the lab VM
-# (attached by `lab/vm.sh identity`) is the blueprint's federated credential. The broker
-# gets its token from the VM's metadata service, so anything that reaches IMDS can mint any
-# agent's token: egress allows IMDS for ms-broker only.
+# The broker's credential has no secret: ms-broker's SPIRE JWT-SVID on anvil-lab (issuer
+# https://oidc.lab.anvilruntime.com) is the blueprint's federated credential, so only a pod with
+# ms-broker's SPIFFE ID can mint an agent's token.
 #
-# Needs (beyond main.tf): an az CLI login with a subscription that holds botabot-lab-rg
-# (`lab/vm.sh create` makes it), and Graph rights to create applications and grants.
+# Needs (beyond main.tf): Graph rights to create applications and grants.
 #
 #   tofu apply                      # creates everything below and lab/out/agents.env
 #   tofu destroy                    # the script deletes AND purges the Agent ID objects
 
 provider "msgraph" {}
 
+# Only to destroy the retired VM's managed identity (azurerm_user_assigned_identity.broker, still
+# in state). Remove this block and azurerm in main.tf's required_providers once that is applied.
 provider "azurerm" {
   features {}
   # Subscription: ARM_SUBSCRIPTION_ID, else the az CLI's current account.
   resource_provider_registrations = "none"
-}
-
-variable "lab_resource_group" {
-  description = "Resource group of the lab VM (lab/vm.sh creates it); the broker's managed identity lives there."
-  type        = string
-  default     = "botabot-lab-rg"
 }
 
 locals {
@@ -253,33 +247,9 @@ resource "msgraph_resource" "agent_grant" {
 }
 
 # ---------------------------------------------------------------------------
-# The blueprint's credential: the broker's managed identity, federated (no secret)
+# The blueprint's credential: ms-broker's SPIRE JWT-SVID on anvil-lab, federated (no secret)
 # ---------------------------------------------------------------------------
 
-data "azurerm_resource_group" "lab" {
-  name = var.lab_resource_group
-}
-
-resource "azurerm_user_assigned_identity" "broker" {
-  name                = "${var.prefix}-broker"
-  resource_group_name = data.azurerm_resource_group.lab.name
-  location            = data.azurerm_resource_group.lab.location
-  tags                = { purpose = "botabot-lab" }
-}
-
-resource "msgraph_resource" "blueprint_credential" {
-  url = "applications/${local.blueprint_id}/federatedIdentityCredentials"
-  body = {
-    name        = "${var.prefix}-broker"
-    description = "The lab VM's managed identity (ms-broker gets its token from IMDS)."
-    issuer      = "https://login.microsoftonline.com/${local.tenant_id}/v2.0"
-    subject     = azurerm_user_assigned_identity.broker.principal_id
-    audiences   = ["api://AzureADTokenExchange"]
-  }
-}
-
-# The same blueprint, trusting ms-broker's SPIRE JWT-SVID on anvil-lab (lab-on-eks). Kept next
-# to the managed identity's credential above until that is retired (Task 9).
 locals {
   spire_issuer  = "https://oidc.lab.anvilruntime.com"
   spire_subject = "spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker"
@@ -312,7 +282,6 @@ resource "local_sensitive_file" "agents_env" {
   content = join("\n", [
     "BLUEPRINT_APP_ID=${local.blueprint_app_id}",
     "TENANT_ID=${local.tenant_id}",
-    "UAMI_CLIENT_ID=${azurerm_user_assigned_identity.broker.client_id}",
     "AGENT_IDS=${local.agent_ids_setting}",
     "SERVER_SCOPE=${local.server_scope}",
     "CALLBACK_URL=${local.link_callback_url}",
@@ -323,15 +292,6 @@ resource "local_sensitive_file" "agents_env" {
 
 output "blueprint_app_id" {
   value = local.blueprint_app_id
-}
-
-output "uami_client_id" {
-  value = azurerm_user_assigned_identity.broker.client_id
-}
-
-output "uami_id" {
-  description = "Resource id of the broker's managed identity (lab/vm.sh identity attaches it)."
-  value       = azurerm_user_assigned_identity.broker.id
 }
 
 output "agent_ids" {
