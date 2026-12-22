@@ -38,7 +38,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: polygon-mcp
-          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/polygon-mcp@sha256:112515a2bd466463fb5f7281c89f8cfd5b388a8846d4c82a5845b9e84ce464a6
+          image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/polygon-mcp@sha256:75d0e546ff86d20c22cce3a05627d572fd2ceb5a1c0b3bc7d35c90909cd0fc9d
           ports:
             - {name: http, containerPort: 8080}
           env:
