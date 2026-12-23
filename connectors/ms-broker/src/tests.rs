@@ -4062,10 +4062,21 @@ async fn mail_needs_exchanges_internal_auth() {
     // A tenant `From` that Exchange took from outside (anonymous), one with no header, and one internal.
     l.auth_as("m-spoof", "Anonymous");
     l.auth_as("m-ok", "Internal");
+    // A sender's own forged `Internal` line beside Exchange's `Anonymous` stamp.
+    l.n.graph.answer(
+        "GET",
+        "/v1.0/me/messages/m-forged",
+        200,
+        json!({"internetMessageHeaders": [
+            {"name": "X-MS-Exchange-Organization-AuthAs", "value": "Internal"},
+            {"name": "Received", "value": "from outside"},
+            {"name": "x-ms-exchange-organization-authas", "value": "Anonymous"}]}),
+    );
     let page = l.delta_page(
         vec![
             mail_from(JAMIE_UPN, "m-spoof", "conv-1"),
             mail_from(JAMIE_UPN, "m-bare", "conv-2"),
+            mail_from(JAMIE_UPN, "m-forged", "conv-4"),
             mail_from(JAMIE_UPN, "m-ok", "conv-3"),
         ],
         "t1",
@@ -4080,6 +4091,7 @@ async fn mail_needs_exchanges_internal_auth() {
     assert!(state["mail_delta"].as_str().unwrap().ends_with("t1"));
     let lines = testutil::log_lines();
     assert!(lines.iter().any(|l| l.contains("event=m365:navi:m-spoof decision=untrusted-auth")), "logged");
+    assert!(lines.iter().any(|l| l.contains("event=m365:navi:m-forged decision=untrusted-auth")), "forged: logged");
 }
 
 #[tokio::test]

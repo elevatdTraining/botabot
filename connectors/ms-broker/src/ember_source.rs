@@ -14,11 +14,12 @@
 //! guest (`#EXT#`), and isn't the ember itself, so an ember never wakes itself (its own replies,
 //! and its sponsor's approved mail sent as it). Anything from before the source first ran is
 //! skipped (the first delta sync returns the whole Inbox). Mail must also carry Exchange's
-//! `X-MS-Exchange-Organization-AuthAs: Internal` (a spoofed tenant `From` from outside doesn't), and
-//! the sponsor's 1:1 chat with the ember is never a request (it's the ember's channel to them). An
-//! expired delta link (410) starts the delta over; mail and chats each go on if the other fails. The place (delta link, chat marks) moves
-//! on only once its events are posted: a failed post is tried again on the next poll, and the
-//! ingest dedups on the event id.
+//! `X-MS-Exchange-Organization-AuthAs: Internal`, every such header of it (a spoofed tenant `From`
+//! from outside doesn't, and a forged `Internal` beside Exchange's own stamp doesn't pass), and the
+//! sponsor's 1:1 chat with the ember is never a request (it's the ember's channel to them). An
+//! expired delta link (410) starts the delta over; mail and chats each go on if the other fails.
+//! The place (delta link, chat marks) moves on only once its events are posted: a failed post is
+//! tried again on the next poll, and the ingest dedups on the event id.
 //!
 //! **The wake** (`EMBER_WAKE_ADDR`, default `0.0.0.0:8086`, [`ember_wake_router`]): `POST
 //! /ember/wake {ember, event}` from the event broker. No auth beyond the network policy (only the
@@ -208,8 +209,8 @@ pub async fn poll<S: LinkStore>(broker: &Broker<S>, ember: &Ember) -> anyhow::Re
 }
 
 /// Whether Exchange authenticated the mail as from inside the organisation
-/// (`X-MS-Exchange-Organization-AuthAs: Internal`): a spoofed tenant `From` from outside isn't.
-/// `Ok(false)` when the message is gone.
+/// (`X-MS-Exchange-Organization-AuthAs`: at least one, and every one `Internal`): a spoofed tenant
+/// `From` from outside isn't. `Ok(false)` when the message is gone.
 async fn authenticated_internal<S: LinkStore>(broker: &Broker<S>, token: &Secret, id: &str) -> anyhow::Result<bool> {
     let url = format!("{}me/messages/{}", graph_base(broker), seg(id));
     let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")]).await {
@@ -217,10 +218,19 @@ async fn authenticated_internal<S: LinkStore>(broker: &Broker<S>, token: &Secret
         Err(e) if graph_status(&e) == Some(404) => return Ok(false),
         Err(e) => return Err(e),
     };
-    Ok(m["internetMessageHeaders"].as_array().map(Vec::as_slice).unwrap_or_default().iter().any(|h| {
-        h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("X-MS-Exchange-Organization-AuthAs"))
-            && h["value"].as_str().is_some_and(|v| v.trim().eq_ignore_ascii_case("Internal"))
-    }))
+    // Every AuthAs header, not any: a sender can add their own `Internal` line beside Exchange's
+    // stamp, and if Exchange keeps it, only "all of them" refuses that mail.
+    let stamps: Vec<&str> = m["internetMessageHeaders"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|h| {
+            h["name"].as_str().is_some_and(|n| n.trim().eq_ignore_ascii_case("X-MS-Exchange-Organization-AuthAs"))
+        })
+        .map(|h| h["value"].as_str().unwrap_or("").trim())
+        .collect();
+    Ok(!stamps.is_empty() && stamps.iter().all(|v| v.eq_ignore_ascii_case("Internal")))
 }
 
 async fn poll_mail<S: LinkStore>(
