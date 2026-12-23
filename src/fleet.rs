@@ -30,6 +30,8 @@ mod naming_view;
 mod info_view;
 #[path = "events_view.rs"]
 mod events_view;
+#[path = "embers_view.rs"]
+mod embers_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts, NameConversations, ToggleInfo, ToggleStar, GoTo1, GoTo2, GoTo3, GoTo4, GoTo5, GoTo6, GoTo7, GoTo8, GoToLast]);
 
@@ -123,6 +125,9 @@ pub struct Fleet {
     /// The Events page is showing (admins only; it asks the event broker).
     eventing: bool,
     events: events_view::Events,
+    /// The Embers page is showing: cards your embers prepared, to approve, edit or decline.
+    embering: bool,
+    embers: embers_view::Embers,
     board: schedules_view::Board,
     github: github_view::Links,
     m365: m365_view::M365Link,
@@ -313,6 +318,8 @@ impl Fleet {
             scheduling: false,
             eventing: false,
             events: Default::default(),
+            embering: false,
+            embers: Default::default(),
             board,
             github: github_view::Links::default(),
             m365: m365_view::M365Link::default(),
@@ -549,6 +556,7 @@ impl Fleet {
         self.account_seen = now;
         self.account = auth::account();
         self.reset_events();
+        self.reset_embers();
         // A different person may have signed in: their account, not the last one's.
         self.m365 = Default::default();
         // Names and Info on their way back were asked for by the previous account: dropped.
@@ -904,7 +912,7 @@ impl Fleet {
     }
 
     fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling && !self.eventing) {
+        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling && !self.eventing && !self.embering) {
             self.toggle_star(sel, cx);
         }
     }
@@ -1025,6 +1033,7 @@ impl Fleet {
         self.composing = false;
         self.scheduling = false;
         self.eventing = false;
+        self.embering = false;
         self.renaming = false;
         if switching {
             self.adding = false;
@@ -1041,6 +1050,7 @@ impl Fleet {
         self.composing = true;
         self.scheduling = false;
         self.eventing = false;
+        self.embering = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
             // Start from the default agent (assistant, or Forge in Claude Code mode) each time.
@@ -1415,7 +1425,7 @@ impl Fleet {
                 let s = self.sessions[ix].read(cx);
                 let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
                 let selected =
-                    !self.composing && !self.scheduling && !self.eventing && self.selected.is_some_and(|sel| group.contains(&sel));
+                    !self.composing && !self.scheduling && !self.eventing && !self.embering && self.selected.is_some_and(|sel| group.contains(&sel));
                 let status = all.iter().map(|m| m.status).max_by_key(|st| status_rank(*st)).unwrap_or(s.status);
                 if matches!(status, Status::NeedsInput | Status::Asked) {
                     waiting += 1;
@@ -1572,6 +1582,23 @@ impl Fleet {
                             .hover(|st| st.bg(theme::hover_bg()))
                             .child("Events")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_events(window, cx))),
+                    ),
+                )
+            })
+            .when(self.embers_available(), |d| {
+                d.child(
+                    div().px_2().pb_2().child(
+                        div()
+                            .id("embers")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .bg(if self.embering { theme::selected_bg() } else { theme::sidebar_bg() })
+                            .hover(|st| st.bg(theme::hover_bg()))
+                            .child("Embers")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_embers(window, cx))),
                     ),
                 )
             })
@@ -2673,6 +2700,7 @@ fn relative_w() -> gpui::DefiniteLength {
 impl Render for Fleet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main: AnyElement = match (self.scheduling, self.composing, self.current().cloned()) {
+            _ if self.embering => self.render_embers(cx).into_any_element(),
             _ if self.eventing => self.render_events(cx).into_any_element(),
             (true, ..) => self.render_schedules(cx).into_any_element(),
             (false, false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),

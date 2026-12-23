@@ -144,6 +144,7 @@ impl Fleet {
     ) {
         self.scheduling = true;
         self.eventing = false;
+        self.embering = false;
         self.composing = false;
         self.board.error = None;
         if agent.is_some() {

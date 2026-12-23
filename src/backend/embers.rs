@@ -1,0 +1,286 @@
+//! An ember's cards for its sponsor, from the lab's ms-broker (`/link/ember/cards`) through the
+//! kagent gateway, with the person's own sign-in (as [`super::confirm`] does). An ember (Navi, the
+//! first) places tentative holds and prepares replies; each card waits for the sponsor to approve
+//! (as shown, or edited first) or decline it.
+//!
+//! Approve names the draft the person saw (`seen`, its `draft_hash` as listed): if the ember
+//! rewrote it since, the broker refuses (409) and the page shows the new one.
+
+use anyhow::{Context, anyhow};
+use serde_json::{Value, json};
+
+use super::kagent::{agent, base_url, bearer, explain_status, with_auth};
+
+/// Where the request came from, and where the reply goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channel {
+    #[default]
+    Mail,
+    Chat,
+}
+
+/// The tentative hold the ember placed on the sponsor's calendar (RFC 3339, UTC).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hold {
+    pub start: String,
+    pub end: String,
+}
+
+/// One open card. Every text field comes, in the end, from an agent that read untrusted mail or
+/// chat: shown as plain text only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmberCard {
+    pub id: String,
+    /// The ember's name, e.g. "navi".
+    pub ember: String,
+    pub summary: String,
+    pub channel: Channel,
+    /// The reply as prepared. None: none recorded (a mail draft to open and edit first).
+    pub draft_text: Option<String>,
+    /// Lowercase sha256 hex of the draft as listed: sent back as `seen` on approve.
+    pub draft_hash: String,
+    pub hold: Option<Hold>,
+    pub state: String,
+}
+
+/// What the broker said to an approve or a decline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// Done. `already_sent`: an earlier approve had sent it (its answer was lost).
+    Done { already_sent: bool },
+    /// The ember rewrote the draft since the list was read: nothing was sent.
+    DraftChanged,
+    /// Not done, and why (already settled, nothing to send yet, recipients changed, …).
+    Refused(String),
+    /// The person's Microsoft 365 isn't connected (or the connection expired): offer Connect.
+    Unlinked(String),
+}
+
+/// The broker's wording for a draft rewritten since it was listed.
+pub const DRAFT_CHANGED: &str = "the draft changed since you looked";
+
+pub fn parse_cards(v: &Value) -> Vec<EmberCard> {
+    let Some(list) = v.as_array() else { return Vec::new() };
+    list.iter()
+        .filter_map(|c| {
+            let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let id = s("id");
+            let hold = c.get("hold").filter(|h| h.is_object()).map(|h| {
+                let t = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+                Hold { start: t("start"), end: t("end") }
+            });
+            (!id.is_empty()).then(|| EmberCard {
+                id,
+                ember: s("ember"),
+                summary: s("summary"),
+                channel: if s("channel") == "chat" { Channel::Chat } else { Channel::Mail },
+                draft_text: c.get("draft_text").and_then(Value::as_str).map(str::to_owned),
+                draft_hash: s("draft_hash"),
+                hold,
+                state: s("state"),
+            })
+        })
+        .collect()
+}
+
+/// Approve's body: the draft as seen, and the edited text when there is one.
+pub fn approve_body(seen: &str, text: Option<&str>) -> Value {
+    match text {
+        Some(t) => json!({"seen": seen, "text": t}),
+        None => json!({"seen": seen}),
+    }
+}
+
+/// The broker's answer to an approve or a decline. A 5xx (or anything unexpected) is an error.
+pub fn parse_reply(status: u16, body: &str) -> anyhow::Result<Reply> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let msg = v.get("error").and_then(Value::as_str).map(str::to_owned);
+    match (status, msg) {
+        (200..=299, _) => Ok(Reply::Done { already_sent: v.get("already_sent").and_then(Value::as_bool) == Some(true) }),
+        (409, Some(m)) if m == DRAFT_CHANGED => Ok(Reply::DraftChanged),
+        (404 | 409, Some(m)) => Ok(Reply::Refused(m)),
+        // The broker's own 403s: Microsoft 365 isn't connected, or the connection expired.
+        (403, Some(m)) if m.contains("Connect Microsoft 365") => Ok(Reply::Unlinked(m)),
+        (_, Some(m)) if status >= 500 => Err(anyhow!("{m}")),
+        _ => Err(explain_status(ureq::http::StatusCode::from_u16(status).unwrap_or(ureq::http::StatusCode::BAD_GATEWAY), body)),
+    }
+}
+
+fn token() -> anyhow::Result<String> {
+    bearer("")?.ok_or_else(|| anyhow!("sign in to Botabot first"))
+}
+
+/// Your embers' open cards.
+pub fn cards(kagent_url: &str) -> anyhow::Result<Vec<EmberCard>> {
+    let url = format!("{}/link/ember/cards", base_url(kagent_url));
+    let resp = with_auth(agent().get(&url), Some(&token()?)).call().with_context(|| format!("GET {url}"))?;
+    let status = resp.status();
+    let text = resp.into_body().read_to_string().unwrap_or_default();
+    if !status.is_success() {
+        return Err(explain_status(status, &text));
+    }
+    Ok(parse_cards(&serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// Approves card `id`: sends its draft as `seen` (its `draft_hash`), or `text` instead.
+pub fn approve(kagent_url: &str, id: &str, seen: &str, text: Option<&str>) -> anyhow::Result<Reply> {
+    post(kagent_url, id, "approve", approve_body(seen, text))
+}
+
+/// Declines card `id`: the broker removes the hold and the draft.
+pub fn decline(kagent_url: &str, id: &str) -> anyhow::Result<Reply> {
+    post(kagent_url, id, "decline", json!({}))
+}
+
+fn post(kagent_url: &str, id: &str, what: &str, body: Value) -> anyhow::Result<Reply> {
+    let url = format!("{}/link/ember/cards/{}/{what}", base_url(kagent_url), segment(id));
+    let resp = with_auth(agent().post(&url), Some(&token()?)).send_json(body).with_context(|| format!("POST {url}"))?;
+    let status = resp.status().as_u16();
+    parse_reply(status, &resp.into_body().read_to_string().unwrap_or_default())
+}
+
+/// A card id as one path segment: anything but letters, digits, `-` and `_` is percent-encoded.
+fn segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// "Tue 10:00–10:30" in `tz` (the day again when the hold ends on another one). None: a time the
+/// broker sent that can't be read.
+pub fn hold_label(hold: &Hold, tz: &jiff::tz::TimeZone) -> Option<String> {
+    let at = |t: &str| t.trim().parse::<jiff::Timestamp>().ok().map(|ts| ts.to_zoned_datetime(tz.clone()));
+    let (start, end) = (at(&hold.start)?, at(&hold.end)?);
+    let tail = if start.date() == end.date() { end.strftime("%H:%M").to_string() } else { end.strftime("%a %H:%M").to_string() };
+    Some(format!("{}–{tail}", start.strftime("%a %H:%M")))
+}
+
+/// Lowercase sha256 hex of a draft as shown (of `""` when there is none), as the broker lists it.
+pub fn draft_hash(text: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.unwrap_or("").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Two made-up cards for `BOTABOT_EMBERS_DEMO=1`: a mail with a hold whose draft must be opened
+/// and edited first, and a chat reply ready to send.
+pub fn demo_cards() -> Vec<EmberCard> {
+    let chat = "Friday works for me. Shall we say 2pm, in the usual room?\n\nSam";
+    vec![
+        EmberCard {
+            id: "demo-mail".into(),
+            ember: "navi".into(),
+            summary: "Dana Whitfield asks to meet next Tuesday about the Q1 plan".into(),
+            channel: Channel::Mail,
+            draft_text: None,
+            draft_hash: draft_hash(None),
+            hold: Some(Hold { start: "2026-12-29T16:00:00Z".into(), end: "2026-12-29T16:30:00Z".into() }),
+            state: "open".into(),
+        },
+        EmberCard {
+            id: "demo-chat".into(),
+            ember: "navi".into(),
+            summary: "Lee Park asks in Teams whether Friday afternoon works".into(),
+            channel: Channel::Chat,
+            draft_text: Some(chat.into()),
+            draft_hash: draft_hash(Some(chat)),
+            hold: None,
+            state: "open".into(),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"[
+      {"id": "card-1", "ember": "navi", "summary": "Dana asks to meet Tuesday about the Q1 plan", "channel": "mail",
+       "draft_text": null, "draft_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+       "hold": {"start": "2026-12-29T16:00:00Z", "end": "2026-12-29T16:30:00Z"}, "state": "open"},
+      {"id": "card-2", "ember": "navi", "summary": "Lee asks if Friday works", "channel": "chat",
+       "draft_text": "Friday works. 2pm?", "draft_hash": "ab12", "hold": null, "state": "open", "extra": 1},
+      {"ember": "navi", "summary": "no id"}
+    ]"#;
+
+    #[test]
+    fn parse_cards_reads_the_list() {
+        let got = parse_cards(&serde_json::from_str(SAMPLE).unwrap());
+        assert_eq!(got.len(), 2, "the card with no id is dropped");
+        assert_eq!(
+            got[0],
+            EmberCard {
+                id: "card-1".into(),
+                ember: "navi".into(),
+                summary: "Dana asks to meet Tuesday about the Q1 plan".into(),
+                channel: Channel::Mail,
+                draft_text: None,
+                draft_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                hold: Some(Hold { start: "2026-12-29T16:00:00Z".into(), end: "2026-12-29T16:30:00Z".into() }),
+                state: "open".into(),
+            }
+        );
+        assert_eq!(got[1].channel, Channel::Chat);
+        assert_eq!(got[1].draft_text.as_deref(), Some("Friday works. 2pm?"));
+        assert_eq!(got[1].hold, None);
+        assert!(parse_cards(&serde_json::json!({"error": "nope"})).is_empty());
+        assert!(parse_cards(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn approve_body_carries_edited_text() {
+        assert_eq!(approve_body("ab12", Some("Friday at 3 instead?")), json!({"seen": "ab12", "text": "Friday at 3 instead?"}));
+        // Approved as shown: only what was seen, no text.
+        assert_eq!(approve_body("ab12", None), json!({"seen": "ab12"}));
+    }
+
+    #[test]
+    fn replies_map_to_what_the_page_does() {
+        assert_eq!(parse_reply(200, r#"{"state":"approved"}"#).unwrap(), Reply::Done { already_sent: false });
+        assert_eq!(parse_reply(200, r#"{"state":"approved","already_sent":true}"#).unwrap(), Reply::Done { already_sent: true });
+        assert_eq!(parse_reply(409, r#"{"error":"the draft changed since you looked"}"#).unwrap(), Reply::DraftChanged);
+        assert_eq!(
+            parse_reply(409, r#"{"error":"the draft's recipients changed"}"#).unwrap(),
+            Reply::Refused("the draft's recipients changed".into())
+        );
+        assert_eq!(parse_reply(404, r#"{"error":"no such card"}"#).unwrap(), Reply::Refused("no such card".into()));
+        let unlinked = "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot";
+        assert_eq!(parse_reply(403, &json!({"error": unlinked}).to_string()).unwrap(), Reply::Unlinked(unlinked.into()));
+        // The gateway's own 403 (no Botabot role) isn't about Microsoft 365.
+        assert!(parse_reply(403, "RBAC: access denied").is_err());
+        let e = parse_reply(502, r#"{"error":"couldn't send: try again shortly"}"#).unwrap_err();
+        assert!(format!("{e:#}").contains("couldn't send"), "{e:#}");
+    }
+
+    #[test]
+    fn hold_shows_in_local_time() {
+        let hold = Hold { start: "2026-12-29T16:00:00Z".into(), end: "2026-12-29T16:30:00Z".into() };
+        let chicago = jiff::tz::TimeZone::get("America/Chicago").unwrap();
+        assert_eq!(hold_label(&hold, &chicago).as_deref(), Some("Tue 10:00–10:30"));
+        assert_eq!(hold_label(&hold, &jiff::tz::TimeZone::UTC).as_deref(), Some("Tue 16:00–16:30"));
+        let late = Hold { start: "2026-12-29T23:30:00Z".into(), end: "2026-12-30T00:30:00Z".into() };
+        assert_eq!(hold_label(&late, &jiff::tz::TimeZone::UTC).as_deref(), Some("Tue 23:30–Wed 00:30"));
+        assert_eq!(hold_label(&Hold { start: "soon".into(), end: "".into() }, &chicago), None);
+    }
+
+    #[test]
+    fn demo_has_a_mail_with_a_hold_and_a_chat() {
+        let d = demo_cards();
+        assert_eq!(d.len(), 2);
+        assert!(d[0].channel == Channel::Mail && d[0].hold.is_some() && d[0].draft_text.is_none());
+        assert!(d[1].channel == Channel::Chat && d[1].draft_text.is_some());
+        // The broker's hash of "" (a mail draft with no text).
+        assert_eq!(d[0].draft_hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    #[test]
+    fn card_ids_stay_one_path_segment() {
+        assert_eq!(segment("card-1_a"), "card-1_a");
+        assert_eq!(segment("../x?y"), "%2E%2E%2Fx%3Fy");
+    }
+}

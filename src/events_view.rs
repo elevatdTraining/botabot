@@ -139,6 +139,7 @@ impl Fleet {
 
     pub(super) fn open_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.eventing = true;
+        self.embering = false;
         self.scheduling = false;
         self.composing = false;
         self.events.note = None;

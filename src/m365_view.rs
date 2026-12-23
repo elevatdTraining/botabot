@@ -34,10 +34,10 @@ pub struct M365Link {
     status: Option<Status>,
     /// A status request is in flight (so rendering doesn't ask again).
     asking: bool,
-    connecting: bool,
+    pub(super) connecting: bool,
     /// Just connected: the account, so the conversation can say so.
-    connected: Option<String>,
-    error: Option<String>,
+    pub(super) connected: Option<String>,
+    pub(super) error: Option<String>,
     _task: Option<Task<()>>,
 }
 
@@ -133,7 +133,7 @@ impl Fleet {
         self.sessions.iter().find(|s| s.read(cx).config.resume.as_deref() == Some(ctx)).cloned()
     }
 
-    fn connect_m365(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn connect_m365(&mut self, cx: &mut Context<Self>) {
         if self.m365.connecting {
             return;
         }
