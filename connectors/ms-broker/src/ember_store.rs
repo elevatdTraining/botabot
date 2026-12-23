@@ -114,11 +114,12 @@ pub struct HoldTimes {
 #[serde(rename_all = "lowercase")]
 pub enum CardState {
     Open,
-    /// The sponsor approved it and the reply is on its way (R4).
+    /// The sponsor approved it and the reply is on its way; left so if the broker stopped
+    /// mid-send. Never sent again: only dismissed.
     Sending,
     Approved,
     Declined,
-    /// Settled without a reply or a decline (R4).
+    /// A Sending card the sponsor dismissed (the reply may or may not have gone).
     Dismissed,
 }
 
@@ -198,13 +199,18 @@ impl<S: LinkStore> Broker<S> {
         Ok(self.store().records(CARD).await?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
     }
 
-    /// The Open cards whose sponsor is `sponsor_oid` (`/link/ember/cards` lists them).
+    /// The Open and Sending cards whose sponsor is `sponsor_oid` (`/link/ember/cards` lists them:
+    /// a Sending one so the sponsor can check their Sent Items and dismiss it).
     pub(crate) async fn pending_cards(&self, sponsor_oid: &str) -> anyhow::Result<Vec<Card>> {
         let mut cards: Vec<Card> = self
             .cards()
             .await?
             .into_iter()
-            .filter(|c| c.state == CardState::Open && !c.sponsor_oid.is_empty() && c.sponsor_oid == sponsor_oid)
+            .filter(|c| {
+                matches!(c.state, CardState::Open | CardState::Sending)
+                    && !c.sponsor_oid.is_empty()
+                    && c.sponsor_oid == sponsor_oid
+            })
             .collect();
         cards.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(cards)
@@ -224,11 +230,13 @@ impl<S: LinkStore> Broker<S> {
         }))
     }
 
-    /// Whether `ember`'s `thread` has cards and none of them is Open: its work is settled.
+    /// Whether `ember`'s `thread` has cards and none of them is Open or Sending: its work is
+    /// settled. (A Sending card's reply may be on its way, or may have gone before the broker
+    /// stopped: the thread stays in its session until the sponsor dismisses it.)
     pub(crate) async fn thread_settled(&self, ember: &str, thread: &str) -> anyhow::Result<bool> {
         let cards: Vec<Card> =
             self.cards().await?.into_iter().filter(|c| c.ember == ember && c.thread == thread).collect();
-        Ok(!cards.is_empty() && cards.iter().all(|c| c.state != CardState::Open))
+        Ok(!cards.is_empty() && cards.iter().all(|c| !matches!(c.state, CardState::Open | CardState::Sending)))
     }
 
     /// The request the mail with RFC 5322 `Message-ID` `imid` made for `ember`, if it made one.

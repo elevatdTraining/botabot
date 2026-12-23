@@ -20,7 +20,7 @@
 //! `request_approval` call was waiting and so got the answer (then the app sends no message).
 //!
 //! An ember's cards for its sponsor are here too: `GET /link/ember/cards`, `POST
-//! /link/ember/cards/{id}/approve` and `/decline` (see [`crate::ember_cards`]).
+//! /link/ember/cards/{id}/approve`, `/decline` and `/dismiss` (see [`crate::ember_cards`]).
 //!
 //! `GET /link/taint/summary?context=<conversation id>` is the Info pane's count of one
 //! conversation's calls held for the person's OK: `{"held", "allowed", "denied", "pending",
@@ -66,6 +66,7 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/link/ember/cards", get(crate::ember_cards::list::<S>))
         .route("/link/ember/cards/{id}/approve", post(crate::ember_cards::approve::<S>))
         .route("/link/ember/cards/{id}/decline", post(crate::ember_cards::decline::<S>))
+        .route("/link/ember/cards/{id}/dismiss", post(crate::ember_cards::dismiss::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }

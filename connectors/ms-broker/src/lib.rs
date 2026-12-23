@@ -143,8 +143,9 @@ pub struct Config {
     /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
     pub embers: Embers,
     /// "Botabot approvals" (`APPROVALS_APP_ID`, required with `EMBER_IDS`): the agent identity
-    /// whose only grant is `Mail.Send.Shared`. It sends an ember's approved mail, on behalf of the
-    /// sponsor who approved it ([`ember_cards`]). Blank when there are no embers.
+    /// whose grant is exactly `Mail.Send ChatMessage.Send Chat.Create`. It sends an ember's
+    /// approved reply from the sponsor who approved it, with that click's own sign-in
+    /// ([`ember_cards`]). Blank when there are no embers.
     pub approvals_app_id: String,
 }
 

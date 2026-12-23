@@ -11,6 +11,11 @@
 //!    handed out for another, and concurrent calls for the same key make one request. The scope
 //!    comes from the [`Purpose`], never from a caller.
 //!
+//! "Botabot approvals" is the exception ([`Broker::approvals_token_from`]): its OBO's `assertion`
+//! is the sponsor's own Botabot sign-in, the bearer of the Approve request they just made, never
+//! a token from their stored link; and what it returns is used for that one approve and never
+//! cached.
+//!
 //! Nothing here logs a token, T1, the JWT-SVID or an assertion: only agent names, person oids
 //! and scopes.
 
@@ -29,8 +34,12 @@ use crate::{Broker, LinkStore, PersonToken, Purpose, TokenError, TokenReply};
 pub(crate) const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const OBO_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 pub(crate) const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
-/// What a "Botabot approvals" token is for: sending as a mailbox the person may send as.
-pub const APPROVALS_SCOPE: &str = "https://graph.microsoft.com/Mail.Send.Shared";
+/// A "Botabot approvals" token for an approved mail: sent from the sponsor's own mailbox.
+pub const APPROVALS_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Send";
+/// A "Botabot approvals" token for an approved chat reply: posted in the sponsor's own 1:1 chat
+/// with the sender, made if they have none.
+pub const APPROVALS_CHAT_SCOPE: &str =
+    "https://graph.microsoft.com/ChatMessage.Send https://graph.microsoft.com/Chat.Create";
 /// The name "Botabot approvals" goes by in the caches and the log.
 pub(crate) const APPROVALS_AGENT: &str = "approvals";
 /// Cached tokens are used until this long before they expire.
@@ -181,15 +190,26 @@ impl<S: LinkStore> Broker<S> {
         self.obo(agent, identity, person, scope).await
     }
 
-    /// A token for "Botabot approvals" (`APPROVALS_APP_ID`) acting for `person`, for
-    /// [`APPROVALS_SCOPE`] only: how an ember's approved mail is sent, on its sponsor's behalf.
-    pub(crate) async fn approvals_token(&self, person: &PersonToken) -> Result<Secret, TokenError> {
+    /// A token for "Botabot approvals" (`APPROVALS_APP_ID`) acting for the sponsor `oid`, for
+    /// `scope` ([`APPROVALS_MAIL_SCOPE`] or [`APPROVALS_CHAT_SCOPE`]): how an approved reply is
+    /// sent from the sponsor. `assertion` is the bearer of the sponsor's own Approve request,
+    /// already verified as theirs; the stored link is never read here, and the token is not cached
+    /// (the next approve makes its own exchange, with its own click's token).
+    pub(crate) async fn approvals_token_from(
+        &self,
+        oid: &str,
+        assertion: &Secret,
+        scope: &str,
+    ) -> Result<Secret, TokenError> {
         let identity = self.config().approvals_app_id.as_str();
         if identity.is_empty() {
             return Err(TokenError::NotSetUp("APPROVALS_APP_ID is not set".into()));
         }
-        // `approvals` has no `/`: no agent in AGENT_IDS shares its cache entries.
-        self.obo(APPROVALS_AGENT, identity, person, APPROVALS_SCOPE).await
+        if scope != APPROVALS_MAIL_SCOPE && scope != APPROVALS_CHAT_SCOPE {
+            return Err(TokenError::NotSetUp(format!("{scope} is not a Botabot approvals scope")));
+        }
+        let reply = self.obo_exchange(APPROVALS_AGENT, identity, oid, assertion, scope).await?;
+        Ok(reply.access_token)
     }
 
     /// The OBO for `agent` (its agent identity `identity`) acting for `person`, for `scope`.
@@ -201,6 +221,23 @@ impl<S: LinkStore> Broker<S> {
         if let Some(t) = Held::fresh(&held) {
             return Ok(t);
         }
+        let reply = self.obo_exchange(agent, identity, person_oid, &person.token, scope).await?;
+        let token = reply.access_token.clone();
+        *held = Some(Held::new(reply.access_token, reply.expires_in));
+        Ok(token)
+    }
+
+    /// One OBO request (not cached): `identity`'s T1 as its credential, `assertion` (the person
+    /// `person_oid`'s token) as the user's.
+    async fn obo_exchange(
+        &self,
+        agent: &str,
+        identity: &str,
+        person_oid: &str,
+        assertion: &Secret,
+        scope: &str,
+    ) -> Result<TokenReply, TokenError> {
+        let agents = &self.agents;
         let t1 = self.t1(agents, agent, identity).await?;
         let reply = self
             .token_post(&[
@@ -208,7 +245,7 @@ impl<S: LinkStore> Broker<S> {
                 ("client_id", identity),
                 ("client_assertion_type", JWT_BEARER_ASSERTION),
                 ("client_assertion", t1.expose_secret()),
-                ("assertion", person.token.expose_secret()),
+                ("assertion", assertion.expose_secret()),
                 ("scope", scope),
                 ("requested_token_use", "on_behalf_of"),
             ])
@@ -231,9 +268,7 @@ impl<S: LinkStore> Broker<S> {
             }
         };
         log::info!("agent token issued: agent={agent} person={person_oid} scope={scope}");
-        let token = reply.access_token.clone();
-        *held = Some(Held::new(reply.access_token, reply.expires_in));
-        Ok(token)
+        Ok(reply)
     }
 
     /// T1 for the agent identity `identity`: the blueprint's token, pointed at that identity.

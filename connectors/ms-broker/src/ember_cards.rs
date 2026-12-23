@@ -2,31 +2,45 @@
 //! (checked as `/link/taint/*` are, [`crate::link`]): only a card whose `sponsor_oid` is the
 //! caller's verified oid is theirs; anyone else's is the same 404 as an unknown one.
 //!
-//! - `GET /link/ember/cards`: the caller's Open cards, each `{id, ember, summary, channel,
-//!   draft_text, hold: {start, end} | null, state}`.
-//!   `draft_hash` is the lowercase sha256 hex of `draft_text` (of `""` when null).
+//! - `GET /link/ember/cards`: the caller's Open and Sending cards, each `{id, ember, summary,
+//!   channel, draft_text, draft_hash, hold: {start, end} | null, state}` (`state`: `open` or
+//!   `sending`). `draft_hash` is the lowercase sha256 hex of `draft_text` (of `""` when null).
 //! - `POST /link/ember/cards/{id}/approve {seen, text?}`: `seen` is the card's `draft_hash` as
 //!   listed, required: if the ember rewrote the draft since, it's 409 `the draft changed since you
 //!   looked` and nothing is sent. `text` (Edit) replaces the draft first. A mail card whose text
 //!   was never recorded can only be approved with an edit.
-//!   - **Mail:** being reworked (R4 sends it from the sponsor's mailbox). For now the sponsor's
-//!     Microsoft 365 link is checked (none: 403, the unlinked message), then it's 501 `sending
-//!     mail is being reworked`: nothing is sent or changed, and the card stays Open.
-//!   - **Chat:** the ember's own token posts the reply in the request's chat; this approval is
-//!     what allows it.
-//!   - The hold is left as it is: tentative, for the sponsor to accept in Outlook.
+//!
+//!   **The reply is sent from the sponsor**, through "Botabot approvals", with a token from an
+//!   on-behalf-of exchange of **this request's own bearer** (the sponsor's Botabot sign-in that
+//!   [`crate::link::person`] just verified): never the sponsor's stored Microsoft 365 link, and
+//!   never cached. Who it goes to comes from the card's request, never from the body or the ember:
+//!   - mail found in the sponsor's Inbox ([`Source::SponsorInbox`]): `POST
+//!     /me/messages/{message_id}/reply`, to the sender only, the draft as its comment
+//!     (`Mail.Send`);
+//!   - mail to the ember ([`Source::NaviMail`]): a new mail from the sponsor, `POST /me/sendMail`,
+//!     to the sender only, subject `RE: <subject>` (`Mail.Send`);
+//!   - a chat with the ember ([`Source::NaviChat`]): the sponsor's own 1:1 chat with the sender
+//!     (`POST /chats` oneOnOne with both of them, which gives the chat they already have or makes
+//!     it), then `POST /chats/{id}/messages` (`ChatMessage.Send Chat.Create`). Nothing is posted
+//!     in the ember's chat.
+//!
+//!   The hold is left as it is: tentative, for the sponsor to accept in Outlook.
 //! - `POST /link/ember/cards/{id}/decline`: the hold is deleted with the ember's token (already
 //!   gone is fine). The draft is only text on the card: there's nothing else to remove.
+//! - `POST /link/ember/cards/{id}/dismiss`: only for a Sending card (the broker stopped mid-send,
+//!   so the reply may have gone): it becomes Dismissed, and the hold stays.
 //!
 //! Once only: each runs under the lock of the card's thread (the one the ember's tools take), and
-//! only on an Open card. The Graph call comes first; only when it succeeds is the new state saved.
-//! A failure leaves the card Open (502) to try again; a card in any other state (Sending,
-//! Approved, Declined, Dismissed) is 409. The locked part runs
-//! in its own task, so a caller hanging up mid-way can't leave a sent card unrecorded. A card with no draft
-//! yet is 409 `nothing to send yet`.
+//! approve and decline only on an Open card; the card's request is read again under the lock (the
+//! sponsor's copy of a mail may have taken it over). An approve saves the card **Sending** before
+//! its Graph send and **Approved** after; a failed send puts it back Open (502) to try again. A
+//! card found Sending is 409 [`MAYBE_SENT`] to approve or decline: it can only be dismissed. Any
+//! other settled state is 409. The locked part runs in its own task, so a caller hanging up
+//! mid-way can't leave a sent card unrecorded. A card with no draft yet is 409 `nothing to send
+//! yet`.
 //!
-//! One audit line per request (ember, card, sponsor, decision); never a token, the draft's text
-//! or a message body.
+//! One audit line per request (ember, card, sponsor, decision, channel); never a token, the
+//! draft's text, a subject or an address.
 
 use std::sync::Arc;
 
@@ -38,21 +52,28 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::authz::{AGENT_REFUSED, Denied, EXPIRED, NOT_SET_UP, UNLINKED, approvals_token_for};
-use crate::ember_store::{Card, CardState, Channel, Draft, Request};
+use crate::agentid::{APPROVALS_CHAT_SCOPE, APPROVALS_MAIL_SCOPE};
+use crate::ember_store::{Card, CardState, Channel, Draft, Request, Source};
 use crate::ember_tools::{BODY_CHARS, GRAPH_SCOPE, GraphFail, graph_call, seg};
-use crate::{Broker, Ember, LinkStore, error_json};
+use crate::{Broker, Ember, LinkStore, TokenError, error_json};
 
 pub const NO_CARD: &str = "no such card";
 pub const NOTHING_TO_SEND: &str = "nothing to send yet";
-/// Mail approve's answer until R4 sends from the sponsor's mailbox.
-pub const MAIL_REWORKED: &str = "sending mail is being reworked";
 pub const DRAFT_CHANGED: &str = "the draft changed since you looked";
 pub const EDIT_FIRST: &str = "open the draft and edit it before approving";
+/// A Sending card: the broker stopped mid-send, so the reply may have gone.
+pub const MAYBE_SENT: &str = "this may have been sent — check your Sent Items";
+pub const APPROVALS_NOT_SET_UP: &str = "Botabot approvals isn't set up to send for you yet; tell the lab's admin";
+pub const APPROVALS_REFUSED: &str = "Microsoft 365 wouldn't let Botabot approvals send this as you: sign in to Botabot again and retry; if that doesn't help, tell the lab's admin";
 
-fn audit(ember: &str, card: &str, sponsor: &str, decision: &str) {
+fn audit(tag: &Tag, card: &str, sponsor: &str, decision: &str) {
     let card: String = card.chars().take(64).collect();
-    log::info!("audit ember={ember} card={} sponsor={sponsor} decision={decision}", card.escape_default());
+    log::info!(
+        "audit ember={} card={} sponsor={sponsor} decision={decision} channel={}",
+        tag.ember,
+        card.escape_default(),
+        tag.channel
+    );
 }
 
 /// A refusal: its status, what the caller is told, and the audit decision.
@@ -64,6 +85,27 @@ struct Answer {
 
 fn fail(status: StatusCode, msg: &str, decision: &'static str) -> Answer {
     Answer { status, msg: msg.to_string(), decision }
+}
+
+/// What the audit line names besides the card: its ember and channel (`-` until known).
+#[derive(Clone)]
+struct Tag {
+    ember: String,
+    channel: &'static str,
+}
+
+impl Tag {
+    fn none() -> Tag {
+        Tag { ember: "-".into(), channel: "-" }
+    }
+
+    fn of(ember: &Ember, request: &Request) -> Tag {
+        let channel = match request.channel {
+            Channel::Mail => "mail",
+            Channel::Chat => "chat",
+        };
+        Tag { ember: ember.name.clone(), channel }
+    }
 }
 
 /// The draft's text as the sponsor is shown it (`None`: none, or a mail draft whose text was
@@ -153,6 +195,11 @@ fn approve_body(body: &[u8]) -> Result<(String, Option<String>), Answer> {
     Ok((seen, Some(text.to_string())))
 }
 
+fn store_failed(e: anyhow::Error) -> Answer {
+    log::error!("ember cards: reading the store failed: {e:#}");
+    fail(StatusCode::BAD_GATEWAY, "couldn't read the card: try again shortly", "error-store")
+}
+
 /// A card's request and ember, once the card is found to be the caller's.
 struct Target {
     request: Request,
@@ -160,22 +207,11 @@ struct Target {
 }
 
 async fn target<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Result<Target, Answer> {
-    let card = match b.card(id).await {
-        Ok(Some(c)) if !c.sponsor_oid.is_empty() && c.sponsor_oid == oid => c,
-        Ok(_) => return Err(fail(StatusCode::NOT_FOUND, NO_CARD, "deny-not-found")),
-        Err(e) => {
-            log::error!("ember cards: reading a card failed: {e:#}");
-            return Err(fail(StatusCode::BAD_GATEWAY, "couldn't read the card: try again shortly", "error-store"));
-        }
+    let card = match b.card(id).await.map_err(store_failed)? {
+        Some(c) if !c.sponsor_oid.is_empty() && c.sponsor_oid == oid => c,
+        _ => return Err(fail(StatusCode::NOT_FOUND, NO_CARD, "deny-not-found")),
     };
-    let request = match b.request(&card.request_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Err(fail(StatusCode::BAD_GATEWAY, "the card's request is missing", "error-store")),
-        Err(e) => {
-            log::error!("ember cards: reading card {}'s request failed: {e:#}", card.id);
-            return Err(fail(StatusCode::BAD_GATEWAY, "couldn't read the card: try again shortly", "error-store"));
-        }
-    };
+    let request = request_of(b, &card).await?;
     let Some(ember) = b.config().embers.get(&card.ember).cloned() else {
         return Err(fail(StatusCode::BAD_GATEWAY, "this card's ember isn't registered with the broker", "error-ember"));
     };
@@ -187,25 +223,33 @@ async fn target<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Result<Targ
     Ok(Target { request, ember })
 }
 
-/// The card as it is now (read again under its lock), if still Open.
-async fn open_now<S: LinkStore>(b: &Broker<S>, id: &str) -> Result<Card, Answer> {
-    match b.card(id).await {
-        Ok(Some(c)) if c.state == CardState::Open => Ok(c),
-        Ok(Some(c)) => {
-            let msg = match c.state {
-                CardState::Sending => "this card's reply is being sent",
-                CardState::Approved => "this card was already approved",
-                CardState::Dismissed => "this card was dismissed",
-                CardState::Open | CardState::Declined => "this card was already declined",
-            };
-            Err(fail(StatusCode::CONFLICT, msg, "deny-settled"))
-        }
-        Ok(None) => Err(fail(StatusCode::NOT_FOUND, NO_CARD, "deny-not-found")),
-        Err(e) => {
-            log::error!("ember cards: reading a card failed: {e:#}");
-            Err(fail(StatusCode::BAD_GATEWAY, "couldn't read the card: try again shortly", "error-store"))
-        }
+/// The card's request, as stored now.
+async fn request_of<S: LinkStore>(b: &Broker<S>, card: &Card) -> Result<Request, Answer> {
+    match b.request(&card.request_id).await.map_err(store_failed)? {
+        Some(r) => Ok(r),
+        None => Err(fail(StatusCode::BAD_GATEWAY, "the card's request is missing", "error-store")),
     }
+}
+
+/// The card as it is now (read again under its lock).
+async fn card_now<S: LinkStore>(b: &Broker<S>, id: &str) -> Result<Card, Answer> {
+    match b.card(id).await.map_err(store_failed)? {
+        Some(c) => Ok(c),
+        None => Err(fail(StatusCode::NOT_FOUND, NO_CARD, "deny-not-found")),
+    }
+}
+
+/// The card as it is now, if still Open.
+async fn open_now<S: LinkStore>(b: &Broker<S>, id: &str) -> Result<Card, Answer> {
+    let c = card_now(b, id).await?;
+    let (msg, decision) = match c.state {
+        CardState::Open => return Ok(c),
+        CardState::Sending => (MAYBE_SENT, "deny-maybe-sent"),
+        CardState::Approved => ("this card was already approved", "deny-settled"),
+        CardState::Dismissed => ("this card was dismissed", "deny-settled"),
+        CardState::Declined => ("this card was already declined", "deny-settled"),
+    };
+    Err(fail(StatusCode::CONFLICT, msg, decision))
 }
 
 fn graph_failed(e: GraphFail) -> Answer {
@@ -227,11 +271,10 @@ async fn graph<S: LinkStore>(
     token: &Secret,
     method: reqwest::Method,
     path: &str,
-    query: &[(&str, &str)],
     body: Option<&Value>,
 ) -> Result<Value, Answer> {
     let url = format!("{}/v1.0{path}", b.config().graph_base_url.trim_end_matches('/'));
-    graph_call(b, token, method, &url, query, body).await.map_err(graph_failed)
+    graph_call(b, token, method, &url, &[], body).await.map_err(graph_failed)
 }
 
 /// A DELETE that's done when the item is already gone.
@@ -250,35 +293,150 @@ async fn save<S: LinkStore>(b: &Broker<S>, card: &Card, done: &str) -> Result<()
     })
 }
 
-fn denied(d: Denied) -> Answer {
-    match d {
-        Denied::Unlinked => fail(StatusCode::FORBIDDEN, UNLINKED, "deny-unlinked"),
-        Denied::Expired(_) => fail(StatusCode::FORBIDDEN, EXPIRED, "deny-expired"),
-        Denied::NotSetUp => fail(StatusCode::FORBIDDEN, NOT_SET_UP, "deny-not-set-up"),
-        Denied::AgentRefused(_) => fail(StatusCode::FORBIDDEN, AGENT_REFUSED, "deny-agent-refused"),
-        Denied::Down(m) => {
-            log::warn!("ember cards: the approvals token: {}", m.escape_default());
+/// Why Botabot approvals got no token for this click. Entra's error code is logged; nothing else.
+fn token_refused(e: TokenError) -> Answer {
+    log::warn!("ember cards: the approvals token: {e:?}");
+    match e {
+        TokenError::NotSetUp(_) => fail(StatusCode::FORBIDDEN, APPROVALS_NOT_SET_UP, "deny-not-set-up"),
+        TokenError::Grant(_) | TokenError::Consent(_) => {
+            fail(StatusCode::FORBIDDEN, APPROVALS_REFUSED, "deny-approvals-refused")
+        }
+        TokenError::Refused(_) | TokenError::Unreachable(_) => {
             let msg = "the Microsoft 365 broker couldn't get a token: try again shortly";
             fail(StatusCode::BAD_GATEWAY, msg, "error-token")
         }
     }
 }
 
-/// The settled card's view, or a refusal; either way the ember's name for the audit line.
-type Settled = Result<(String, Value), (String, Answer)>;
+/// The settled card's view, or a refusal; either way what its audit line names.
+type Settled = Result<(Tag, Value), (Tag, Answer)>;
 
-/// The answer to an approve or decline, after its one audit line.
+/// The answer to an approve, decline or dismiss, after its one audit line.
 fn finish(oid: &str, id: &str, done: &'static str, r: Settled) -> Response {
     match r {
-        Ok((ember, card)) => {
-            audit(&ember, id, oid, done);
+        Ok((tag, card)) => {
+            audit(&tag, id, oid, done);
             axum::Json(card).into_response()
         }
-        Err((ember, a)) => {
-            audit(&ember, id, oid, a.decision);
+        Err((tag, a)) => {
+            audit(&tag, id, oid, a.decision);
             error_json(a.status, &a.msg)
         }
     }
+}
+
+fn task_failed(e: tokio::task::JoinError) -> (Tag, Answer) {
+    log::error!("ember cards: the task failed: {e}");
+    (Tag::none(), fail(StatusCode::BAD_GATEWAY, "the broker failed: try again", "error-task"))
+}
+
+/// Where an approved reply goes, all from the card's request.
+enum Reply {
+    /// A reply to the message in the sponsor's Inbox, to its sender only.
+    Inbox { message_id: String, to: String },
+    /// A new mail from the sponsor to the sender of mail that came to the ember.
+    NewMail { subject: String, to: String },
+    /// A message in the sponsor's own 1:1 chat with the sender (the sender's oid).
+    Chat { with: String },
+}
+
+impl Reply {
+    fn of(r: &Request, card: &Card) -> Result<Reply, Answer> {
+        let mismatch = || {
+            let msg = "the card's draft doesn't match its request";
+            fail(StatusCode::BAD_GATEWAY, msg, "error-draft")
+        };
+        let no_sender = || fail(StatusCode::BAD_GATEWAY, "the card's request has no usable sender", "error-request");
+        let address = || {
+            let a = r.sender_address.trim();
+            let plain = a.contains('@') && !a.chars().any(|c| c.is_whitespace() || c.is_control());
+            if plain { Ok(a.to_string()) } else { Err(no_sender()) }
+        };
+        match (r.source, r.channel, &card.draft) {
+            (Source::SponsorInbox, Channel::Mail, Some(Draft::Mail { .. })) => {
+                if r.message_id.trim().is_empty() {
+                    return Err(no_sender());
+                }
+                Ok(Reply::Inbox { message_id: r.message_id.trim().to_string(), to: address()? })
+            }
+            (Source::NaviMail, Channel::Mail, Some(Draft::Mail { .. })) => {
+                Ok(Reply::NewMail { subject: re_subject(&r.subject), to: address()? })
+            }
+            (Source::NaviChat, Channel::Chat, Some(Draft::Chat { .. })) => {
+                let oid = r.sender_oid.trim();
+                if oid.is_empty() || !oid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                    return Err(no_sender());
+                }
+                Ok(Reply::Chat { with: oid.to_string() })
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    fn scope(&self) -> &'static str {
+        match self {
+            Reply::Inbox { .. } | Reply::NewMail { .. } => APPROVALS_MAIL_SCOPE,
+            Reply::Chat { .. } => APPROVALS_CHAT_SCOPE,
+        }
+    }
+}
+
+/// `RE: <subject>`, unless it already starts with `RE:` (any case).
+fn re_subject(subject: &str) -> String {
+    let s = subject.trim();
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("re:")) {
+        s.to_string()
+    } else if s.is_empty() {
+        "RE:".to_string()
+    } else {
+        format!("RE: {s}")
+    }
+}
+
+fn recipient(address: &str) -> Value {
+    json!([{"emailAddress": {"address": address}}])
+}
+
+/// Sends `text` as the sponsor `oid`, with the approvals `token`.
+async fn send<S: LinkStore>(b: &Broker<S>, token: &Secret, oid: &str, reply: &Reply, text: &str) -> Result<(), Answer> {
+    let post = reqwest::Method::POST;
+    match reply {
+        Reply::Inbox { message_id, to } => {
+            let body = json!({"message": {"toRecipients": recipient(to)}, "comment": text});
+            let path = format!("/me/messages/{}/reply", seg(message_id));
+            graph(b, token, post, &path, Some(&body)).await?;
+        }
+        Reply::NewMail { subject, to } => {
+            let body = json!({
+                "message": {
+                    "subject": subject,
+                    "toRecipients": recipient(to),
+                    "body": {"contentType": "Text", "content": text},
+                },
+                "saveToSentItems": true,
+            });
+            graph(b, token, post, "/me/sendMail", Some(&body)).await?;
+        }
+        Reply::Chat { with } => {
+            let member = |id: &str| {
+                json!({
+                    "@odata.type": "#microsoft.graph.aadUserConversationMember",
+                    "roles": ["owner"],
+                    "user@odata.bind": format!("https://graph.microsoft.com/v1.0/users('{id}')"),
+                })
+            };
+            // A oneOnOne create gives back the chat the two already have, if they do.
+            let chat = json!({"chatType": "oneOnOne", "members": [member(oid), member(with)]});
+            let made = graph(b, token, post.clone(), "/chats", Some(&chat)).await?;
+            let Some(id) = made["id"].as_str().filter(|i| !i.is_empty()) else {
+                let msg = "Microsoft Graph didn't say which chat to reply in";
+                return Err(fail(StatusCode::BAD_GATEWAY, msg, "error-graph"));
+            };
+            let message = json!({"body": {"contentType": "text", "content": text}});
+            graph(b, token, post, &format!("/chats/{}/messages", seg(id)), Some(&message)).await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn approve<S: LinkStore>(
@@ -291,26 +449,25 @@ pub(crate) async fn approve<S: LinkStore>(
         Ok(c) => c,
         Err(r) => return *r,
     };
+    // The bearer `person` just verified as `who`'s own sign-in: the only assertion the send uses.
+    let click = Secret::new(crate::bearer(&headers).unwrap_or_default().to_string());
     // In its own task: a caller who hangs up after the send can't stop the card being recorded.
     let (b2, oid, id2) = (b.clone(), who.oid.clone(), id.clone());
-    let settled = tokio::spawn(async move { approve_inner(&b2, &oid, &id2, &body).await }).await;
+    let settled = tokio::spawn(async move { approve_inner(&b2, &oid, &id2, &body, &click).await }).await;
     finish(&who.oid, &id, "approved", settled.unwrap_or_else(|e| Err(task_failed(e))))
 }
 
-fn task_failed(e: tokio::task::JoinError) -> (String, Answer) {
-    log::error!("ember cards: the task failed: {e}");
-    ("-".to_string(), fail(StatusCode::BAD_GATEWAY, "the broker failed: try again", "error-task"))
-}
-
-async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, body: &[u8]) -> Settled {
-    let none = |a: Answer| ("-".to_string(), a);
+async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, body: &[u8], click: &Secret) -> Settled {
+    let none = |a: Answer| (Tag::none(), a);
     let (seen, text) = approve_body(body).map_err(none)?;
     let t = target(b, oid, id).await.map_err(none)?;
-    let name = t.ember.name.clone();
-    let at = |a: Answer| (name.clone(), a);
     let lock = b.ember_locks.get(&t.request.lock_key());
     let _held = lock.lock().await;
-    let mut card = open_now(b, id).await.map_err(at)?;
+    let card = open_now(b, id).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
+    // Read again under the lock: the sponsor's copy of the mail may have taken the request over.
+    let request = request_of(b, &card).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
+    let tag = Tag::of(&t.ember, &request);
+    let at = |a: Answer| (tag.clone(), a);
     if card.draft.is_none() {
         return Err(at(fail(StatusCode::CONFLICT, NOTHING_TO_SEND, "deny-no-draft")));
     }
@@ -322,30 +479,32 @@ async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, bo
     if seen != draft_hash(&card) {
         return Err(at(fail(StatusCode::CONFLICT, DRAFT_CHANGED, "deny-draft-changed")));
     }
-    match (t.request.channel, card.draft.clone()) {
-        (_, None) => unreachable!("checked above"),
-        (Channel::Mail, Some(Draft::Mail { .. })) => {
-            // The sponsor's own link first: unlinked, nothing is touched. The send itself is R4's
-            // (from the sponsor's mailbox); until then nothing is sent and the card stays Open.
-            approvals_token_for(b, oid).await.map_err(|d| at(denied(d)))?;
-            return Err(at(fail(StatusCode::NOT_IMPLEMENTED, MAIL_REWORKED, "deny-mail-reworked")));
+    let reply = Reply::of(&request, &card).map_err(at)?;
+    let text = text.or_else(|| draft_text(&card).map(String::from)).unwrap_or_default();
+    // The click's token, exchanged for this send only: nothing has changed if it's refused.
+    let token = b.approvals_token_from(oid, click, reply.scope()).await.map_err(|e| at(token_refused(e)))?;
+    let mut sending = card.clone();
+    sending.draft = match &card.draft {
+        Some(Draft::Mail { .. }) => Some(Draft::Mail { text: text.clone() }),
+        _ => Some(Draft::Chat { text: text.clone() }),
+    };
+    sending.state = CardState::Sending;
+    b.put_card(&sending).await.map_err(|e| {
+        log::error!("ember cards: saving card {} as sending failed: {e:#}", card.id);
+        let msg = "the broker couldn't record the approval, so nothing was sent: try again";
+        at(fail(StatusCode::BAD_GATEWAY, msg, "error-store"))
+    })?;
+    if let Err(a) = send(b, &token, oid, &reply, &text).await {
+        // Not sent: Open again, as the sponsor last saw it. (If that can't be saved, it stays
+        // Sending: they're told to check their Sent Items, never sent it twice.)
+        if let Err(e) = b.put_card(&card).await {
+            log::error!("ember cards: putting card {} back to open failed: {e:#}", card.id);
         }
-        (Channel::Chat, Some(Draft::Chat { text: drafted })) => {
-            let text = text.unwrap_or(drafted);
-            let token = ember_token(b, &t.ember).await.map_err(at)?;
-            let message = json!({"body": {"contentType": "text", "content": text}});
-            let path = format!("/chats/{}/messages", seg(&t.request.thread));
-            graph(b, &token, reqwest::Method::POST, &path, &[], Some(&message)).await.map_err(at)?;
-            card.draft = Some(Draft::Chat { text });
-        }
-        _ => {
-            let msg = "the card's draft doesn't match its request";
-            return Err(at(fail(StatusCode::BAD_GATEWAY, msg, "error-draft")));
-        }
+        return Err(at(a));
     }
-    card.state = CardState::Approved;
-    save(b, &card, "the reply was sent").await.map_err(at)?;
-    Ok((name, view(&card, Some(t.request.channel))))
+    sending.state = CardState::Approved;
+    save(b, &sending, "the reply was sent").await.map_err(at)?;
+    Ok((tag, view(&sending, Some(request.channel))))
 }
 
 pub(crate) async fn decline<S: LinkStore>(
@@ -363,9 +522,9 @@ pub(crate) async fn decline<S: LinkStore>(
 }
 
 async fn decline_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Settled {
-    let t = target(b, oid, id).await.map_err(|a| ("-".to_string(), a))?;
-    let name = t.ember.name.clone();
-    let at = |a: Answer| (name.clone(), a);
+    let t = target(b, oid, id).await.map_err(|a| (Tag::none(), a))?;
+    let tag = Tag::of(&t.ember, &t.request);
+    let at = |a: Answer| (tag.clone(), a);
     let lock = b.ember_locks.get(&t.request.lock_key());
     let _held = lock.lock().await;
     let mut card = open_now(b, id).await.map_err(at)?;
@@ -376,5 +535,36 @@ async fn decline_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Sett
     }
     card.state = CardState::Declined;
     save(b, &card, "the hold was removed").await.map_err(at)?;
-    Ok((name, view(&card, Some(t.request.channel))))
+    Ok((tag, view(&card, Some(t.request.channel))))
+}
+
+pub(crate) async fn dismiss<S: LinkStore>(
+    State(b): State<Arc<Broker<S>>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let who = match crate::link::person(&b, &headers).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let (b2, oid, id2) = (b.clone(), who.oid.clone(), id.clone());
+    let settled = tokio::spawn(async move { dismiss_inner(&b2, &oid, &id2).await }).await;
+    finish(&who.oid, &id, "dismissed", settled.unwrap_or_else(|e| Err(task_failed(e))))
+}
+
+/// A Sending card becomes Dismissed; nothing in Graph changes (the hold stays).
+async fn dismiss_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Settled {
+    let t = target(b, oid, id).await.map_err(|a| (Tag::none(), a))?;
+    let tag = Tag::of(&t.ember, &t.request);
+    let at = |a: Answer| (tag.clone(), a);
+    let lock = b.ember_locks.get(&t.request.lock_key());
+    let _held = lock.lock().await;
+    let mut card = card_now(b, id).await.map_err(at)?;
+    if card.state != CardState::Sending {
+        let msg = "only a card whose reply may have been sent can be dismissed";
+        return Err(at(fail(StatusCode::CONFLICT, msg, "deny-not-sending")));
+    }
+    card.state = CardState::Dismissed;
+    save(b, &card, "dismissed").await.map_err(at)?;
+    Ok((tag, view(&card, Some(t.request.channel))))
 }

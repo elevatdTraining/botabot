@@ -704,7 +704,10 @@ async fn another_copy<S: LinkStore>(
             b.put_thread_session(&ember.name, &moved.thread, &moved.session).await.map_err(store_failed)?;
         }
         for mut card in b.cards().await.map_err(store_failed)? {
-            if card.ember == ember.name && card.request_id == moved.id && card.state == CardState::Open {
+            if card.ember == ember.name
+                && card.request_id == moved.id
+                && matches!(card.state, CardState::Open | CardState::Sending)
+            {
                 card.thread = moved.thread.clone();
                 b.put_card(&card).await.map_err(store_failed)?;
             }

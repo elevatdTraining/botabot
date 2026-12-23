@@ -181,24 +181,6 @@ async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, owner: &Owner, purpose: Pur
     .unwrap_or_else(|e| Err(Denied::Down(format!("token task failed: {e}"))))
 }
 
-/// "Botabot approvals"' token for `oid` ([`Broker::approvals_token`]), from `oid`'s own link,
-/// as [`token_for`] gets an agent's: in its own task, so a refresh already sent still saves.
-pub(crate) async fn approvals_token_for<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str) -> Result<Secret, Denied> {
-    let (b, oid) = (b.clone(), oid.to_string());
-    tokio::spawn(async move {
-        let person = person_token(&b, &oid).await?;
-        b.approvals_token(&person).await.map_err(|e| match e {
-            TokenError::NotSetUp(_) => Denied::NotSetUp,
-            TokenError::Grant(code) | TokenError::Consent(code) => Denied::AgentRefused(code),
-            TokenError::Refused(code) => Denied::Down(format!("Entra refused the approvals token: {code}")),
-            TokenError::Unreachable(m) if m.starts_with("credential: ") => Denied::Down(m),
-            TokenError::Unreachable(m) => Denied::Down(format!("Entra: {m}")),
-        })
-    })
-    .await
-    .unwrap_or_else(|e| Err(Denied::Down(format!("token task failed: {e}"))))
-}
-
 /// The person's current token for the blueprint, from their own link only. The token Entra
 /// returns must name `oid`, and the oid it names travels with it ([`PersonToken`]), so one
 /// person's token never reaches another's session.
