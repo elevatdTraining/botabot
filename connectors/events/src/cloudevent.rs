@@ -96,19 +96,27 @@ impl CloudEvent {
     }
 }
 
+/// The longest delivery part of an id (`<kind>:<delivery>`): room for `<ember>:<Graph id>`.
+pub(crate) const MAX_DELIVERY: usize = 192;
+
+/// A kind: a lowercase letter, then lowercase letters and digits (`m365`).
+fn valid_kind(kind: &str) -> bool {
+    kind.starts_with(|c: char| c.is_ascii_lowercase())
+        && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 fn valid_id(id: &str) -> bool {
     let Some((kind, delivery)) = id.split_once(':') else { return false };
-    !kind.is_empty()
-        && kind.bytes().all(|b| b.is_ascii_lowercase())
-        && (1..=128).contains(&delivery.len())
-        && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    valid_kind(kind)
+        && (1..=MAX_DELIVERY).contains(&delivery.len())
+        && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'='))
 }
 
 fn valid_type(t: &str) -> bool {
     let Some(rest) = t.strip_prefix("dev.botabot.") else { return false };
     let parts: Vec<&str> = rest.split('.').collect();
     parts.len() == 3
-        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && valid_kind(parts[0])
         && parts[1..].iter().all(|p| p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
         && parts.iter().all(|p| !p.is_empty())
 }
@@ -192,6 +200,9 @@ mod tests {
     fn valid_sample_passes() {
         sample().validate().unwrap();
         with_title(&"x".repeat(200)).validate().unwrap();
+        // Microsoft 365's: a kind with a digit, `<ember>:<Graph id>` with `=` padding.
+        with_id("m365:navi:AAMk-x_y=").validate().unwrap();
+        with_type("dev.botabot.m365.mail.received").validate().unwrap();
     }
 
     #[test]
@@ -199,6 +210,10 @@ mod tests {
         for bad in [
             with_id(""),
             with_id("noprefix"),
+            with_id("1x:a"),
+            with_id("m365:a/b"),
+            with_id(&format!("m365:{}", "x".repeat(193))),
+            with_type("dev.botabot.9x.mail.received"),
             with_type("linear.issue.created"),
             with_untrusted(false),
             with_title(&"x".repeat(201)),

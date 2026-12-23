@@ -3,6 +3,7 @@
 mod cloudevent;
 mod github;
 mod linear;
+pub mod m365;
 mod source;
 mod title;
 
