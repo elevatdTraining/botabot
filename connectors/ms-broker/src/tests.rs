@@ -3491,7 +3491,8 @@ async fn draft_reply_writes_no_mailbox() {
 
 #[tokio::test]
 async fn read_request_reads_from_its_source() {
-    let sam = format!("/v1.0/users/{SPONSOR_UPN}");
+    // Sam's mailbox is shared only as its Inbox folder: everything there is read under it.
+    let sam = format!("/v1.0/users/{SPONSOR_UPN}/mailFolders/inbox");
     for (source, mailbox) in [(Source::NaviMail, "/v1.0/me".to_string()), (Source::SponsorInbox, sam)] {
         let n = navi_lab().await;
         let mut r = jamies_request("session-navi", Channel::Mail);
@@ -3512,6 +3513,30 @@ async fn read_request_reads_from_its_source() {
         assert!(n.navi_tokens().contains(&list[0].bearer));
         assert_eq!(n.graph.calls().len(), 2, "{source:?}: {:?}", n.graph.calls());
     }
+}
+
+/// The thread's history is best-effort: Graph refusing the list (403) still gives the body.
+#[tokio::test]
+async fn sponsor_history_is_best_effort() {
+    let n = navi_lab().await;
+    let mut r = jamies_request("session-navi", Channel::Mail);
+    r.source = Source::SponsorInbox;
+    n.lab.broker.put_request(&r).await.unwrap();
+    let inbox = format!("/v1.0/users/{SPONSOR_UPN}/mailFolders/inbox/messages");
+    let body = json!({"body": {"contentType": "text", "content": "Lunch Thursday?"}});
+    n.graph.answer("GET", &format!("{inbox}/msg-1"), 200, body);
+    n.graph.answer("GET", &inbox, 403, json!({"error": {"code": "ErrorAccessDenied", "message": "Access is denied."}}));
+    let v = n.tool("navi", "navi_read_request", json!({})).await.unwrap();
+    assert_eq!(v["body"], "Lunch Thursday?");
+    assert_eq!(n.graph_calls("GET", &inbox).len(), 1, "{:?}", n.graph.calls());
+    // Nothing read outside the Inbox folder.
+    let outside: Vec<_> = n
+        .graph
+        .calls()
+        .into_iter()
+        .filter(|c| c.path.starts_with(&format!("/v1.0/users/{SPONSOR_UPN}/")) && !c.path.starts_with(&inbox))
+        .collect();
+    assert!(outside.is_empty(), "{outside:?}");
 }
 
 #[tokio::test]
@@ -3729,7 +3754,12 @@ impl SourceLab {
     fn sponsor_auth_as(&self, id: &str, auth_as: &str) {
         let headers = json!({"internetMessageHeaders": [
             {"name": "X-MS-Exchange-Organization-AuthAs", "value": auth_as}]});
-        self.n.graph.answer("GET", &format!("/v1.0/users/sam@insightfullens.com/messages/{id}"), 200, headers);
+        self.n.graph.answer(
+            "GET",
+            &format!("/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/{id}"),
+            200,
+            headers,
+        );
     }
 
     fn sponsor_page(&self, msgs: Vec<Value>, token: &str) -> Value {
@@ -4272,7 +4302,7 @@ async fn sponsor_inbox_delta_is_polled() {
         "{}",
         calls[0].query
     );
-    let asked = l.n.graph_calls("GET", "/v1.0/users/sam@insightfullens.com/messages/s-1");
+    let asked = l.n.graph_calls("GET", "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/s-1");
     assert!(asked[0].query.contains("$select=internetMessageHeaders"), "{}", asked[0].query);
     assert!(l.n.graph_calls("GET", "/v1.0/me/messages/s-1").is_empty());
     // Its own place, apart from Navi's.
@@ -4299,6 +4329,32 @@ async fn sponsor_inbox_delta_is_polled() {
     assert!(navi["mail_delta"].as_str().unwrap().ends_with("navi-1"), "Navi's place is its own: {navi}");
 }
 
+/// A 403 on one message's AuthAs check skips that message (logged by id), and the source goes on:
+/// the next one is posted and the delta link is kept.
+#[tokio::test]
+async fn sponsor_auth_check_403_skips_the_message() {
+    testutil::log_lines();
+    let l = source_lab().await;
+    let denied = "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/s-1";
+    l.n.graph.answer(
+        "GET",
+        denied,
+        403,
+        json!({"error": {"code": "ErrorAccessDenied", "message": "Access is denied."}}),
+    );
+    l.sponsor_auth_as("s-2", "Internal");
+    let page =
+        l.sponsor_page(vec![mail_from(JAMIE_UPN, "s-1", "conv-1"), mail_from(JAMIE_UPN, "s-2", "conv-2")], "sam-1");
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, page);
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "t1"));
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:s-2"]);
+    let sam = l.n.lab.broker.store().get_record("source", "navi:sponsor_inbox").await.unwrap().unwrap();
+    assert!(sam["mail_delta"].as_str().unwrap().ends_with("sam-1"), "the source moved on: {sam}");
+    let lines = testutil::log_lines();
+    assert!(lines.iter().any(|l| l.contains("m365:navi:s-1") && l.contains("403")), "{lines:?}");
+}
+
 #[tokio::test]
 async fn sponsor_inbox_drops_outside_mail() {
     testutil::log_lines();
@@ -4311,7 +4367,7 @@ async fn sponsor_inbox_drops_outside_mail() {
     l.sponsor_auth_as("s-spoof", "Anonymous");
     l.n.graph.answer(
         "GET",
-        "/v1.0/users/sam@insightfullens.com/messages/s-forged",
+        "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/s-forged",
         200,
         json!({"internetMessageHeaders": [
             {"name": "X-MS-Exchange-Organization-AuthAs", "value": "Internal"},
@@ -4319,7 +4375,7 @@ async fn sponsor_inbox_drops_outside_mail() {
     );
     l.n.graph.answer(
         "GET",
-        "/v1.0/users/sam@insightfullens.com/messages/s-bare",
+        "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/s-bare",
         200,
         json!({"internetMessageHeaders": [{"name": "Received", "value": "from x"}]}),
     );
@@ -4544,7 +4600,7 @@ async fn sponsor_inbox_event_has_no_subject() {
 #[tokio::test]
 async fn sponsor_inbox_request_has_the_real_subject() {
     let l = source_lab().await;
-    const SAM_MSG: &str = "/v1.0/users/sam@insightfullens.com/messages/s-1";
+    const SAM_MSG: &str = "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/s-1";
     let e = events::m365::sponsor_mail_event("navi", &mail_from(JAMIE_UPN, "s-1", "conv-s"), "Sam");
     assert!(!serde_json::to_string(&e).unwrap().contains("Lunch"), "the event has no subject");
     // Graph can't say: the wake fails (the event broker tries again), and stores no placeholder.

@@ -589,17 +589,28 @@ impl<S: LinkStore> Call<'_, S> {
         let get = reqwest::Method::GET;
         let (body, mut history) = match r.channel {
             Channel::Mail => {
-                // The mailbox it was found in: the ember's own, or the sponsor's shared Inbox.
-                let mailbox = match r.source {
-                    Source::SponsorInbox => format!("/users/{}", seg(self.sponsor())),
-                    Source::NaviMail | Source::NaviChat => "/me".to_string(),
+                // The mailbox it was found in: the ember's own, or the sponsor's shared Inbox
+                // folder (their mailbox is shared only as that folder: a whole-mailbox path is
+                // refused).
+                let messages = match r.source {
+                    Source::SponsorInbox => {
+                        format!("/users/{}/{}", seg(self.sponsor()), crate::ember_source::SPONSOR_INBOX_MESSAGES)
+                    }
+                    Source::NaviMail | Source::NaviChat => "/me/messages".to_string(),
                 };
-                let path = format!("{mailbox}/messages/{}", seg(&r.message_id));
+                let path = format!("{messages}/{}", seg(&r.message_id));
                 let m = self.graph(&token, get.clone(), &path, &[("$select", "body")], None).await?;
                 let filter = format!("conversationId eq '{}'", odata_quoted(&r.thread));
                 let select = "from,receivedDateTime,bodyPreview";
                 let q = [("$filter", filter.as_str()), ("$select", select), ("$top", HISTORY)];
-                let list = self.graph(&token, get, &format!("{mailbox}/messages"), &q, None).await?;
+                // Best-effort: the body alone still answers.
+                let list = match self.graph(&token, get, &messages, &q, None).await {
+                    Ok(list) => list,
+                    Err(f) => {
+                        log::warn!("ember tools: request={} the thread's history couldn't be read ({})", r.id, f.1);
+                        Value::Null
+                    }
+                };
                 let history: Vec<(String, Value)> = list["value"]
                     .as_array()
                     .map(Vec::as_slice)

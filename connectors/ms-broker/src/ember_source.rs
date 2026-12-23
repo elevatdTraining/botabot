@@ -67,6 +67,9 @@ pub const POLL_EVERY: Duration = Duration::from_secs(60);
 /// The kagent namespace of the embers' Agents (`kagent/<ember>`).
 pub const EMBER_NAMESPACE: &str = "kagent";
 const MAIL_DELTA: &str = "mailFolders/inbox/messages/delta";
+/// The sponsor's Inbox folder's messages, under `users/<sponsor>`: the only part of their mailbox
+/// shared with the ember.
+pub(crate) const SPONSOR_INBOX_MESSAGES: &str = "mailFolders/inbox/messages";
 /// The sponsor's Inbox's `source` record: `<ember>:` and this.
 const SPONSOR_INBOX: &str = "sponsor_inbox";
 /// Asked of every mail delta page: a large Inbox's first sync catches up in fewer pages.
@@ -134,18 +137,29 @@ struct Mailbox {
     place: String,
     /// Its root under the Graph base: `me`, or `users/<sponsor>`.
     root: String,
+    /// Where its messages are read one by one: `me/messages`, or the sponsor's
+    /// `users/<sponsor>/mailFolders/inbox/messages` (their mailbox is shared only as its Inbox
+    /// folder: a whole-mailbox path is refused, 403).
+    messages: String,
 }
 
 impl Mailbox {
     fn own(ember: &Ember) -> Mailbox {
-        Mailbox { source: Source::NaviMail, place: ember.name.clone(), root: "me".into() }
+        Mailbox {
+            source: Source::NaviMail,
+            place: ember.name.clone(),
+            root: "me".into(),
+            messages: "me/messages".into(),
+        }
     }
 
     fn sponsor_inbox(ember: &Ember) -> Mailbox {
+        let root = format!("users/{}", seg(ember.sponsor.trim()));
         Mailbox {
             source: Source::SponsorInbox,
             place: format!("{}:{SPONSOR_INBOX}", ember.name),
-            root: format!("users/{}", seg(ember.sponsor.trim())),
+            messages: format!("{root}/{SPONSOR_INBOX_MESSAGES}"),
+            root,
         }
     }
 }
@@ -296,19 +310,31 @@ async fn poll_sponsor_inbox<S: LinkStore>(broker: &Broker<S>, ember: &Ember, tok
     poll_mail(broker, ember, token, &inbox, &mut place, since).await
 }
 
+/// What Exchange's stamp says about a mail.
+#[derive(Debug, PartialEq, Eq)]
+enum Auth {
+    /// Authenticated as from inside the organisation.
+    Internal,
+    /// Not (or the message is gone).
+    Not,
+    /// Graph refused to show its headers (403): this one is skipped, the others go on.
+    Denied,
+}
+
 /// Whether Exchange authenticated the mail as from inside the organisation
 /// (`X-MS-Exchange-Organization-AuthAs`: at least one, and every one `Internal`): a spoofed tenant
-/// `From` from outside isn't. `Ok(false)` when the message is gone.
+/// `From` from outside isn't. [`Auth::Not`] when the message is gone, [`Auth::Denied`] on a 403.
 async fn authenticated_internal<S: LinkStore>(
     broker: &Broker<S>,
     token: &Secret,
     mailbox: &Mailbox,
     id: &str,
-) -> anyhow::Result<bool> {
-    let url = format!("{}{}/messages/{}", graph_base(broker), mailbox.root, seg(id));
+) -> anyhow::Result<Auth> {
+    let url = format!("{}{}/{}", graph_base(broker), mailbox.messages, seg(id));
     let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")], None).await {
         Ok(m) => m,
-        Err(e) if graph_status(&e) == Some(404) => return Ok(false),
+        Err(e) if graph_status(&e) == Some(404) => return Ok(Auth::Not),
+        Err(e) if graph_status(&e) == Some(403) => return Ok(Auth::Denied),
         Err(e) => return Err(e),
     };
     // Every AuthAs header, not any: a sender can add their own `Internal` line beside Exchange's
@@ -323,7 +349,8 @@ async fn authenticated_internal<S: LinkStore>(
         })
         .map(|h| h["value"].as_str().unwrap_or("").trim())
         .collect();
-    Ok(!stamps.is_empty() && stamps.iter().all(|v| v.eq_ignore_ascii_case("Internal")))
+    let internal = !stamps.is_empty() && stamps.iter().all(|v| v.eq_ignore_ascii_case("Internal"));
+    Ok(if internal { Auth::Internal } else { Auth::Not })
 }
 
 async fn poll_mail<S: LinkStore>(
@@ -387,9 +414,20 @@ async fn poll_mail<S: LinkStore>(
                 log::warn!("ember source: ember={} skipped a mail with no usable thread or time", ember.name);
                 continue;
             }
-            if !authenticated_internal(broker, token, mailbox, id).await? {
-                log::warn!("ember source: ember={} event={} decision=untrusted-auth", ember.name, e.id);
-                continue;
+            match authenticated_internal(broker, token, mailbox, id).await? {
+                Auth::Internal => {}
+                Auth::Not => {
+                    log::warn!("ember source: ember={} event={} decision=untrusted-auth", ember.name, e.id);
+                    continue;
+                }
+                Auth::Denied => {
+                    log::warn!(
+                        "ember source: ember={} event={} decision=skip-auth-denied: Graph refused its headers (403)",
+                        ember.name,
+                        e.id
+                    );
+                    continue;
+                }
             }
             post_event(broker, &e).await?;
             posted += 1;
@@ -672,7 +710,7 @@ async fn sponsor_subject<S: LinkStore>(b: &Broker<S>, ember: &Ember, id: &str) -
         log::warn!("ember wake: ember={} Graph token refused: {err:?}", ember.name);
         WakeError(StatusCode::BAD_GATEWAY, "the ember couldn't sign in".into(), "error-token")
     })?;
-    let url = format!("{}{}/messages/{}", graph_base(b), Mailbox::sponsor_inbox(ember).root, seg(id));
+    let url = format!("{}{}/{}", graph_base(b), Mailbox::sponsor_inbox(ember).messages, seg(id));
     let m = graph_get(b, &token, &url, &[("$select", "subject")], None).await.map_err(|err| {
         log::warn!("ember wake: ember={} the mail's subject couldn't be read: {err:#}", ember.name);
         WakeError(StatusCode::BAD_GATEWAY, "Graph gave no subject".into(), "error-graph")
