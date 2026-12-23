@@ -19,9 +19,10 @@
 //!   succeeded answers `{"text"}`; a failed taint is 502 with no text. Someone else's block, or an
 //!   unknown one, is 404.
 //!
-//! Blocks are ember-style records ([`crate::ember_store`]: ConfigMaps named by a hash, labelled
-//! `botabot.dev/ember-rec`): kind `shown` by block id (the block, text included), and
-//! `shown-session` by session id (`{"ids": [...]}`, oldest first). The text is never logged:
+//! Blocks are ember-style records ([`crate::ember_store`]: named by a hash, labelled
+//! `botabot.dev/ember-rec`): kind `shown` by block id (the block, text included; a Secret), and
+//! `shown-session` by session id (`{"ids": [...]}`, oldest first; a ConfigMap). The hourly sweep
+//! drops a block after 30 days or once its session is gone ([`sweep_shown`]). The text is never logged:
 //! audit lines name the session, person, agent, block id and length.
 
 use std::sync::Arc;
@@ -129,6 +130,63 @@ impl<S: LinkStore> Broker<S> {
         }
         Ok(())
     }
+}
+
+/// The shown blocks' part of the retention sweep ([`crate::ember_store::sweep_at`]): drops each
+/// block older than [`crate::ember_store::RETENTION`] at `now`, or whose asking session is gone
+/// (its `caller` agent's kagent session list doesn't have it; a block with no caller, or whose
+/// agent's list can't be had or is empty, goes by age alone), and keeps each session's index in
+/// step (removed once empty). Returns how many blocks went. Never logs a block's text.
+pub(crate) async fn sweep_shown<S: LinkStore>(b: &Broker<S>, now: time::OffsetDateTime) -> anyhow::Result<usize> {
+    let blocks: Vec<Block> = b
+        .store()
+        .entries(SHOWN)
+        .await?
+        .into_iter()
+        .filter_map(|(id, v)| serde_json::from_value::<Block>(v).ok().filter(|blk| blk.id == id))
+        .collect();
+    let mut callers: Vec<String> = blocks.iter().filter_map(|blk| blk.caller.clone()).collect();
+    callers.sort();
+    callers.dedup();
+    let mut live: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+    for a in &callers {
+        let Some((ns, name)) = a.split_once('/') else { continue };
+        match b.identity.sessions_of(ns, name).await {
+            Ok(sessions) if !sessions.is_empty() => {
+                live.insert(a.clone(), sessions);
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("shown sweep: {a}'s sessions couldn't be listed, by age only: {e}"),
+        }
+    }
+    let mut gone: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for blk in &blocks {
+        let old = time::OffsetDateTime::parse(&blk.created, &time::format_description::well_known::Rfc3339)
+            .map(|t| now - t > crate::ember_store::RETENTION)
+            .unwrap_or(false);
+        let ended = blk.caller.as_ref().and_then(|a| live.get(a)).is_some_and(|l| !l.contains(&blk.session));
+        if old || ended {
+            gone.entry(blk.session.clone()).or_default().push(blk.id.clone());
+        }
+    }
+    let mut removed = 0;
+    for (session, ids) in gone {
+        let lock = b.ember_locks.get(&format!("shown:{session}"));
+        let _held = lock.lock().await;
+        let mut index = b.shown_ids(&session).await?;
+        index.retain(|i| !ids.contains(i));
+        if index.is_empty() {
+            b.store().delete_record(SHOWN_SESSION, &session).await?;
+        } else {
+            b.store().put_record(SHOWN_SESSION, &session, &json!({ "ids": index })).await?;
+        }
+        for id in ids {
+            b.store().delete_record(SHOWN, &id).await?;
+            log::info!("audit shown={id} decision=shown-swept");
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// `POST /shown` (`:8083`, delegate-mcp): keeps a block, answers `{"id"}`.

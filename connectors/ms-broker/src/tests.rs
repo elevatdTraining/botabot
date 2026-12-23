@@ -2954,6 +2954,9 @@ impl LinkStore for HungCounts {
     async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
         self.0.records(kind).await
     }
+    async fn entries(&self, kind: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        self.0.entries(kind).await
+    }
     async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
         self.0.delete_record(kind, id).await
     }
@@ -3638,15 +3641,188 @@ async fn cards_survive_a_restart() {
     // Settled cards aren't pending.
     second.put_card(&Card { state: CardState::Approved, ..card }).await.unwrap();
     assert!(second.pending_cards(SPONSOR_OID).await.unwrap().is_empty());
-    // ConfigMaps, `ember-rec-<hash>`, labelled by kind; nothing token-like, no Secret.
+    // `ember-rec-<hash>`, labelled by kind: the request and card (mail text) as Secrets, the
+    // session's index as a ConfigMap; nothing token-like.
     let objects = objects.lock().unwrap();
     let names: Vec<&String> = objects.keys().collect();
-    assert!(names.iter().all(|n| n.starts_with("configmaps/ember-rec-")), "{names:?}");
-    let kinds: HashSet<&str> =
-        objects.values().map(|o| o["metadata"]["labels"]["botabot.dev/ember-rec"].as_str().unwrap()).collect();
-    assert!(kinds.contains("request") && kinds.contains("card"), "{kinds:?}");
-    let all = objects.values().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(names.iter().all(|n| n.starts_with("configmaps/ember-rec-") || n.starts_with("ember-rec-")), "{names:?}");
+    let kinds = |secret: bool| -> HashSet<&str> {
+        objects
+            .iter()
+            .filter(|(n, _)| n.starts_with("configmaps/") != secret)
+            .map(|(_, o)| o["metadata"]["labels"]["botabot.dev/ember-rec"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(kinds(true), HashSet::from(["request", "card"]));
+    assert_eq!(kinds(false), HashSet::from(["session"]));
+    // (A Secret's data is base64 JSON, which starts `eyJ` too: decoded, nothing token-like.)
+    let decoded = |o: &Value| -> String {
+        let data = o["data"].as_object().unwrap();
+        data.values()
+            .map(|v| {
+                let v = v.as_str().unwrap();
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, v)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let all = objects.values().map(decoded).collect::<Vec<_>>().join("\n");
     assert!(!all.contains("kube-sa") && !all.contains("eyJ"), "{all}");
+}
+
+/// Records that can hold mail text (shown blocks, cards, requests, messages) are Secrets, not
+/// ConfigMaps (which the built-in `view` role reads); the rest stay ConfigMaps. Both round-trip.
+#[tokio::test]
+async fn records_with_mail_text_are_secrets() {
+    let (api, objects, _) = crate::store::tests::fake_api().await;
+    let token_file = std::env::temp_dir().join(format!("ms-broker-recs-{}", std::process::id()));
+    std::fs::write(&token_file, "kube-sa").unwrap();
+    let s = crate::KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap();
+    let text = json!({"id": "x-1", "text": "Lunch Thursday? Dana"});
+    for kind in ["shown", "card", "request", "message", "woke", "source", "thread", "session"] {
+        s.put_record(kind, "x-1", &text).await.unwrap();
+        s.put_record(kind, "x-1", &text).await.unwrap(); // replaced, not added
+        assert_eq!(s.get_record(kind, "x-1").await.unwrap(), Some(text.clone()), "{kind}");
+        assert_eq!(s.records(kind).await.unwrap(), vec![text.clone()], "{kind}");
+        assert_eq!(s.entries(kind).await.unwrap(), vec![("x-1".to_string(), text.clone())], "{kind}");
+        let name = crate::store::ember_rec_name(kind, "x-1");
+        let secret = matches!(kind, "shown" | "card" | "request" | "message");
+        {
+            let objects = objects.lock().unwrap();
+            let (as_secret, as_cm) = (objects.get(&name), objects.get(&format!("configmaps/{name}")));
+            assert_eq!((as_secret.is_some(), as_cm.is_some()), (secret, !secret), "{kind}");
+            if let Some(o) = as_secret {
+                assert_eq!(o["type"], "Opaque");
+                assert!(!o.to_string().contains("Lunch Thursday"), "{kind}: the text isn't base64 in data");
+            }
+        }
+        s.delete_record(kind, "x-1").await.unwrap();
+        assert_eq!(s.get_record(kind, "x-1").await.unwrap(), None, "{kind}");
+        assert!(objects.lock().unwrap().is_empty(), "{kind}");
+    }
+    // The name's hash keeps kind and id apart.
+    assert_ne!(crate::store::ember_rec_name("card", "s-1"), crate::store::ember_rec_name("cards", "-1"));
+}
+
+/// RFC 3339 for `days` ago from `now`.
+fn days_ago(now: time::OffsetDateTime, days: i64) -> String {
+    (now - time::Duration::days(days)).format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// The sweep drops a shown block whose asking session is gone, or that is older than 30 days, and
+/// keeps its session's index in step.
+#[tokio::test]
+async fn sweep_drops_old_blocks() {
+    let lab = lab().await;
+    let b = &lab.broker;
+    let now = time::OffsetDateTime::now_utc();
+    let block = |id: &str, session: &str, caller: Option<&str>, days: i64| {
+        json!({"id": id, "session": session, "owner_oid": "oid-a", "agent": "kagent/mail", "caller": caller,
+               "text": "Two mails from Dana", "created": days_ago(now, days)})
+    };
+    let blocks = [
+        ("b-live", "session-assist", Some("kagent/assistant"), 1),
+        ("b-old", "session-assist", Some("kagent/assistant"), 31),
+        ("b-gone", "session-gone", Some("kagent/assistant"), 1),
+        ("b-nocaller", "session-elsewhere", None, 1),
+    ];
+    for (id, session, caller, days) in blocks {
+        b.store().put_record("shown", id, &block(id, session, caller, days)).await.unwrap();
+    }
+    b.store().put_record("shown-session", "session-assist", &json!({"ids": ["b-old", "b-live"]})).await.unwrap();
+    b.store().put_record("shown-session", "session-gone", &json!({"ids": ["b-gone"]})).await.unwrap();
+    b.store().put_record("shown-session", "session-elsewhere", &json!({"ids": ["b-nocaller"]})).await.unwrap();
+    let removed = crate::ember_store::sweep_at(b, now).await.unwrap();
+    assert_eq!(removed, 2);
+    let mut left: Vec<String> = b.store().entries("shown").await.unwrap().into_iter().map(|(id, _)| id).collect();
+    left.sort();
+    assert_eq!(left, ["b-live", "b-nocaller"]);
+    assert_eq!(
+        b.store().get_record("shown-session", "session-assist").await.unwrap(),
+        Some(json!({"ids": ["b-live"]}))
+    );
+    assert_eq!(b.store().get_record("shown-session", "session-gone").await.unwrap(), None);
+    // Again: nothing more.
+    assert_eq!(crate::ember_store::sweep_at(b, now).await.unwrap(), 0);
+}
+
+/// Open and Sending cards (and their requests) stay however old; settled cards, unreferenced
+/// requests, woke and message records go after 30 days. A record with no time is stamped now and
+/// kept.
+#[tokio::test]
+async fn sweep_keeps_open_cards() {
+    let n = navi_lab().await;
+    let b = &n.lab.broker;
+    let now = time::OffsetDateTime::now_utc();
+    let card = |id: &str, request: &str, state: CardState, days: i64| Card {
+        id: id.into(),
+        ember: "navi".into(),
+        sponsor_oid: SPONSOR_OID.into(),
+        request_id: request.into(),
+        summary: "Lunch".into(),
+        hold_event_id: None,
+        hold: None,
+        draft: Some(Draft::Mail { text: "Thursday works.".into() }),
+        state,
+        asked: true,
+        thread: format!("conv-{id}"),
+        created: Some(days_ago(now, days)),
+    };
+    let request = |id: &str, days: i64| crate::ember_store::Request {
+        id: id.into(),
+        received: days_ago(now, days),
+        ..jamies_request("session-navi", Channel::Mail)
+    };
+    for (c, r) in [
+        (card("c-open", "r-open", CardState::Open, 40), request("r-open", 40)),
+        (card("c-sending", "r-sending", CardState::Sending, 40), request("r-sending", 40)),
+        (card("c-approved-old", "r-approved-old", CardState::Approved, 40), request("r-approved-old", 40)),
+        (card("c-declined-new", "r-declined-new", CardState::Declined, 2), request("r-declined-new", 2)),
+    ] {
+        b.put_request(&r).await.unwrap();
+        b.put_card(&c).await.unwrap();
+    }
+    let mut undated = card("c-undated", "r-open", CardState::Dismissed, 0);
+    undated.created = None;
+    b.put_card(&undated).await.unwrap();
+    b.store().put_record("woke", "e-old", &json!({"session": "s", "at": days_ago(now, 31)})).await.unwrap();
+    b.store().put_record("woke", "e-new", &json!({"session": "s", "at": days_ago(now, 1)})).await.unwrap();
+    b.store().put_record("woke", "e-undated", &json!({"session": "s"})).await.unwrap();
+    b.store()
+        .put_record("message", "navi:<old@x>", &json!({"request": "r-approved-old", "at": days_ago(now, 31)}))
+        .await
+        .unwrap();
+    b.store()
+        .put_record("message", "navi:<new@x>", &json!({"request": "r-open", "at": days_ago(now, 1)}))
+        .await
+        .unwrap();
+
+    crate::ember_store::sweep_at(b, now).await.unwrap();
+    let ids = |kind: &'static str| async move {
+        let mut v: Vec<String> = b.store().entries(kind).await.unwrap().into_iter().map(|(id, _)| id).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids("card").await, ["c-declined-new", "c-open", "c-sending", "c-undated"]);
+    assert_eq!(ids("request").await, ["r-declined-new", "r-open", "r-sending"]);
+    assert_eq!(ids("woke").await, ["e-new", "e-undated"]);
+    assert_eq!(ids("message").await, ["navi:<new@x>"]);
+    // The undated ones now carry when the sweep first saw them.
+    let woke = b.store().get_record("woke", "e-undated").await.unwrap().unwrap();
+    assert!(woke["at"].is_string(), "{woke}");
+    assert_eq!(woke["session"], "s");
+    let c = b.store().get_record("card", "c-undated").await.unwrap().unwrap();
+    assert!(c["at"].is_string(), "{c}");
+    assert!(b.card("c-undated").await.unwrap().is_some(), "still reads as a card");
+    // 31 days on, the undated settled card and woke go too; the Open card stays.
+    let later = now + time::Duration::days(31);
+    crate::ember_store::sweep_at(b, later).await.unwrap();
+    assert_eq!(ids("card").await, ["c-open", "c-sending"]);
+    assert_eq!(ids("woke").await, Vec::<String>::new());
+    assert_eq!(ids("request").await, ["r-open", "r-sending"]);
 }
 
 #[tokio::test]
@@ -5637,6 +5813,9 @@ impl LinkStore for FailTaint {
     }
     async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
         self.0.records(kind).await
+    }
+    async fn entries(&self, kind: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        self.0.entries(kind).await
     }
     async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
         self.0.delete_record(kind, id).await

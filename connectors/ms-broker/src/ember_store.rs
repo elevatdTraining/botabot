@@ -1,8 +1,8 @@
 //! The embers' records: the requests that wake them, the cards they leave for their sponsor, and
 //! (Task 7) the delta tokens of their mail and chat sources.
 //!
-//! Each record is a ConfigMap in the broker's namespace, through the same store as the links
-//! ([`LinkStore::put_record`]): named `ember-rec-<first 20 hex of sha256(kind + id)>`, labelled
+//! Each record is a ConfigMap or Secret in the broker's namespace, through the same store as the
+//! links ([`LinkStore::put_record`]): named `ember-rec-<first 20 hex of sha256(kind/id)>`, labelled
 //! `botabot.dev/ember-rec: <kind>`, holding `kind`, `id` and the record as JSON. Nothing token-like
 //! goes in one: ids, addresses, a subject, a summary, a hold's times and a draft's text.
 //!
@@ -14,6 +14,11 @@
 //! (by `<ember>:<chat id>`: the last message seen, `{"message_id": <id>}`) and `message` (by
 //! `<ember>:<internetMessageId>`: the request that message made, `{"request": <id>}`, so its copy
 //! in the other mailbox makes no second one).
+//!
+//! The kinds that can hold mail text (`request`, `card`, `message`, and `shown`,
+//! [`crate::shown`]) are Secrets; the rest ConfigMaps ([`crate::store::SECRET_KINDS`]). The hourly
+//! [`sweep`] removes settled cards and unreferenced requests, `woke` and `message` records after
+//! [`RETENTION`] (30 days), and shown blocks then or once their session is gone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -259,7 +264,8 @@ impl<S: LinkStore> Broker<S> {
     }
 
     pub(crate) async fn put_message_request(&self, ember: &str, imid: &str, request: &str) -> anyhow::Result<()> {
-        self.store().put_record(MESSAGE, &format!("{ember}:{imid}"), &json!({ "request": request })).await
+        let at = format_rfc3339(time::OffsetDateTime::now_utc());
+        self.store().put_record(MESSAGE, &format!("{ember}:{imid}"), &json!({ "request": request, AT: at })).await
     }
 
     /// The kagent session working on `ember`'s `thread`, if one was made.
@@ -271,4 +277,93 @@ impl<S: LinkStore> Broker<S> {
     pub(crate) async fn put_thread_session(&self, ember: &str, thread: &str, session: &str) -> anyhow::Result<()> {
         self.store().put_record(THREAD, &format!("{ember}:{thread}"), &json!({ "session": session })).await
     }
+}
+
+// ---------------------------------------------------------------------------
+// Retention
+// ---------------------------------------------------------------------------
+
+/// How long a settled record, or a shown block, is kept.
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// When the sweep first saw a record that says no time of its own (RFC 3339).
+const AT: &str = "at";
+
+fn parse_rfc3339(t: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(t.trim(), &time::format_description::well_known::Rfc3339).ok()
+}
+
+pub(crate) fn format_rfc3339(t: time::OffsetDateTime) -> String {
+    t.replace_nanosecond(0).unwrap_or(t).format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
+}
+
+/// Whether `record` (of `kind`, id `id`) is older than [`RETENTION`] at `now`, by its first
+/// readable time among `fields` (then `at`). With none, it is stamped `at` = `now` and kept: it
+/// goes [`RETENTION`] after the sweep first saw it.
+async fn expired<S: LinkStore>(
+    b: &Broker<S>,
+    kind: &str,
+    id: &str,
+    record: &serde_json::Value,
+    fields: &[&str],
+    now: time::OffsetDateTime,
+) -> anyhow::Result<bool> {
+    let when = fields.iter().chain(&[AT]).find_map(|f| record[*f].as_str().and_then(parse_rfc3339));
+    match when {
+        Some(t) => Ok(now - t > RETENTION),
+        None => {
+            let mut stamped = record.clone();
+            if let Some(o) = stamped.as_object_mut() {
+                o.insert(AT.into(), json!(format_rfc3339(now)));
+                b.store().put_record(kind, id, &stamped).await?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// The retention sweep (hourly, beside [`crate::taint::sweep`]): mail text isn't kept for ever.
+pub async fn sweep<S: LinkStore>(b: &Broker<S>) -> anyhow::Result<usize> {
+    sweep_at(b, time::OffsetDateTime::now_utc()).await
+}
+
+/// [`sweep`] as of `now`. Removes shown blocks whose asking session is gone or that are older than
+/// [`RETENTION`] ([`crate::shown::sweep_shown`]); settled cards (approved, declined, dismissed)
+/// older than that; requests older than that that no Open or Sending card names; and `woke` and
+/// `message` records older than that. Open and Sending cards are never removed. Returns how many
+/// records went.
+pub async fn sweep_at<S: LinkStore>(b: &Broker<S>, now: time::OffsetDateTime) -> anyhow::Result<usize> {
+    let mut removed = crate::shown::sweep_shown(b, now).await?;
+    let mut keep_requests = std::collections::HashSet::new();
+    for (id, v) in b.store().entries(CARD).await? {
+        let Ok(card) = serde_json::from_value::<Card>(v.clone()) else { continue };
+        if matches!(card.state, CardState::Open | CardState::Sending) {
+            keep_requests.insert(card.request_id);
+            continue;
+        }
+        if expired(b, CARD, &id, &v, &["created"], now).await? {
+            b.store().delete_record(CARD, &id).await?;
+            log::info!("audit ember-rec=card id={} decision=swept", id.escape_default());
+            removed += 1;
+        }
+    }
+    for (id, v) in b.store().entries(REQUEST).await? {
+        if keep_requests.contains(&id) {
+            continue;
+        }
+        if expired(b, REQUEST, &id, &v, &["received"], now).await? {
+            b.store().delete_record(REQUEST, &id).await?;
+            log::info!("audit ember-rec=request id={} decision=swept", id.escape_default());
+            removed += 1;
+        }
+    }
+    for kind in [WOKE, MESSAGE] {
+        for (id, v) in b.store().entries(kind).await? {
+            if expired(b, kind, &id, &v, &[], now).await? {
+                b.store().delete_record(kind, &id).await?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }

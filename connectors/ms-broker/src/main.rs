@@ -80,7 +80,8 @@ async fn main() -> anyhow::Result<()> {
     let store = KubeStore::in_cluster(&env_or("STORE_NAMESPACE", ""))?;
     let broker = Broker::new(config, identity, entra, store)?;
 
-    // Taints of deleted sessions go (spec D1), checked hourly.
+    // Taints of deleted sessions go (spec D1), and old ember records and shown blocks
+    // (retention), checked hourly.
     {
         let broker = broker.clone();
         tokio::spawn(async move {
@@ -90,6 +91,11 @@ async fn main() -> anyhow::Result<()> {
                 match ms_broker::taint::sweep(&broker, ms_broker::taint::SWEEP_GRACE).await {
                     Ok(n) => log::info!("taint sweep: removed {n}"),
                     Err(e) => log::warn!("taint sweep skipped: {e:#}"),
+                }
+                // Mail text isn't kept for ever: shown blocks, settled cards and the like.
+                match ms_broker::ember_store::sweep(&broker).await {
+                    Ok(n) => log::info!("retention sweep: removed {n}"),
+                    Err(e) => log::warn!("retention sweep skipped: {e:#}"),
                 }
             }
         });

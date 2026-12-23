@@ -700,7 +700,14 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
         Err(err) => return Err(send_failed(&request.session, err)),
     }
     let session = request.session;
-    b.store().put_record(WOKE, &e.id, &json!({ "session": session })).await.map_err(store_failed)?;
+    b.store()
+        .put_record(
+            WOKE,
+            &e.id,
+            &json!({ "session": session, "at": crate::ember_store::format_rfc3339(time::OffsetDateTime::now_utc()) }),
+        )
+        .await
+        .map_err(store_failed)?;
     Ok((StatusCode::ACCEPTED, json!({"decision": "woke", "session": session})))
 }
 
@@ -756,7 +763,14 @@ async fn another_copy<S: LinkStore>(
         "copy-dropped"
     };
     log::info!("ember wake: ember={} event={} request={} decision={decision}", ember.name, e.id, r.id);
-    b.store().put_record(WOKE, &e.id, &json!({ "session": r.session })).await.map_err(store_failed)?;
+    b.store()
+        .put_record(
+            WOKE,
+            &e.id,
+            &json!({ "session": r.session, "at": crate::ember_store::format_rfc3339(time::OffsetDateTime::now_utc()) }),
+        )
+        .await
+        .map_err(store_failed)?;
     Ok((StatusCode::OK, json!({"decision": decision, "request": r.id})))
 }
 

@@ -27,8 +27,11 @@
 #
 # Embers (Navi; lab/embers, "Embers" in lab/cluster/README.md): the broker reads each ember's
 # registry ConfigMap (ember-<name>, rendered by lab/embers/ember.py into mail and events) from
-# EMBERS_DIR, and keeps the embers' records (requests, cards, threads, the source's marks, shown
-# blocks) as ConfigMaps ember-rec-* here. Every ember in EMBER_IDS needs its ConfigMap mounted
+# EMBERS_DIR, and keeps the embers' records here as ember-rec-*: those that can hold mail text
+# (requests, cards, messages, shown blocks) as Secrets, which the built-in `view` role can't read,
+# the rest (threads' and sessions' ids, woke marks, the source's marks) as ConfigMaps. An hourly
+# sweep removes settled ones and shown blocks after 30 days (a block sooner once its session is
+# gone). Every ember in EMBER_IDS needs its ConfigMap mounted
 # below, or the broker won't start; add a volume item per ember.
 # ms-broker's credential for Entra (the blueprint's and the link app's) is a SPIRE JWT-SVID,
 # spiffe://lab.anvilruntime.com/ns/mail/sa/ms-broker, audience api://AzureADTokenExchange: a
@@ -144,20 +147,23 @@ metadata:
   namespace: mail
 automountServiceAccountToken: true   # the broker keeps people's links as Secrets here
 ---
-# People's mail links are Secrets in this namespace, the embers' records are ConfigMaps here
-# (ember-rec-*, label botabot.dev/ember-rec), and this is all the broker may touch.
+# People's mail links are Secrets in this namespace, the embers' records are Secrets (mail text)
+# and ConfigMaps (ids and marks) here (ember-rec-*, label botabot.dev/ember-rec), and this is all
+# the broker may touch.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: ms-broker-links
   namespace: mail
 rules:
-  # list: the hourly sweep finds taint Secrets (label botabot.dev/taint) of deleted sessions.
+  # list: the hourly sweeps find taint Secrets (label botabot.dev/taint) of deleted sessions, and
+  # the embers' requests, cards, messages and shown blocks (label botabot.dev/ember-rec) to retire;
+  # delete: both.
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, create, update, delete]
-  # The embers' requests, cards, threads' sessions, woke marks, the source's delta link and chat
-  # marks, messages and shown blocks; list by label.
+  # The embers' threads' and sessions' ids, woke marks, the source's delta link and chat marks,
+  # and the shown blocks' per-session index; list by label.
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, list, create, update, delete]
