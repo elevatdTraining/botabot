@@ -160,8 +160,10 @@ scheduling assistant), described by one file, `lab/embers/navi.md`.
   filter, so it reaches the broker as sent.
 
 `python3 lab/cluster/egress.py --check` asserts the three ports' callers (read from the ingress
-policies in `lab/cluster/*.yaml`) and that the event broker reaches nothing else in the cluster but
-DNS. `python3 -m unittest discover -s lab/embers` checks the render and that the ember harness
+policies in `lab/cluster/*.yaml`; a policy there it can't read for certain, such as a named port
+or a matchExpressions selector, fails rather than being skipped) and that the event broker reaches
+nothing else in the cluster but DNS (`python3 -m unittest discover -s lab/cluster -p
+'test_egress.py'` tests that check). `python3 -m unittest discover -s lab/embers` checks the render and that the ember harness
 allows exactly the five tools (and the mail harness none of them).
 
 **The event broker loads the embers once, at start** (`EMBERS_DIR`): after adding, removing or

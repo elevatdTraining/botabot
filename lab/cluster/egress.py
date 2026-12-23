@@ -275,17 +275,29 @@ def egress_reach(docs, ns, app, to_ns, to_app, port):
     return False
 
 
-def ingress_callers(ns, app, port):
-    """Who the ingress NetworkPolicies in lab/cluster/*.yaml let reach ns/app on port: a set of
-    (namespace, pod labels as sorted items). Ingress rules add up, so every file is read; a rule
-    with no `from`, or a peer that isn't a named namespace plus a pod selector, is an error
-    (it would let anyone in)."""
+def _ingress_ports(rule, where):
+    """The TCP ports an ingress rule names, or None for every port. A named port (it could be any
+    number) fails, as does a range (`endPort`): the check can't tell what they let in."""
+    ports = _ports(rule)
+    if ports is not None:
+        assert all(isinstance(p, int) for p in ports), f"{where}: names a port by name {sorted(map(str, ports))}"
+        assert not any("endPort" in p for p in rule["ports"]), f"{where}: a port range"
+    return ports
+
+
+def ingress_callers(ns, app, port, files=None):
+    """Who the ingress NetworkPolicies in lab/cluster/*.yaml (or `files`) let reach ns/app on port:
+    a set of (namespace, pod labels as sorted items). Ingress rules add up, so every file is read;
+    a rule with no `from`, or a peer that isn't a named namespace plus a pod selector, is an error
+    (it would let anyone in). So is a policy in ns whose pod selector might select app without
+    naming it (matchExpressions, or matchLabels with no `app`), and a rule that names its port by
+    name or as a range: none of those can be told apart, so none is skipped."""
     try:
         import yaml  # PyYAML, only for this check (the manifests are YAML, egress.yaml is JSON)
     except ImportError:
         raise AssertionError("egress.py --check needs PyYAML for the ingress checks (python3 -m pip install pyyaml)")
     callers, selected = set(), False
-    for f in sorted(here.glob("*.yaml")):
+    for f in files if files is not None else sorted(here.glob("*.yaml")):
         if f.name == "egress.yaml":
             continue
         for d in yaml.safe_load_all(f.read_text()):
@@ -294,12 +306,16 @@ def ingress_callers(ns, app, port):
             spec = d["spec"]
             if "Ingress" not in spec.get("policyTypes", []):
                 continue
+            where = f"{f.name} {ns}/{d['metadata']['name']}"
             sel = spec.get("podSelector") or {}
-            if sel and sel.get("matchLabels", {}).get("app") != app:
+            assert not sel.get("matchExpressions"), f"{where}: a matchExpressions pod selector (it may select {app})"
+            labels = sel.get("matchLabels") or {}
+            assert not sel or "app" in labels, f"{where}: a pod selector without app (it may select {app})"
+            if sel and labels["app"] != app:
                 continue
             selected = True
             for rule in spec.get("ingress", []):
-                ports = _ports(rule)
+                ports = _ingress_ports(rule, where)
                 if ports is not None and port not in ports:
                     continue
                 assert rule.get("from"), f"{f.name} {ns}/{d['metadata']['name']}: ingress rule open to everyone"
