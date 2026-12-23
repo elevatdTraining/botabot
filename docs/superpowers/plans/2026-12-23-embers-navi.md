@@ -376,3 +376,135 @@
 - [ ] **Step 3: Run `lab/isolation.sh`.** *Expected:* every check `ok`: the existing 135, plus the new ones.
 - [ ] **Step 4: Run `lab/embers/ember-check.sh interactive` with Sam.** *Expected:* all `ok`.
 - [ ] **Step 5: Commit, open the pull request, and merge it after CI passes.** `git commit -m "lab: ember isolation checks and the Navi end-to-end check"`
+
+---
+
+## Revision 2 (2026-12-23): the pinned assistant, both inboxes, replies from the supervisor
+
+Spec: revision 2 of the same design (commit 8c2eebd). Tasks 1, 3 (steps 1–6), 5, 6, 7, 8 and 10
+are built. The tasks below change or replace what isn't. **Order:** R1 → R2 → R3 → R4 → R5 → R6 →
+R7, then Task 2 (with R1's tofu), Task 3 step 7, Task 4 (revised), Task 9 (revised), Task 11
+(revised).
+
+### Global Constraints (revision 2 overrides)
+
+- Navi's delegated Graph scopes are exactly:
+  `Mail.Read Mail.Read.Shared Chat.Read Chat.Create ChatMessage.Send Calendars.ReadBasic Calendars.ReadWrite.Shared User.ReadBasic.All`.
+  No `Mail.ReadWrite`, no `Mail.Send`.
+- The approvals identity's delegated grant is exactly `Mail.Send ChatMessage.Send Chat.Create`
+  (no `Mail.Send.Shared`).
+- The mail agent's delegated grant becomes `Mail.Read Calendars.Read`.
+- **Every reply to a colleague is sent from the sponsor**, by ms-broker's approve endpoint, through
+  the approvals identity, with an on-behalf-of exchange of **the bearer token of that approve
+  request**. Never the stored Microsoft 365 link; the resulting token is never cached.
+- Navi writes to no mailbox. A draft is text on the card.
+- Navi's Teams messages go only to the sponsor's 1:1 chat. Nothing Navi sends reaches anyone else.
+- Events with `data.source = "sponsor_inbox"` carry no subject or text (`data.title` is exactly
+  `Mail in Sam's Inbox` — rendered from the sponsor's display name: `Mail in <name>'s Inbox`).
+- Mail-agent answers to an assistant conversation never reach the assistant's model; only
+  **Use this** puts them in, and it taints that session first.
+
+### Review Focus (revision 2)
+
+1. **An outside email in Sam's Inbox** with a forged `AuthAs: Internal` header → no session.
+   *Test:* R3, `sponsor_inbox_drops_outside_mail`.
+2. **Sam's own mail and his Teams replies to Navi** → never wake Navi. *Test:* R3,
+   `source_drops_the_sponsor_everywhere`.
+3. **The same message in both mailboxes** → one request, owned by Sam's copy. *Test:* R3,
+   `one_request_for_both_copies`.
+4. **ms-broker dying mid-send** → the card is `Sending`, can't be approved again, can be dismissed.
+   *Test:* R4, `sending_card_is_never_resent`.
+5. **An approve request whose token belongs to someone other than the sponsor**, or a stored link
+   but no fresh token → refused, nothing sent. *Test:* R4, `approve_uses_only_the_clicks_token`.
+
+### Task R1: Tofu for revision 2 (Sam applies, with Task 2)
+
+**Files:** Modify `lab/tofu/embers.tf`, `lab/tofu/agents.tf`.
+
+- [ ] **Step 1:** `ember_graph_scopes` = Navi's scopes above; the approvals grant = `Mail.Send ChatMessage.Send Chat.Create`; `agent_grants.mail.scope` = `"Mail.Read Calendars.Read"`.
+- [ ] **Step 2:** `tofu validate` → `Success!`; `tofu plan -out=embers.tfplan` (state flags as in Task 2), and stop for Sam. *Expected:* the Task 2 additions with the new scopes, plus an in-place update of the mail grant.
+- [ ] **Step 3:** Commit `lab/tofu: Navi reads, never writes; approvals send as the sponsor; mail agent reads the calendar`.
+
+### Task R2: Requests, sources and drafts on the card (ms-broker)
+
+**Files:** Modify `connectors/ms-broker/src/ember_store.rs`, `ember_tools.rs`, `tests.rs`.
+
+**Interfaces:**
+- Produces: `Request.source: Source` with `enum Source { NaviMail, NaviChat, SponsorInbox }` (serde `navi_mail`/`navi_chat`/`sponsor_inbox`, default `navi_mail` for old records); `Request.internet_message_id: Option<String>`; `Draft::Mail { text }` (no `message_id`); `CardState::{Open, Sending, Approved, Declined, Dismissed}`.
+
+- [ ] **Step 1: Failing tests.**
+  - `draft_reply_writes_no_mailbox`: `navi_draft_reply` on a mail request makes no Graph call and stores the text on the card.
+  - `read_request_reads_from_its_source`: a `SponsorInbox` request is read with `GET /users/{sponsor}/messages/{id}`, a `NaviMail` one with `/me/messages/{id}`, both with Navi's token.
+- [ ] **Step 2:** run (`cargo test -q -p ms-broker ember`) → FAIL. **Step 3:** implement; remove `createReply`/PATCH from the draft tool. **Step 4:** full ms-broker suite → PASS. **Step 5:** commit.
+
+### Task R3: The sponsor's Inbox as a second mail source (ms-broker, events)
+
+**Files:** Modify `connectors/ms-broker/src/ember_source.rs`, `connectors/events/src/m365.rs`, `tests.rs`.
+
+- [ ] **Step 1: Failing tests.**
+  - `sponsor_inbox_delta_is_polled`: a third poll on `/users/{sponsor}/mailFolders/inbox/messages/delta` as Navi, its delta token persisted separately (`source` record kind `sponsor_inbox`).
+  - `sponsor_inbox_drops_outside_mail`: outside domain, `#EXT#`, missing or any non-`Internal` AuthAs → no event, logged `decision=untrusted-*`.
+  - `source_drops_the_sponsor_everywhere`: the sponsor's messages in Navi's mailbox, Navi's chats (including the 1:1 with the sponsor) and the sponsor's Inbox → no event.
+  - `invitations_are_skipped`: `@odata.type` `#microsoft.graph.eventMessage*` (requests and responses) → no event, `decision=invitation`.
+  - `one_request_for_both_copies`: the same `internetMessageId` in Navi's mailbox and the sponsor's Inbox → one request; the `SponsorInbox` copy owns it whichever arrives first (a later sponsor copy re-points the request; a later Navi copy is dropped).
+  - `sponsor_inbox_event_has_no_subject`: the CloudEvent's `data.title` is `Mail in <sponsor name>'s Inbox`, `data.source` is `sponsor_inbox`, and no subject appears.
+- [ ] **Step 2:** FAIL. **Step 3:** implement. **Step 4:** ms-broker and events suites → PASS. **Step 5:** commit.
+
+### Task R4: Approve sends from the sponsor (ms-broker)
+
+**Files:** Modify `connectors/ms-broker/src/ember_cards.rs`, `authz.rs` or `agentid.rs` (a no-cache OBO from a given assertion), `tests.rs`.
+
+**Interfaces:**
+- Consumes: the approve request's `Authorization` bearer (already verified by `link::person()` as the sponsor).
+- Produces: `POST /link/ember/cards/{id}/dismiss` (only from `Sending`, → `Dismissed`, keeps the hold). The card list includes `Sending` cards with `state: "sending"`.
+
+- [ ] **Step 1: Failing tests.**
+  - `approve_uses_only_the_clicks_token`: the OBO assertion is exactly the request's bearer, client = `APPROVALS_APP_ID`, scope `https://graph.microsoft.com/Mail.Send` (mail) or `…/ChatMessage.Send https://graph.microsoft.com/Chat.Create` (chat); the stored link is never read; a second approve does a second OBO (no cache).
+  - `approve_replies_from_the_sponsor_inbox`: a `SponsorInbox` card → `POST /me/messages/{id}/reply` with `message.toRecipients` = exactly the sender, `comment` = the draft, no cc/bcc.
+  - `approve_writes_new_mail_for_navi_requests`: a `NaviMail` card → `POST /me/sendMail` to exactly the sender, subject `RE: <subject>` (no double `RE:`), body = the draft.
+  - `approve_chat_from_the_sponsor`: a `NaviChat` card → find or create the sponsor's 1:1 chat with the sender (`POST /chats` oneOnOne with both members) and post the draft there, with the approvals token; nothing posted in Navi's chat.
+  - `sending_card_is_never_resent`: the store has `Sending` before the Graph call; Graph failure → back to `Open`, 502; a card found `Sending` (restart) → approve 409 `this may have been sent — check your Sent Items`, dismiss 200, decline 409.
+  - Keep: seen-hash, edit, once-only under the lock, spawn for hang-ups. Remove: the recipient re-check of a mailbox draft, `already_sent`, Navi-token draft PATCH, draft DELETE on decline.
+- [ ] **Step 2:** FAIL. **Step 3:** implement. **Step 4:** full suite → PASS. **Step 5:** commit.
+
+### Task R5: The mail agent reads Sam's calendar (connectors/mail)
+
+**Files:** Modify `connectors/mail/src/lib.rs`, `mcp.rs`; `lab/cluster/mail.yaml` (the mail agent's `tools:` list).
+
+- [ ] **Step 1: Failing test** `list_events_reads_only_my_calendar`: `list_events {start, end}` → `GET /me/calendarView?startDateTime&endDateTime` with the person's token (scope `Calendars.Read`); window ≤ 14 days, else an error; returns subject, start, end, location, organizer, showAs; `ALLOWED_TOOLS` gains `list_events`.
+- [ ] **Step 2–4:** FAIL, implement, PASS (`cargo test -q -p mail`). **Step 5:** commit.
+
+### Task R6: Mail answers are shown, not given to the model (delegate, ms-broker)
+
+**Files:** Modify `connectors/delegate/src/lib.rs`, `mcp.rs`, `connectors/ms-broker/src/taint.rs` (or a new `shown.rs`), tests.
+
+**Interfaces:**
+- Produces (ms-broker, internal, delegate only): `POST /shown {session, owner_oid, agent, text}` → `{id}`, persisted.
+- Produces (ms-broker, person routes): `GET /link/shown?session=<id>` → the caller's blocks for that session `[{id, agent, text, created}]`; `POST /link/shown/{id}/use` → marks the session tainted (persisted) **then** answers `{text}`.
+- Changes: for a target in `TAINTING_TARGETS`, when the parent is **not** tainted, delegate stores the answer with `POST /shown` and returns to the model only: `Your mail answer was shown to the person, not to you. If they want you to use it, they'll add it to the conversation.` The parent is not tainted. A tainted parent keeps today's behaviour (the answer goes to the model).
+- [ ] **Step 1: Failing tests.**
+  - delegate: `mail_answer_is_shown_not_returned` (an untainted parent: no `POST /taint` for the parent, a `POST /shown`, the fixed text to the model).
+  - ms-broker: `use_this_taints_before_answering`; `shown_blocks_are_the_owners_only` (another person → 404).
+- [ ] **Step 2–4:** FAIL, implement, PASS (delegate and ms-broker suites). **Step 5:** commit.
+
+### Task R7: The pinned assistant in the app
+
+**Files:** Modify `src/fleet.rs`, `src/main.rs`, `src/backend/embers.rs`, `src/embers_view.rs` (becomes the card component), `src/store.rs`; create `src/backend/shown.rs`.
+
+**Interfaces:**
+- Consumes: R4's card list (with `sending`) and `dismiss`; R6's `GET /link/shown` and `POST …/use`.
+- Produces:
+  - A **pinned conversation** at the top of the list, named after the person's ember if the broker lists one for them (`ember` field on their cards, or a new `GET /link/ember/mine` → `{name}|null` in R4), else "Assistant". It runs `kagent/assistant` as the person. It can't be deleted or archived. Its menu has **Start fresh** (a new session; earlier messages stay above a "Started fresh" divider). Its session id is kept in the app's store.
+  - **Navi's cards** and **mail answer blocks** drawn inline, merged with the transcript by time. Cards are marked `Navi, on its own`; answer blocks `From your mail`, with **Use this**, which calls `use` and then sends the returned text as the person's message, prefixed `From my mail:`.
+  - A `sending` card shows "This may have been sent — check your Sent Items" with **Dismiss** only.
+  - The Embers sidebar page is removed.
+- [ ] **Step 1: Failing tests:** `pinned_conversation_sorts_first_and_cannot_be_deleted`, `inline_items_merge_by_time`, `use_this_prefixes_and_sends`, `sending_card_offers_only_dismiss`.
+- [ ] **Step 2–4:** FAIL, implement, PASS. **Step 5:** commit. **Step 6:** Sam looks (demo fixtures: `BOTABOT_EMBERS_DEMO=1` shows a pinned "Navi" with one card, one sending card and one mail answer block).
+
+### Changes to the remaining tasks
+
+- **Task 2:** applies with R1's scopes. Unchanged otherwise.
+- **Task 3 step 7:** unchanged (spike 1). Also run spike 6 part 1: `ms-broker ember-check navi` then one delta call on the sponsor's Inbox as Navi (a debug flag on `ember-check`, printing only the count of items).
+- **Task 4:** Sam's steps are: `RequireSenderAuthenticationEnabled` and the Teams policy on navi@ (unchanged); Outlook: share **calendar** with navi@ as *Can edit* and **Inbox** as *Reviewer*. **No** FullAccess or SendAs on Navi's mailbox. `ember-check.sh setup` also checks the Inbox permission (`GET users/sam@…/mailFolders/inbox` as Navi through ms-broker answers 200).
+- **Task 9:** add the `/shown` route to delegate's egress (delegate → ms-broker internal port); otherwise unchanged.
+- **Task 11:** `ember_cannot_send` also checks no `Mail.ReadWrite`; `ember_end_to_end` runs twice (Jamie → navi@, Jamie → Sam) and expects the reply **from sam@** each time; a new check `assistant_not_tainted_by_mail_questions`: ask the pinned assistant "did anyone email me today?", then a web search runs without a confirmation card. Spike 6 part 2 (does `RE:` thread in Outlook) and spike 7 (the click's token OBO) are recorded from the end-to-end run.
