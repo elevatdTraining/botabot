@@ -564,3 +564,133 @@ pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
     };
     (spawn(axum::Router::new().fallback(handler)).await, fake)
 }
+
+/// A fake event broker `/ingest`: records each event posted; 202 for a new id, 200 for one seen.
+/// `down` makes it answer 503.
+#[derive(Default)]
+pub struct FakeIngest {
+    pub events: Mutex<Vec<Value>>,
+    pub down: AtomicBool,
+}
+
+impl FakeIngest {
+    pub fn events(&self) -> Vec<Value> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+/// Serves a [`FakeIngest`]; returns its `/ingest` URL.
+pub async fn fake_ingest() -> (String, Arc<FakeIngest>) {
+    use axum::http::StatusCode;
+    let fake = Arc::new(FakeIngest::default());
+    let f = fake.clone();
+    let app = axum::Router::new().route(
+        "/ingest",
+        axum::routing::post(move |axum::Json(v): axum::Json<Value>| {
+            let f = f.clone();
+            async move {
+                if f.down.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                let mut events = f.events.lock().unwrap();
+                let seen = events.iter().any(|e| e["id"] == v["id"]);
+                if seen {
+                    return StatusCode::OK;
+                }
+                events.push(v);
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    (format!("{}/ingest", spawn(app).await), fake)
+}
+
+/// One A2A send the fake gateway took: the agent path, the bearer, the JSON-RPC body.
+#[derive(Clone, Debug)]
+pub struct A2aSend {
+    pub path: String,
+    pub bearer: String,
+    pub body: Value,
+}
+
+/// A fake `kagent` gateway, as an ember's wake uses it: `/mcp` `create_session` (recorded with
+/// its bearer and arguments) hands out the ids in [`FakeGateway::ids`] in order, for the agent
+/// asked; `/agents/{ns}/{name}` records the A2A `SendStreamingMessage` and streams one completed
+/// task.
+#[derive(Default)]
+pub struct FakeGateway {
+    pub ids: Mutex<Vec<String>>,
+    pub creates: Mutex<Vec<(String, Value)>>,
+    pub sends: Mutex<Vec<A2aSend>>,
+    /// The A2A endpoint answers this status instead (0: 200).
+    pub send_status: std::sync::atomic::AtomicU16,
+}
+
+impl FakeGateway {
+    pub fn creates(&self) -> Vec<(String, Value)> {
+        self.creates.lock().unwrap().clone()
+    }
+    pub fn sends(&self) -> Vec<A2aSend> {
+        self.sends.lock().unwrap().clone()
+    }
+}
+
+fn bearer_of(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Serves a [`FakeGateway`] handing out `ids`; returns its base URL.
+pub async fn fake_gateway(ids: &[&str]) -> (String, Arc<FakeGateway>) {
+    use axum::http::{HeaderMap, StatusCode, Uri};
+    let fake = Arc::new(FakeGateway {
+        ids: Mutex::new(ids.iter().rev().map(|s| s.to_string()).collect()),
+        ..FakeGateway::default()
+    });
+    let f = fake.clone();
+    let mcp = move |headers: HeaderMap, axum::Json(req): axum::Json<Value>| {
+        let f = f.clone();
+        async move {
+            let args = req.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
+            if req.pointer("/params/name").and_then(Value::as_str) != Some("create_session") {
+                return axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true}}));
+            }
+            f.creates.lock().unwrap().push((bearer_of(&headers), args.clone()));
+            let id = f.ids.lock().unwrap().pop().unwrap_or_else(|| "no-more-ids".into());
+            let agent = format!(
+                "{}/{}",
+                args.pointer("/agent/namespace").and_then(Value::as_str).unwrap_or(""),
+                args.pointer("/agent/name").and_then(Value::as_str).unwrap_or("")
+            );
+            axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "structuredContent": {"session": {"id": id, "agent": agent}}}}))
+        }
+    };
+    let f = fake.clone();
+    let a2a = move |uri: Uri, headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+        let f = f.clone();
+        async move {
+            f.sends.lock().unwrap().push(A2aSend {
+                path: uri.path().to_string(),
+                bearer: bearer_of(&headers),
+                body: body.clone(),
+            });
+            let status = f.send_status.load(Ordering::SeqCst);
+            if status != 0 {
+                return (StatusCode::from_u16(status).unwrap(), String::new());
+            }
+            let ctx = body.pointer("/params/message/contextId").cloned().unwrap_or(Value::Null);
+            let done = json!({"jsonrpc": "2.0", "id": body["id"], "result": {"task": {"id": "t1", "contextId": ctx,
+                "status": {"state": "TASK_STATE_COMPLETED"}}}});
+            (StatusCode::OK, format!("data: {done}\n\n"))
+        }
+    };
+    let app = axum::Router::new()
+        .route("/mcp", axum::routing::post(mcp))
+        .route("/agents/{ns}/{name}", axum::routing::post(a2a));
+    (spawn(app).await, fake)
+}

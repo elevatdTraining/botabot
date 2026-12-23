@@ -129,10 +129,11 @@ together: the broker refuses to start with any of them missing or blank.
 | `CHARTS_FROM` | the agents that may call a tool on the tools gateway's charts route (ext_authz asked on `/charts`, `lab/cluster/charts.yaml`): `show_chart`; default `kagent/assistant,kagent/forge` (the lab also sets it, `lab/cluster/mail.yaml`; the code default takes effect at the next ms-broker build). Never held after mail (not outbound) |
 | `EMBER_IDS` | `<name>=<agent identity appId>:<agent user oid>:<sponsor oid>`, comma-separated (`lab/out/embers.env`, from `lab/tofu/embers.tf`): the embers. Each entry needs all three ids, or the broker won't start. The sponsor oid decides who may confirm the ember's held calls (matched against the sign-in's `oid`, never a UPN). Optional; blank is none |
 | `EMBERS_DIR` | where the embers' ConfigMaps (`ember.py render`, key `ember.json`) are mounted as `<name>.json`; default `/etc/embers`. Every ember in `EMBER_IDS` must have one, or the broker won't start |
+| `INGEST_URL` | the event broker's in-cluster ingest, where the embers' Graph source posts each new message's event; default `http://event-broker.events.svc.cluster.local:8081/ingest` |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
 | `GRAPH_BASE_URL` | test override for `https://graph.microsoft.com`, where the embers' tools call Graph (may be `http`) |
-| `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR`, `EMBER_TOOLS_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084`, `:8085` |
+| `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR`, `EMBER_TOOLS_ADDR`, `EMBER_WAKE_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084`, `:8085`, `:8086` |
 | `RUST_LOG` | default `info` |
 
 Gone with Agent ID: `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE` (the
@@ -140,7 +141,8 @@ Gone with Agent ID: `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `M
 
 The pod needs a Role with `secrets: get, create, update, delete` in its namespace, and the
 projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has. The embers' records
-(requests and cards, `ember-rec-*` ConfigMaps labelled `botabot.dev/ember-rec`) need
+(requests, cards, threads' sessions, the source's delta link and chat marks: `ember-rec-*`
+ConfigMaps labelled `botabot.dev/ember-rec`) need
 `configmaps: get, list, create, update` there too.
 
 ## Embers' tools (`:8085`)
@@ -152,6 +154,23 @@ list. Every target comes from the session's request record and the ember, never 
 arguments; Graph is called with the ember's own token, which stays in the broker. Nothing is sent
 but the message to the sponsor's 1:1 chat; the sponsor approves the card in Botabot. See
 `src/ember_tools.rs`.
+
+## Waking an ember (the Graph source, and `:8086`)
+
+Every minute, as each ember's agent user, the broker reads its Inbox delta
+(`/me/mailFolders/inbox/messages/delta`) and its chats' latest messages (`/me/chats`, expanded by
+`lastMessagePreview`). Each new message whose sender is in the ember's own domain, isn't a guest
+and isn't the ember becomes an event (`dev.botabot.m365.mail.received` or
+`dev.botabot.m365.chat.message`, id `m365:<ember>:<Graph message id>`, ids and subject only, never
+the body) posted to `INGEST_URL`. The delta link and the chat marks move on only once their events
+are posted. The event broker calls back `POST /ember/wake {ember, event}` on `EMBER_WAKE_ADDR`
+(in-cluster, no auth: only the event broker may reach it, by network policy; the body is checked
+against the ember registry). The wake finds the thread's kagent session, or creates one through
+`KAGENT_GATEWAY_URL` (MCP `create_session` for `kagent/<ember>`) as the ember's agent user, with a
+token for `api://<server>/.default` from `SERVER_SCOPE`; records the request; and sends `New request
+<event id>. Call navi_read_request.` into the session (A2A `SendStreamingMessage`). A second message
+in a thread goes to the same session, and works on the thread's Open card. See
+`src/ember_source.rs`.
 
 ## Checking an ember's sign-in
 

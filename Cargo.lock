@@ -5008,6 +5008,7 @@ dependencies = [
  "base64 0.22.1",
  "connector-core",
  "env_logger",
+ "events",
  "getrandom 0.3.4",
  "hex",
  "http-body-util",

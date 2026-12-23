@@ -356,7 +356,7 @@ struct Call<'a, S: LinkStore> {
 /// can't add a segment or a query.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'@');
 
-fn seg(s: &str) -> String {
+pub(crate) fn seg(s: &str) -> String {
     utf8_percent_encode(s, SEGMENT).to_string()
 }
 
@@ -523,9 +523,9 @@ impl<S: LinkStore> Call<'_, S> {
         self.graph_url(token, method, &url, query, body).await
     }
 
-    /// The request's Open card, or a new one (not yet stored).
+    /// The Open card of the request's thread, or a new one (not yet stored).
     async fn card(&self) -> Result<Card, Fail> {
-        let found = self.broker.open_card_for(&self.request.id).await.map_err(|e| {
+        let found = self.broker.open_card_in_thread(self.request).await.map_err(|e| {
             log::error!("ember tools: reading cards failed: {e:#}");
             Fail("the broker couldn't read the card: try again shortly".into(), "error-store")
         })?;
@@ -539,6 +539,7 @@ impl<S: LinkStore> Call<'_, S> {
             draft: None,
             asked: false,
             state: CardState::Open,
+            thread: self.request.thread.clone(),
         }))
     }
 
@@ -678,7 +679,7 @@ impl<S: LinkStore> Call<'_, S> {
         if cut {
             return Err(Fail::invalid(format!("the title is too long (at most {TITLE_CHARS} characters)")));
         }
-        let lock = self.broker.ember_locks.get(&self.request.id);
+        let lock = self.broker.ember_locks.get(&self.request.lock_key());
         let _held = lock.lock().await;
         let mut card = self.card().await?;
         if card.hold_event_id.is_some() {
@@ -723,7 +724,7 @@ impl<S: LinkStore> Call<'_, S> {
         if cut {
             return Err(Fail::invalid(format!("the reply is too long (at most {BODY_CHARS} characters)")));
         }
-        let lock = self.broker.ember_locks.get(&self.request.id);
+        let lock = self.broker.ember_locks.get(&self.request.lock_key());
         let _held = lock.lock().await;
         let mut card = self.card().await?;
         match self.request.channel {
@@ -779,7 +780,7 @@ impl<S: LinkStore> Call<'_, S> {
             return Err(Fail::invalid(format!("the summary is too long (at most {SUMMARY_CHARS} characters)")));
         }
         // Held through the post, so two calls at once post at most once.
-        let lock = self.broker.ember_locks.get(&self.request.id);
+        let lock = self.broker.ember_locks.get(&self.request.lock_key());
         let _held = lock.lock().await;
         let mut card = self.card().await?;
         card.summary = summary.clone();

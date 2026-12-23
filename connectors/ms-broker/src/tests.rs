@@ -96,6 +96,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         assertion_file: svid_file(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
         kagent_gateway_url: "http://127.0.0.1:9".into(),
+        ingest_url: "http://127.0.0.1:9/ingest".into(),
         embers: Embers::default(),
     }
 }
@@ -3046,6 +3047,7 @@ const NAVI_HOLD_EVENTS: &str = "/v1.0/users/sam@insightfullens.com/calendar/even
 struct NaviLab {
     lab: Lab,
     graph: Arc<FakeGraph>,
+    graph_url: String,
     /// The tools listener's `/mcp`.
     url: String,
 }
@@ -3054,12 +3056,19 @@ struct NaviLab {
 async fn navi_lab_can(can: &[&str]) -> NaviLab {
     let mut reg = navi_json();
     reg["can"] = json!(can);
+    navi_lab_reg(reg, |_| {}).await
+}
+
+/// An ember lab with `reg` as Navi's ConfigMap and `change` applied to the config.
+async fn navi_lab_reg(reg: Value, change: impl FnOnce(&mut Config)) -> NaviLab {
     let dir = embers_dir(&[("navi", reg)]);
     let embers = Embers::load(&navi_ids(), &dir).unwrap();
     let (graph_url, graph) = testutil::fake_graph().await;
+    let base = graph_url.clone();
     let lab = lab_custom(Duration::from_secs(600), |c| {
         c.embers = embers;
-        c.graph_base_url = graph_url;
+        c.graph_base_url = base;
+        change(c);
     })
     .await;
     lab.entra.agent_users.lock().unwrap().insert(NAVI_UPN.into(), NAVI_OID.into());
@@ -3076,7 +3085,7 @@ async fn navi_lab_can(can: &[&str]) -> NaviLab {
             "body": {"contentType": "text", "content": "Lunch Thursday? Also check pat@insightfullens.com\u{200B} too."},
         }),
     );
-    NaviLab { lab, graph, url }
+    NaviLab { lab, graph, graph_url, url }
 }
 
 async fn navi_lab() -> NaviLab {
@@ -3499,6 +3508,7 @@ async fn cards_survive_a_restart() {
         draft: Some(Draft::Mail { message_id: "draft-1".into() }),
         state: CardState::Open,
         asked: true,
+        thread: "conv-1".into(),
     };
     first.put_card(&card).await.unwrap();
     drop(first);
@@ -3588,4 +3598,345 @@ async fn read_request_normalizes_line_ends() {
     assert_eq!(v["body"], "Hi Navi,\nLunch Thursday?\nThanks\n");
     assert_eq!(v["history"][0]["text"], "Hi Navi,\nLunch");
     assert!(!v.to_string().contains("U+000D"), "{v}");
+}
+
+// ---- Task 7: the Graph source, and the wake ----
+
+use crate::ember_source;
+use crate::testutil::{FakeGateway, FakeIngest};
+
+const DELTA: &str = "/v1.0/me/mailFolders/inbox/messages/delta";
+const CHATS: &str = "/v1.0/me/chats";
+
+/// Navi's lab with a fake event broker ingest and a fake kagent gateway (handing out
+/// `session-navi`, then `session-navi-2`, ...).
+struct SourceLab {
+    n: NaviLab,
+    ingest: Arc<FakeIngest>,
+    gateway: Arc<FakeGateway>,
+    /// ms-broker's wake listener: `<base>/ember/wake`.
+    wake_url: String,
+}
+
+async fn source_lab_reg(reg: Value) -> SourceLab {
+    let (ingest_url, ingest) = testutil::fake_ingest().await;
+    let (gateway_url, gateway) = testutil::fake_gateway(&["session-navi", "session-navi-2", "session-navi-3"]).await;
+    let n = navi_lab_reg(reg, |c| {
+        c.ingest_url = ingest_url;
+        c.kagent_gateway_url = gateway_url;
+    })
+    .await;
+    let wake = ember_source::ember_wake_router(n.lab.broker.clone());
+    let wake_url = format!("{}/ember/wake", testutil::spawn(wake).await);
+    SourceLab { n, ingest, gateway, wake_url }
+}
+
+async fn source_lab() -> SourceLab {
+    source_lab_reg(navi_json()).await
+}
+
+/// Now, as Graph writes it: in the source's window.
+fn recent() -> String {
+    time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+fn mail_from(address: &str, id: &str, conversation: &str) -> Value {
+    json!({
+        "id": id, "subject": "Lunch?", "conversationId": conversation, "receivedDateTime": recent(),
+        "from": {"emailAddress": {"name": "Someone", "address": address}},
+    })
+}
+
+impl SourceLab {
+    fn navi(&self) -> crate::Ember {
+        self.n.lab.broker.config().embers.get("navi").unwrap().clone()
+    }
+
+    async fn poll(&self) -> usize {
+        ember_source::poll(&self.n.lab.broker, &self.navi()).await.unwrap()
+    }
+
+    fn delta_page(&self, msgs: Vec<Value>, token: &str) -> Value {
+        json!({"value": msgs, "@odata.deltaLink": format!("{}{DELTA}?$deltatoken={token}", self.n.graph_url)})
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.ingest.events().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    async fn wake(&self, body: Value) -> (u16, Value) {
+        let r = reqwest::Client::new().post(&self.wake_url).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn wake_mail(&self, id: &str, conversation: &str) -> u16 {
+        let e = events::m365::mail_event("navi", &mail_from(JAMIE_UPN, id, conversation));
+        self.wake(json!({"ember": "navi", "event": e})).await.0
+    }
+}
+
+#[tokio::test]
+async fn source_drops_messages_from_the_ember() {
+    let l = source_lab().await;
+    // Navi's own mail (Sam's approved reply, sent as navi@, in any case), and Jamie's.
+    let page = l.delta_page(
+        vec![mail_from("Navi@InsightfulLens.com", "m-navi", "conv-1"), mail_from(JAMIE_UPN, "m-jamie", "conv-1")],
+        "t1",
+    );
+    l.n.graph.answer("GET", DELTA, 200, page);
+    // Navi's own chat message is the last in its chat.
+    l.n.graph.answer(
+        "GET",
+        CHATS,
+        200,
+        json!({"value": [{"id": "chat-1", "lastMessagePreview": {"id": "100", "createdDateTime": recent(),
+            "messageType": "message", "from": {"user": {"id": NAVI_OID}}}}]}),
+    );
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:m-jamie"]);
+    let e = &l.ingest.events()[0];
+    assert_eq!(e["type"], "dev.botabot.m365.mail.received");
+    assert_eq!(e["subject"], "navi");
+    assert_eq!(e["data"]["ids"]["thread"], "conv-1");
+    // Navi's token went to Graph and nowhere else: not to the ingest.
+    let tokens = l.n.navi_tokens();
+    assert!(!tokens.is_empty());
+    assert!(l.n.graph.calls().iter().all(|c| tokens.contains(&c.bearer)));
+    let posted = serde_json::to_string(&l.ingest.events()).unwrap();
+    assert!(tokens.iter().all(|t| !posted.contains(t.as_str())));
+    let delta = &l.n.graph_calls("GET", DELTA)[0];
+    assert!(delta.query.contains("$select=id,from,subject,conversationId,receivedDateTime"), "{}", delta.query);
+    let chats = &l.n.graph_calls("GET", CHATS)[0];
+    assert!(
+        chats.query.contains("$expand=lastMessagePreview")
+            && chats.query.contains("$orderby=lastMessagePreview/createdDateTime desc"),
+        "{}",
+        chats.query
+    );
+}
+
+#[tokio::test]
+async fn source_drops_outside_senders() {
+    let l = source_lab().await;
+    let page = l.delta_page(
+        vec![
+            mail_from("eve@evil.example", "m-1", "conv-1"),
+            mail_from("jamie@insightfullens.com.evil.example", "m-2", "conv-2"),
+            mail_from("", "m-3", "conv-3"),
+            json!({"id": "m-4", "@removed": {"reason": "deleted"}}),
+        ],
+        "t1",
+    );
+    l.n.graph.answer("GET", DELTA, 200, page);
+    // A guest in a chat: their UPN is in the tenant's domain, but they are a guest.
+    l.n.graph.answer(
+        "GET",
+        CHATS,
+        200,
+        json!({"value": [
+            {"id": "chat-guest", "lastMessagePreview": {"id": "200", "createdDateTime": recent(), "from": {"user": {"id": "oid-guest"}}}},
+            {"id": "chat-app", "lastMessagePreview": {"id": "201", "createdDateTime": recent(), "from": {"application": {"id": "app"}}}},
+        ]}),
+    );
+    l.n.graph.answer(
+        "GET",
+        "/v1.0/users/oid-guest",
+        200,
+        json!({"userPrincipalName": "eve_evil.example#EXT#@insightfullens.com"}),
+    );
+    assert_eq!(l.poll().await, 0);
+    assert!(l.ingest.events().is_empty(), "{:?}", l.ingest.events());
+}
+
+#[tokio::test]
+async fn source_posts_a_chat_message_once() {
+    let l = source_lab().await;
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "t1"));
+    let chats = |id: &str| {
+        json!({"value": [{"id": "chat-jamie", "topic": null, "lastMessagePreview": {"id": id, "createdDateTime": recent(),
+            "messageType": "message", "body": {"content": "the words"}, "from": {"user": {"id": JAMIE_OID}}}}]})
+    };
+    l.n.graph.answer("GET", CHATS, 200, chats("300"));
+    l.n.graph.answer("GET", &format!("/v1.0/users/{JAMIE_OID}"), 200, json!({"userPrincipalName": JAMIE_UPN}));
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.poll().await, 0, "the chat's mark holds it");
+    l.n.graph.answer("GET", CHATS, 200, chats("301"));
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:300", "m365:navi:301"]);
+    let e = &l.ingest.events()[0];
+    assert_eq!(e["type"], "dev.botabot.m365.chat.message");
+    assert_eq!(e["data"]["ids"]["thread"], "chat-jamie");
+    assert_eq!(e["data"]["ids"]["sender_oid"], JAMIE_OID);
+    assert_eq!(e["data"]["ids"]["sender_address"], JAMIE_UPN);
+    assert!(!e.to_string().contains("the words"), "{e}");
+}
+
+#[tokio::test]
+async fn source_skips_what_came_before_it() {
+    let l = source_lab().await;
+    let mut old = mail_from(JAMIE_UPN, "m-old", "conv-1");
+    old["receivedDateTime"] = json!("2026-01-01T00:00:00Z");
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![old], "t1"));
+    assert_eq!(l.poll().await, 0, "the first sync's backlog wakes no one");
+}
+
+#[tokio::test]
+async fn delta_token_is_persisted() {
+    let l = source_lab().await;
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![mail_from(JAMIE_UPN, "m-1", "conv-1")], "tok-1"));
+    assert_eq!(l.poll().await, 1);
+    let state = l.n.lab.broker.store().get_record("source", "navi").await.unwrap().expect("the source's record");
+    assert_eq!(state["mail_delta"], format!("{}{DELTA}?$deltatoken=tok-1", l.n.graph_url));
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "tok-2"));
+    assert_eq!(l.poll().await, 0);
+    let calls = l.n.graph_calls("GET", DELTA);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].query.contains("$deltatoken=tok-1"), "{}", calls[1].query);
+    let state = l.n.lab.broker.store().get_record("source", "navi").await.unwrap().unwrap();
+    assert!(state["mail_delta"].as_str().unwrap().ends_with("tok-2"));
+    // A next page is followed; a link away from Graph is not.
+    l.n.graph.answer("GET", DELTA, 200, json!({"value": [], "@odata.deltaLink": "https://evil.example/v1.0/x"}));
+    assert!(ember_source::poll(&l.n.lab.broker, &l.navi()).await.is_err());
+    let state = l.n.lab.broker.store().get_record("source", "navi").await.unwrap().unwrap();
+    assert!(state["mail_delta"].as_str().unwrap().ends_with("tok-2"));
+}
+
+#[tokio::test]
+async fn source_keeps_its_place_when_ingest_is_down() {
+    let l = source_lab().await;
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![mail_from(JAMIE_UPN, "m-1", "conv-1")], "tok-1"));
+    l.ingest.down.store(true, Ordering::SeqCst);
+    assert!(ember_source::poll(&l.n.lab.broker, &l.navi()).await.is_err());
+    let state = l.n.lab.broker.store().get_record("source", "navi").await.unwrap().unwrap();
+    assert!(state["mail_delta"].is_null(), "{state}");
+    l.ingest.down.store(false, Ordering::SeqCst);
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:m-1"]);
+}
+
+#[tokio::test]
+async fn wake_reuses_the_thread_session() {
+    testutil::log_lines();
+    let l = source_lab().await;
+    assert_eq!(l.wake_mail("msg-1", "conv-1").await, 202);
+    // Jamie: "actually Wednesday", in the same thread.
+    assert_eq!(l.wake_mail("msg-2", "conv-1").await, 202);
+    let creates = l.gateway.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert_eq!(creates[0].1["agent"], json!({"namespace": "kagent", "name": "navi"}));
+    // As Navi's agent user, for the Botabot server API.
+    let fics = l.n.lab.entra.fics.lock().unwrap().clone();
+    let (_, user, scope) = fics.get(&creates[0].0).expect("a Navi token");
+    assert_eq!((user.as_str(), scope.as_str()), (NAVI_UPN, "api://botabot-server/.default"));
+    let sends = l.gateway.sends();
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    for (s, id) in sends.iter().zip(["m365:navi:msg-1", "m365:navi:msg-2"]) {
+        assert_eq!(s.path, "/agents/kagent/navi");
+        assert_eq!(s.bearer, creates[0].0);
+        assert_eq!(s.body["method"], "SendStreamingMessage");
+        let m = &s.body["params"]["message"];
+        assert_eq!(m["contextId"], "session-navi");
+        assert_eq!(m["parts"], json!([{"text": format!("New request {id}. Call navi_read_request.")}]));
+    }
+    let r = l.n.lab.broker.request_for_session("session-navi").await.unwrap().unwrap();
+    assert_eq!((r.id.as_str(), r.thread.as_str(), r.message_id.as_str()), ("m365:navi:msg-2", "conv-1", "msg-2"));
+    assert_eq!((r.channel, r.sender_address.as_str(), r.subject.as_str()), (Channel::Mail, JAMIE_UPN, "Lunch?"));
+    // The same event again (the event broker retrying): nothing new.
+    assert_eq!(l.wake_mail("msg-2", "conv-1").await, 200);
+    assert_eq!(l.gateway.sends().len(), 2);
+    // Another thread: its own session.
+    assert_eq!(l.wake_mail("msg-3", "conv-2").await, 202);
+    assert_eq!(l.gateway.creates().len(), 2);
+    assert_eq!(l.gateway.sends()[2].body["params"]["message"]["contextId"], "session-navi-2");
+    // The audit lines name the ember and the event: no token, no address, no subject.
+    let lines: Vec<String> = testutil::log_lines()
+        .into_iter()
+        .filter(|l| l.contains("m365:navi:msg-") || l.contains("session-navi"))
+        .collect();
+    assert!(lines.iter().any(|l| l.contains("route=ember-wake") && l.contains("decision=woke")), "{lines:?}");
+    let fics = l.n.lab.entra.fics.lock().unwrap().clone();
+    for line in &lines {
+        assert!(fics.keys().all(|t| !line.contains(t.as_str())), "{line}");
+        assert!(!line.contains(JAMIE_UPN) && !line.contains("Lunch?"), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn wake_failed_send_is_retried_whole() {
+    let l = source_lab().await;
+    l.gateway.send_status.store(502, Ordering::SeqCst);
+    assert_eq!(l.wake_mail("msg-1", "conv-1").await, 502);
+    l.gateway.send_status.store(0, Ordering::SeqCst);
+    assert_eq!(l.wake_mail("msg-1", "conv-1").await, 202, "not taken for a duplicate");
+    assert_eq!(l.gateway.creates().len(), 1, "the thread's session is kept");
+    assert_eq!(l.gateway.sends().len(), 2);
+}
+
+#[tokio::test]
+async fn wake_refuses_what_doesnt_add_up() {
+    let mut reg = navi_json();
+    reg["listens"] = json!(["mail.received"]);
+    let l = source_lab_reg(reg).await;
+    let mail = || events::m365::mail_event("navi", &mail_from(JAMIE_UPN, "msg-1", "conv-1"));
+    let chat = events::m365::chat_event(
+        "navi",
+        &json!({"id": "chat-1", "lastMessagePreview": {"id": "1", "createdDateTime": recent(), "from": {"user": {"id": JAMIE_OID}}}}),
+        JAMIE_UPN,
+    );
+    let mut other_subject = mail();
+    other_subject.subject = Some("pip".into());
+    let mut other_id = mail();
+    other_id.id = "m365:pip:msg-1".into();
+    let mut untrusted = mail();
+    untrusted.botabotuntrusted = false;
+    let mut outsider = mail();
+    outsider.data.ids.insert("sender_address".into(), "eve@evil.example".into());
+    let mut itself = mail();
+    itself.data.ids.insert("sender_address".into(), NAVI_UPN.into());
+    let mut no_thread = mail();
+    no_thread.data.ids.remove("thread");
+    let mut wrong_kind = mail();
+    wrong_kind.r#type = "dev.botabot.linear.issue.created".into();
+    for (why, body) in [
+        ("unknown ember", json!({"ember": "pip", "event": mail()})),
+        ("not listened for", json!({"ember": "navi", "event": chat})),
+        ("another subject", json!({"ember": "navi", "event": other_subject})),
+        ("another ember's id", json!({"ember": "navi", "event": other_id})),
+        ("not untrusted", json!({"ember": "navi", "event": untrusted})),
+        ("an outsider", json!({"ember": "navi", "event": outsider})),
+        ("the ember itself", json!({"ember": "navi", "event": itself})),
+        ("no thread", json!({"ember": "navi", "event": no_thread})),
+        ("not m365", json!({"ember": "navi", "event": wrong_kind})),
+        ("extra keys", json!({"ember": "navi", "event": mail(), "session": "session-x"})),
+        ("not JSON", json!("nope")),
+    ] {
+        let (status, _) = l.wake(body).await;
+        assert!((400..500).contains(&status), "{why}: {status}");
+    }
+    assert!(l.gateway.creates().is_empty() && l.gateway.sends().is_empty());
+    assert!(l.n.lab.broker.store().records("request").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wake_open_card_no_second_card() {
+    let l = source_lab().await;
+    assert_eq!(l.wake_mail("msg-1", "conv-1").await, 202);
+    // Navi's session (`session-navi`, created by its agent user) asks Sam.
+    let first = l.n.tool("navi", "navi_ask_sponsor", json!({"summary": "Lunch Thursday?"})).await.unwrap();
+    assert_eq!(first["messaged"], true);
+    // Jamie replies in the thread: the session's request is the new one, and the card the same.
+    assert_eq!(l.wake_mail("msg-2", "conv-1").await, 202);
+    let again = l.n.tool("navi", "navi_ask_sponsor", json!({"summary": "Lunch Wednesday?"})).await.unwrap();
+    assert_eq!(again["card"], first["card"]);
+    assert_eq!(again["messaged"], false, "{again}");
+    let cards = l.n.lab.broker.cards().await.unwrap();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].summary, "Lunch Wednesday?");
+    assert_eq!(cards[0].thread, "conv-1");
+    let posts: Vec<_> =
+        l.n.graph.calls().into_iter().filter(|c| c.method == "POST" && c.path.ends_with("/messages")).collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    // Another thread gets its own card.
+    assert_eq!(l.wake_mail("msg-3", "conv-2").await, 202);
 }

@@ -7,7 +7,11 @@
 //! goes in one: ids, addresses, a subject, a summary and a chat draft's text.
 //!
 //! Kinds: `request` (by request id), `session` (by kagent session id: the session's latest
-//! request, `{"request": <id>}`) and `card` (by card id).
+//! request, `{"request": <id>}`), `card` (by card id), and for the wake ([`crate::ember_source`]):
+//! `thread` (by `<ember>:<thread>`: its session, `{"session": <id>}`), `woke` (by event id: the
+//! wake's message went to the session), `source` (by ember: `{since, mail_delta}`, where the mail
+//! delta goes on from) and `chat-mark` (by `<ember>:<chat id>`: the last message seen,
+//! `{"message_id": <id>}`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +25,10 @@ use crate::{Broker, LinkStore};
 const REQUEST: &str = "request";
 const SESSION: &str = "session";
 const CARD: &str = "card";
+pub(crate) const THREAD: &str = "thread";
+pub(crate) const WOKE: &str = "woke";
+pub(crate) const SOURCE: &str = "source";
+pub(crate) const CHAT_MARK: &str = "chat-mark";
 
 /// Where a request came from, and where its reply goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +57,13 @@ pub struct Request {
     pub received: String,
     /// The Graph id of the message, in the ember's mailbox or in the chat.
     pub message_id: String,
+}
+
+impl Request {
+    /// What [`Locks`] keys this request's thread by.
+    pub(crate) fn lock_key(&self) -> String {
+        format!("{}:{}", self.ember, self.thread)
+    }
 }
 
 /// The reply an ember drafted: a mail draft in its own mailbox, or a chat message's text.
@@ -85,22 +100,26 @@ pub struct Card {
     /// Whether the sponsor was messaged in Teams about it: at most once per card.
     #[serde(default)]
     pub asked: bool,
+    /// The request's thread: a later request in it (Jamie replying) works on this card while it
+    /// is Open, and makes no second one.
+    #[serde(default)]
+    pub thread: String,
 }
 
-/// One lock per request, held while a tool reads, changes and writes back the request's card, so
-/// two tool calls at once can't each make a card or lose the other's change.
+/// One lock per thread (`<ember>:<thread>`), held while a tool reads, changes and writes back the
+/// thread's card, so two tool calls at once can't each make a card or lose the other's change. The
+/// wake keys its own (`wake:<ember>:<thread>`) while it finds or makes the thread's session.
 #[derive(Default)]
 pub(crate) struct Locks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Locks {
-    pub(crate) fn get(&self, request_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.0.lock().unwrap().entry(request_id.to_string()).or_default().clone()
+    pub(crate) fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.0.lock().unwrap().entry(key.to_string()).or_default().clone()
     }
 }
 
 impl<S: LinkStore> Broker<S> {
-    /// Records `r`, and makes it its session's request. (Task 7's wake writes them.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Records `r`, and makes it its session's request. (The wake writes them.)
     pub(crate) async fn put_request(&self, r: &Request) -> anyhow::Result<()> {
         self.store().put_record(REQUEST, &r.id, &serde_json::to_value(r)?).await?;
         self.store().put_record(SESSION, &r.session, &json!({ "request": r.id })).await
@@ -138,7 +157,26 @@ impl<S: LinkStore> Broker<S> {
     }
 
     /// `request_id`'s Open card, if it has one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn open_card_for(&self, request_id: &str) -> anyhow::Result<Option<Card>> {
         Ok(self.cards().await?.into_iter().find(|c| c.request_id == request_id && c.state == CardState::Open))
+    }
+
+    /// The Open card `r` works on: its own, or the one an earlier request in its thread left.
+    pub(crate) async fn open_card_in_thread(&self, r: &Request) -> anyhow::Result<Option<Card>> {
+        Ok(self.cards().await?.into_iter().find(|c| {
+            c.state == CardState::Open
+                && (c.request_id == r.id || (c.ember == r.ember && !c.thread.is_empty() && c.thread == r.thread))
+        }))
+    }
+
+    /// The kagent session working on `ember`'s `thread`, if one was made.
+    pub(crate) async fn thread_session(&self, ember: &str, thread: &str) -> anyhow::Result<Option<String>> {
+        let v = self.store().get_record(THREAD, &format!("{ember}:{thread}")).await?;
+        Ok(v.and_then(|v| v["session"].as_str().map(String::from)))
+    }
+
+    pub(crate) async fn put_thread_session(&self, ember: &str, thread: &str, session: &str) -> anyhow::Result<()> {
+        self.store().put_record(THREAD, &format!("{ember}:{thread}"), &json!({ "session": session })).await
     }
 }

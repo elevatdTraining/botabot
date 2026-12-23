@@ -8,6 +8,8 @@ license = "Apache-2.0"
 
 [dependencies]
 connector-core = { path = "../core" }
+# The Microsoft 365 events the embers' Graph source posts, and the wake reads.
+events = { path = "../events" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

@@ -15,6 +15,9 @@
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
 //! - **Embers' tools** (`:8085`, [`ember_tools`]): the MCP server an ember's session calls, with
 //!   the ember's own Graph token kept here; its records in [`ember_store`].
+//! - **Waking embers** ([`ember_source`]): every minute, as each ember, its new mail and chat
+//!   messages go to the event broker's `/ingest`; the event broker calls back on `:8086`
+//!   (`POST /ember/wake`), which starts or continues the thread's kagent session as the ember.
 //!
 //! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
 //! unlinked people get nothing; one audit line per decision, never a token.
@@ -22,6 +25,7 @@
 pub mod agentid;
 pub mod authz;
 pub mod ember;
+pub mod ember_source;
 pub mod ember_store;
 pub mod ember_tools;
 pub mod entra;
@@ -41,6 +45,7 @@ use serde::Deserialize;
 pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredential};
 pub use authz::authz_router;
 pub use ember::{Ember, Embers};
+pub use ember_source::ember_wake_router;
 pub use ember_tools::ember_tools_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner, OwnerKind};
@@ -129,12 +134,18 @@ pub struct Config {
     /// [`DEFAULT_KAGENT_GATEWAY_URL`]): whether a conversation is the caller's is asked there, with
     /// the caller's own token, as meter does (`/link/taint/summary`).
     pub kagent_gateway_url: String,
+    /// The event broker's in-cluster `/ingest` (`INGEST_URL`, default [`DEFAULT_INGEST_URL`]):
+    /// where the embers' Graph source posts each new message's event.
+    pub ingest_url: String,
     /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
     pub embers: Embers,
 }
 
 /// Microsoft Graph.
 pub const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com";
+
+/// The event broker's ingest, in the cluster.
+pub const DEFAULT_INGEST_URL: &str = "http://event-broker.events.svc.cluster.local:8081/ingest";
 
 /// The `kagent` gateway, in the cluster.
 pub const DEFAULT_KAGENT_GATEWAY_URL: &str = "http://kagent.agentgateway-system.svc.cluster.local:8083";
@@ -192,7 +203,8 @@ impl Config {
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
     /// `BLUEPRINT_ASSERTION_FILE`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
     /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]),
-    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `EMBER_IDS` with
+    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `INGEST_URL` (default
+    /// [`DEFAULT_INGEST_URL`]), `EMBER_IDS` with
     /// `EMBERS_DIR` (default [`ember::DEFAULT_EMBERS_DIR`]; see [`Embers::load`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`) and
     /// `GRAPH_BASE_URL` (a test override; default `https://graph.microsoft.com`).
@@ -283,8 +295,18 @@ impl Config {
             agent_ids,
             assertion_file,
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
+            ingest_url: url_setting("INGEST_URL", DEFAULT_INGEST_URL)?,
             embers,
         })
+    }
+
+    /// `api://<server>/.default`, from `SERVER_SCOPE` (`api://<server>/access_as_user`): what an
+    /// ember's token for the `kagent` gateway is for.
+    pub fn server_default_scope(&self) -> String {
+        match self.server_scope.rsplit_once('/') {
+            Some((api, _)) => format!("{api}/.default"),
+            None => self.server_scope.clone(),
+        }
     }
 
     /// `api://<blueprint>/access_as_user`: what the link asks for, and the person's token is for.
