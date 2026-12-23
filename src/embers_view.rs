@@ -5,7 +5,9 @@
 //!   the tentative hold it placed and the reply, with Approve (as shown, or as edited), Edit and
 //!   Decline. A card the broker stopped sending mid-way may have gone: it says so, with Dismiss.
 //! - **Mail answers** ("From your mail"): what the mail agent answered the assistant, kept by the
-//!   broker and drawn here, with Use this.
+//!   broker and drawn here, with Use this. They draw the same way in any other kagent
+//!   conversation whose transcript names one (`shown_id`): the broker shows, rather than returns,
+//!   an answer to any session that hasn't read mail.
 //!
 //! Both are drawn by the app and never given to the assistant's model (D1): a card's words were
 //! written by a session that read someone else's mail, and a mail answer reaches the session only
@@ -15,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable, FontWeight, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, Entity, EntityId, Focusable, FontWeight, SharedString, Task, Window, div, prelude::*, px};
 use gpui_component::input::{Textarea, TextareaState};
 
 use super::{Fleet, Kind, button};
@@ -66,14 +68,15 @@ pub struct Embers {
     /// Mail answers shown in the pinned conversation's sessions (earlier ones included), by
     /// session, oldest session first. An earlier session's are asked once.
     shown: Vec<(String, Vec<ShownBlock>)>,
-    shown_error: Option<String>,
+    /// The last ask for a conversation's answers failed (by conversation).
+    shown_error: HashMap<EntityId, String>,
     /// Use this, on its way / done.
     using: HashSet<String>,
     used: HashSet<String>,
     shown_notes: HashMap<String, String>,
     _poll: Option<Task<()>>,
     _task: Option<Task<()>>,
-    _shown_task: Option<Task<()>>,
+    _shown_tasks: HashMap<EntityId, Task<()>>,
 }
 
 impl Embers {
@@ -206,6 +209,22 @@ pub fn can_use(block_session: &str, current: Option<&str>) -> bool {
 /// The person's message Use this sends: the answer, prefixed. None: not this session's.
 pub fn use_this(block_session: &str, current: Option<&str>, text: &str) -> Option<String> {
     can_use(block_session, current).then(|| format!("{FROM_MY_MAIL}\n\n{text}"))
+}
+
+/// Whether a transcript names a mail answer shown to the person (a tool result with `shown_id`:
+/// what the model was told instead of the answer).
+pub fn names_shown(transcript: &[Entry]) -> bool {
+    transcript.iter().any(|e| matches!(e, Entry::Tool { result: Some((_, text)), .. } if text.contains("shown_id")))
+}
+
+/// The sessions of a conversation whose mail answers to draw in it: the pinned one's (earlier
+/// ones too, oldest first) always; any other kagent conversation's current one once its
+/// transcript names a shown answer. Empty otherwise (nothing is asked).
+pub fn shown_sessions(config: &SessionConfig, transcript: &[Entry]) -> Vec<String> {
+    if config.backend != BackendKind::Kagent || !(config.pinned || names_shown(transcript)) {
+        return Vec::new();
+    }
+    config.earlier.iter().cloned().chain(config.resume.clone()).filter(|s| !s.is_empty()).collect()
 }
 
 /// The sessions whose mail answers to ask for: the current one every time, an earlier one (from
@@ -417,19 +436,29 @@ impl Fleet {
     /// Asks the broker for the mail answers shown in the pinned conversation, its earlier
     /// sessions' too. A failed call keeps the last list.
     pub(super) fn check_shown(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.pinned_ix(cx) {
+            self.check_shown_in(ix, cx);
+        }
+    }
+
+    /// Asks the broker for the mail answers shown in conversation `ix` ([`shown_sessions`]: the
+    /// pinned one, or any kagent conversation whose transcript names one). A failed call keeps
+    /// the last list.
+    pub(super) fn check_shown_in(&mut self, ix: usize, cx: &mut Context<Self>) {
         if demo() || self.account.is_none() {
             return;
         }
-        let Some(ix) = self.pinned_ix(cx) else { return };
-        let config = &self.sessions[ix].read(cx).config;
-        let order: Vec<String> = config.earlier.iter().cloned().chain(config.resume.clone()).filter(|s| !s.is_empty()).collect();
-        let ask = shown_to_ask(&order, config.resume.as_deref(), &self.embers.shown);
+        let Some(session) = self.sessions.get(ix) else { return };
+        let key = session.entity_id();
+        let s = session.read(cx);
+        let order = shown_sessions(&s.config, &s.transcript);
+        let ask = shown_to_ask(&order, s.config.resume.as_deref(), &self.embers.shown);
         if ask.is_empty() {
             return;
         }
-        let url = config.kagent_url.clone();
+        let url = s.config.kagent_url.clone();
         let epoch = auth::account_epoch();
-        self.embers._shown_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             // Each session on its own: one that fails is skipped (and asked again next time).
             let results = cx
                 .background_executor()
@@ -452,13 +481,14 @@ impl Fleet {
                         }
                     }
                 }
-                // The pinned conversation's sessions in their own order (oldest first).
-                this.embers.shown.retain(|(s, _)| order.contains(s));
-                this.embers.shown.sort_by_key(|(s, _)| order.iter().position(|o| o == s));
-                this.embers.shown_error = failed;
+                match failed {
+                    Some(e) => this.embers.shown_error.insert(key, e),
+                    None => this.embers.shown_error.remove(&key),
+                };
                 cx.notify();
             });
-        }));
+        });
+        self.embers._shown_tasks.insert(key, task);
     }
 
     /// The pinned conversation is opened: asks for its cards and answers, and again every
@@ -492,10 +522,11 @@ impl Fleet {
         }));
     }
 
-    /// A turn of the pinned conversation ended: a mail answer may have been shown in it.
+    /// A turn ended: a mail answer may have been shown in that conversation (the pinned one, or
+    /// any kagent conversation whose transcript now names one).
     pub(super) fn pinned_turn_ended(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
-        if self.pinned_ix(cx).is_some_and(|ix| self.sessions[ix] == *session) {
-            self.check_shown(cx);
+        if let Some(ix) = self.sessions.iter().position(|s| s == session) {
+            self.check_shown_in(ix, cx);
         }
     }
 
@@ -630,7 +661,13 @@ impl Fleet {
     /// Use this: the broker records that the session has read mail and gives the answer, which
     /// then goes into that session (only) as the person's message.
     fn use_shown(&mut self, block: ShownBlock, cx: &mut Context<Self>) {
-        let Some(ix) = self.pinned_ix(cx) else { return };
+        // The conversation the answer was shown in, while that session is its current one.
+        let Some(ix) = self.sessions.iter().position(|s| {
+            let c = &s.read(cx).config;
+            c.backend == BackendKind::Kagent && can_use(&block.session, c.resume.as_deref())
+        }) else {
+            return;
+        };
         let session = self.sessions[ix].clone();
         if !can_use(&block.session, session.read(cx).config.resume.as_deref()) || !self.embers.using.insert(block.id.clone()) {
             return;
@@ -732,19 +769,6 @@ impl Fleet {
     /// mail answers, and a line when the broker couldn't be asked.
     pub(super) fn pinned_inline(&self, ix: usize, cx: &mut Context<Self>) -> Vec<(SystemTime, AnyElement)> {
         let now = SystemTime::now();
-        let (current, results) = {
-            let s = self.sessions[ix].read(cx);
-            let results: Vec<(SystemTime, String)> = s
-                .transcript
-                .iter()
-                .zip(&s.times)
-                .filter_map(|(e, at)| match e {
-                    Entry::Tool { result: Some((_, text)), .. } if text.contains("shown_id") => Some((*at, text.clone())),
-                    _ => None,
-                })
-                .collect();
-            (s.config.resume.clone(), results)
-        };
         let tz = jiff::tz::TimeZone::system();
         let mut out: Vec<(SystemTime, AnyElement)> = Vec::new();
         for card in &self.embers.list {
@@ -754,16 +778,42 @@ impl Fleet {
         for (at, line) in &self.embers.settled {
             out.push((*at, div().text_xs().text_color(theme::green()).child(SharedString::from(line.clone())).into_any_element()));
         }
-        for block in self.embers.shown.iter().flat_map(|(_, b)| b) {
+        if let Some(e) = &self.embers.error {
+            let what = cards_error(self.embers.mine.as_deref(), &self.embers.list);
+            out.push((now, div().text_xs().text_color(theme::red()).child(SharedString::from(format!("{what}: {e}"))).into_any_element()));
+        }
+        out.extend(self.shown_inline(ix, cx));
+        out
+    }
+
+    /// Conversation `ix`'s mail answers ([`shown_sessions`]), each with when it sits, and a line
+    /// when the broker couldn't be asked. Drawn by the app, never put in the transcript.
+    pub(super) fn shown_inline(&self, ix: usize, cx: &mut Context<Self>) -> Vec<(SystemTime, AnyElement)> {
+        let now = SystemTime::now();
+        let Some(session) = self.sessions.get(ix) else { return Vec::new() };
+        let key = session.entity_id();
+        let (current, sessions, results) = {
+            let s = session.read(cx);
+            let results: Vec<(SystemTime, String)> = s
+                .transcript
+                .iter()
+                .zip(&s.times)
+                .filter_map(|(e, at)| match e {
+                    Entry::Tool { result: Some((_, text)), .. } if text.contains("shown_id") => Some((*at, text.clone())),
+                    _ => None,
+                })
+                .collect();
+            (s.config.resume.clone(), shown_sessions(&s.config, &s.transcript), results)
+        };
+        let mut out: Vec<(SystemTime, AnyElement)> = Vec::new();
+        let blocks = self.embers.shown.iter().filter(|(s, _)| sessions.contains(s)).flat_map(|(_, b)| b);
+        for block in blocks {
             let at = block_time(block, &results).unwrap_or(now);
             out.push((at, self.render_shown_block(block, current.as_deref(), cx)));
         }
-        let cards = cards_error(self.embers.mine.as_deref(), &self.embers.list);
-        let errors = [(cards.as_str(), &self.embers.error), ("Couldn't load the mail answers", &self.embers.shown_error)];
-        for (what, e) in errors {
-            if let Some(e) = e {
-                out.push((now, div().text_xs().text_color(theme::red()).child(SharedString::from(format!("{what}: {e}"))).into_any_element()));
-            }
+        if let Some(e) = self.embers.shown_error.get(&key) {
+            let line = format!("Couldn't load the mail answers: {e}");
+            out.push((now, div().text_xs().text_color(theme::red()).child(SharedString::from(line)).into_any_element()));
         }
         out
     }
@@ -942,6 +992,43 @@ mod tests {
         let sending = EmberCard { state: "sending".into(), ..open };
         assert_eq!(card_actions(&sending), &[CardAction::Dismiss]);
         assert_eq!(MAYBE_SENT_LINE, "This may have been sent — check your Sent Items");
+    }
+
+    /// Mail answers draw in any kagent conversation whose transcript names one (a tool result
+    /// with `shown_id`), not only the pinned one; Use this keys on that conversation's current
+    /// session.
+    #[test]
+    fn shown_blocks_draw_in_any_conversation() {
+        let tool = |text: &str| Entry::Tool {
+            id: "t1".into(),
+            name: "ask mail".into(),
+            summary: String::new(),
+            result: Some((false, text.into())),
+            step: Default::default(),
+        };
+        let named = vec![Entry::User("what came from Dana?".into()), tool(r#"{"shown":true,"shown_id":"abc123"}"#)];
+        let plain = vec![Entry::User("hi".into()), tool("ok")];
+        let config = |pinned: bool, backend: BackendKind| SessionConfig {
+            backend,
+            pinned,
+            resume: Some("ctx-2".into()),
+            earlier: if pinned { vec!["ctx-1".into()] } else { Vec::new() },
+            ..Default::default()
+        };
+        // Any kagent conversation that was shown an answer: its current session.
+        assert_eq!(shown_sessions(&config(false, BackendKind::Kagent), &named), vec!["ctx-2".to_owned()]);
+        // None named: nothing to ask (no call for every conversation).
+        assert!(shown_sessions(&config(false, BackendKind::Kagent), &plain).is_empty());
+        // Not kagent: never.
+        assert!(shown_sessions(&config(false, BackendKind::ClaudeCli), &named).is_empty());
+        // The pinned one: always, its earlier sessions too.
+        assert_eq!(shown_sessions(&config(true, BackendKind::Kagent), &plain), vec!["ctx-1".to_owned(), "ctx-2".to_owned()]);
+        // Not started yet: nothing.
+        let fresh = SessionConfig { resume: None, ..config(false, BackendKind::Kagent) };
+        assert!(shown_sessions(&fresh, &named).is_empty());
+        // Use this in that conversation: only its current session's answers.
+        assert!(can_use("ctx-2", config(false, BackendKind::Kagent).resume.as_deref()));
+        assert!(!can_use("ctx-1", config(false, BackendKind::Kagent).resume.as_deref()));
     }
 
     #[test]

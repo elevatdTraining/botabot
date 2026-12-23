@@ -1073,6 +1073,10 @@ impl Fleet {
         self.sessions[ix].update(cx, |s, _| s.scroll.scroll_to_bottom());
         if switching || was_hidden {
             self.watch_pinned(cx);
+            // Any conversation's mail answers (the pinned one's were just asked for).
+            if self.pinned_ix(cx) != Some(ix) {
+                self.check_shown_in(ix, cx);
+            }
         }
         window.focus(&self.prompt.focus_handle(cx), cx);
         cx.notify();
@@ -1996,13 +2000,15 @@ impl Fleet {
         if several {
             timed.sort_by_key(|(at, m, ix, ..)| (*at, *m, *ix));
         }
-        // The pinned conversation: its ember's cards and the mail answers shown in it, drawn here
-        // between its messages by time (never put in its transcript, so never sent to its model).
-        let pinned = self.selected.filter(|&sel| !several && self.pinned_ix(cx) == Some(sel));
+        // The pinned conversation: its ember's cards and the mail answers shown in it; any other
+        // kagent conversation: the mail answers shown in it. Drawn here between its messages by
+        // time (never put in its transcript, so never sent to its model).
+        let one = self.selected.filter(|_| !several);
         let mut inline: Vec<Option<AnyElement>> = Vec::new();
         let mut slots: Vec<embers_view::Slot> = (0..timed.len()).map(embers_view::Slot::Entry).collect();
-        if let Some(ix) = pinned {
-            let (times, elements): (Vec<SystemTime>, Vec<AnyElement>) = self.pinned_inline(ix, cx).into_iter().unzip();
+        if let Some(ix) = one {
+            let items = if self.pinned_ix(cx) == Some(ix) { self.pinned_inline(ix, cx) } else { self.shown_inline(ix, cx) };
+            let (times, elements): (Vec<SystemTime>, Vec<AnyElement>) = items.into_iter().unzip();
             let entry_times: Vec<SystemTime> = timed.iter().map(|t| t.0).collect();
             slots = embers_view::merge_by_time(&entry_times, &times);
             inline = elements.into_iter().map(Some).collect();
@@ -2045,7 +2051,7 @@ impl Fleet {
             group.iter().zip(&shorts).map(|(&i, short)| (i, short.clone(), self.sessions[i].read(cx).status)).collect();
         let hints = self.hints(cx);
         let (name, ro) = (session.read(cx).config.name.clone(), session.read(cx).config.read_only);
-        let is_pinned = pinned.is_some();
+        let is_pinned = one.is_some_and(|ix| self.pinned_ix(cx) == Some(ix));
         // The pinned conversation is named after the ember, not renamed.
         let title = self.render_title(name, ro || is_pinned, cx);
         let embers_link = if is_pinned { self.render_embers_link(cx) } else { None };
