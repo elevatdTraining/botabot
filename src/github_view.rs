@@ -37,6 +37,10 @@ impl Fleet {
     /// agent tried to use GitHub before it was linked, and maybe name the conversation.
     pub(super) fn watch_turns(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
         let s = session.read(cx);
+        // A demo (charts, embers) is made-up and local: nothing is asked about it.
+        if s.config.demo {
+            return;
+        }
         let (status, kagent) = (s.status, s.config.backend == BackendKind::Kagent);
         let agent = s.config.kagent_agent.clone();
         let context = s.config.resume.clone();
@@ -50,6 +54,7 @@ impl Fleet {
         }
         if turn_ended {
             self.info_after_turn(session, cx);
+            self.pinned_turn_ended(session, cx);
         }
         if kagent {
             self.watch_m365(&agent, context.as_deref(), turn_ended, cx);

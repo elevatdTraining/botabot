@@ -26,6 +26,7 @@ impl Discovery {
             agent_scopes: Default::default(),
             default_scope: Some(self.scope.clone()),
             authority_host: self.authority_host.clone(),
+            approval_scope: None,
         }
     }
 }

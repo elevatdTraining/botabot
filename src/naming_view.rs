@@ -110,7 +110,8 @@ impl Fleet {
     fn naming_target(&self, ix: usize, cx: &App) -> Option<Conversation> {
         let group = self.members(ix, cx);
         let configs: Vec<_> = group.iter().map(|&i| &self.sessions[i].read(cx).config).collect();
-        if configs.iter().any(|c| c.read_only || c.backend != BackendKind::Kagent) {
+        // The pinned conversation is named after the person's ember, never by namer.
+        if configs.iter().any(|c| c.read_only || c.pinned || c.backend != BackendKind::Kagent) {
             return None;
         }
         let lead_ctx = configs.iter().find_map(|c| c.resume.clone().filter(|r| !r.trim().is_empty()));
@@ -253,7 +254,7 @@ impl Fleet {
     pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel) = self.selected else { return };
         let config = &self.sessions[sel].read(cx).config;
-        if config.read_only {
+        if config.read_only || config.pinned {
             return;
         }
         let name = config.name.clone();

@@ -1,0 +1,71 @@
+# The embers' tools on the tools gateway (lab/embers, "Embers" in lab/cluster/README.md): Navi's
+# five tools, served by ms-broker on :8085 (connectors/ms-broker/src/ember_tools.rs), and nothing
+# else on this route.
+#
+#   Navi's sandbox ──MCP──▶ Substrate egress (+ actor token) ──▶ agentgateway "tools" /ember/mcp
+#     allow-list: the five navi_* tools                                         (ember-tools)
+#   ──▶ ms-broker :8085 /mcp (Authorization: the actor token, kept)
+#
+# The broker is its own gate: every request's actor token is resolved with kagent, and anything
+# but an ember's session gets 403 "not an ember session"; the ember's `can` narrows the tools
+# further. So the route keeps Authorization (unlike Exa, Polygon and charts, which drop it) and has
+# no ext_authz: :8084 (the D1 listener) is not involved, and no route here sends its path there.
+# ms-broker's ingress (mail.yaml) admits :8085 from the tools gateway only (egress.py --check).
+#
+# Navi's RemoteMCPServer (`ember`, with actorJwt) and Agent are rendered by lab/embers/ember.py,
+# not kept here. Its harness is claude-ember.yaml: only these five tools are allowed.
+#
+# Nothing in this file is templated: kubectl --context anvil-lab apply -f lab/cluster/embers.yaml
+# (after exa.yaml, which defines the tools Gateway, and mail.yaml).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ember
+  namespace: agentgateway-system
+spec:
+  mcp:
+    prefixMode: Never          # tools keep the broker's names (navi_read_request, …)
+    failureMode: FailClosed
+    targets:
+      - name: ember
+        static:
+          host: ms-broker.mail.svc.cluster.local
+          port: 8085
+          path: /mcp
+          protocol: StreamableHTTP
+---
+# Only Navi's five tools, whatever the server or an agent's definition lists.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: ember-tools
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: agentgateway.dev, kind: AgentgatewayBackend, name: ember}
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "navi_read_request"'
+            - 'mcp.tool.name == "navi_free_busy"'
+            - 'mcp.tool.name == "navi_hold"'
+            - 'mcp.tool.name == "navi_draft_reply"'
+            - 'mcp.tool.name == "navi_ask_sponsor"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ember
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: tools
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /ember/mcp}
+      # No header filter: the broker needs the actor token (Authorization) to know the session.
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: ember}

@@ -172,6 +172,10 @@ impl Fleet {
     fn fetch_info(&mut self, lead: EntityId, cx: &mut Context<Self>) {
         let Some(lead_ix) = self.sessions.iter().position(|s| s.entity_id() == lead) else { return };
         let group = self.members(lead_ix, cx);
+        // A demo's made-up session isn't kagent's: nothing to fetch.
+        if group.iter().any(|&i| self.sessions[i].read(cx).config.demo) {
+            return;
+        }
         let ticket = self.info.epoch.begin(auth::account_epoch());
         let started = Instant::now();
         let members: Vec<Member> = group

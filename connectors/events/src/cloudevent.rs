@@ -37,6 +37,10 @@ pub struct EventData {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Which mailbox or chats an `m365` event was found in ([`crate::m365::SOURCE_NAVI`],
+    /// [`crate::m365::SOURCE_SPONSOR_INBOX`]); no other kind has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Why an event failed [`CloudEvent::validate`].
@@ -92,12 +96,42 @@ impl CloudEvent {
         if self.data.title.as_ref().is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
             return bad("title is too long");
         }
+        if let Some(source) = &self.data.source {
+            let m365 = self.id.split_once(':').is_some_and(|(k, _)| k == M365)
+                && self.r#type.starts_with(&format!("dev.botabot.{M365}."));
+            if !m365 {
+                return bad("only m365 events have a data.source");
+            }
+            match source.as_str() {
+                crate::m365::SOURCE_NAVI => {}
+                crate::m365::SOURCE_SPONSOR_INBOX => {
+                    if self.r#type != crate::m365::MAIL_RECEIVED {
+                        return bad("the sponsor's Inbox has only mail");
+                    }
+                    if !self.data.title.as_deref().is_some_and(crate::m365::is_inbox_title) {
+                        return bad("a sponsor_inbox event's title is `Mail in <name>'s Inbox`, never a subject");
+                    }
+                }
+                _ => return bad("data.source must be navi or sponsor_inbox"),
+            }
+        }
         Ok(())
     }
 }
 
+/// The kind whose events come from ms-broker's Graph source ([`crate::m365`]): its ids are
+/// `m365:<ember>:<Graph id>`. Only it gets the wider id rules.
+const M365: &str = "m365";
+
+/// The longest delivery part of an `m365` id: room for `<ember>:<Graph id>`.
+pub(crate) const MAX_DELIVERY: usize = 192;
+
 fn valid_id(id: &str) -> bool {
     let Some((kind, delivery)) = id.split_once(':') else { return false };
+    if kind == M365 {
+        return (1..=MAX_DELIVERY).contains(&delivery.len())
+            && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'='));
+    }
     !kind.is_empty()
         && kind.bytes().all(|b| b.is_ascii_lowercase())
         && (1..=128).contains(&delivery.len())
@@ -108,7 +142,7 @@ fn valid_type(t: &str) -> bool {
     let Some(rest) = t.strip_prefix("dev.botabot.") else { return false };
     let parts: Vec<&str> = rest.split('.').collect();
     parts.len() == 3
-        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && (parts[0] == M365 || parts[0].bytes().all(|b| b.is_ascii_lowercase()))
         && parts[1..].iter().all(|p| p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
         && parts.iter().all(|p| !p.is_empty())
 }
@@ -192,6 +226,9 @@ mod tests {
     fn valid_sample_passes() {
         sample().validate().unwrap();
         with_title(&"x".repeat(200)).validate().unwrap();
+        // Microsoft 365's: a kind with a digit, `<ember>:<Graph id>` with `=` padding.
+        with_id("m365:navi:AAMk-x_y=").validate().unwrap();
+        with_type("dev.botabot.m365.mail.received").validate().unwrap();
     }
 
     #[test]
@@ -199,6 +236,16 @@ mod tests {
         for bad in [
             with_id(""),
             with_id("noprefix"),
+            with_id("1x:a"),
+            with_id("m365:a/b"),
+            with_id(&format!("m365:{}", "x".repeat(193))),
+            with_type("dev.botabot.9x.mail.received"),
+            // The wider rules are m365's only.
+            with_id("linear:a:b"),
+            with_id("linear:a="),
+            with_id(&format!("linear:{}", "x".repeat(129))),
+            with_id("m366:a"),
+            with_type("dev.botabot.m366.mail.received"),
             with_type("linear.issue.created"),
             with_untrusted(false),
             with_title(&"x".repeat(201)),

@@ -2,7 +2,7 @@
   "permissions": {
     "defaultMode": "dontAsk",
     "disableBypassPermissionsMode": "disable",
-    "allow": ["mcp__mail__list_messages", "mcp__mail__get_message", "mcp__mail__search_messages"],
+    "allow": ["mcp__mail__list_messages", "mcp__mail__get_message", "mcp__mail__search_messages", "mcp__mail__list_events"],
     "deny": [
       "Agent", "Task", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop",
       "TeamCreate", "TeamDelete", "SendMessage", "ListAgents", "Skill", "Workflow",

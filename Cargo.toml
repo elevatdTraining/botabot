@@ -29,6 +29,8 @@ ureq = { version = "3", default-features = false, features = ["rustls", "json"] 
 log = "0.4"
 sha2 = "0.10"
 base64 = "0.22"
+# Ember cards show a hold in local time (already in Cargo.lock through gpui).
+jiff = "1"
 env_logger = "0.11"
 # The show_chart schema: the app re-validates a chart with the same rules as charts-mcp.
 chart-spec = { path = "connectors/chart-spec" }

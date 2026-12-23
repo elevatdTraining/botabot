@@ -5,6 +5,8 @@
 //! receives normalized [`SessionEvent`]s. The UI never knows which transport
 //! is underneath.
 
+pub mod embers;
+pub mod shown;
 pub mod events;
 pub mod hitl;
 pub mod kagent;
@@ -109,6 +111,18 @@ pub struct SessionConfig {
     /// The name came from namer (after a turn, or "Name these for me"): naming may replace it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_named: bool,
+    /// The person's one assistant conversation, pinned at the top of the list: it can't be
+    /// removed, and its embers' cards and mail answers are drawn in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// The pinned conversation's earlier sessions (kagent context ids, oldest first), kept by
+    /// Start fresh so their messages still show above the divider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
+    /// Whose pinned conversation this is (the account's Entra oid; None where sign-in isn't set
+    /// up). Each account has its own; another's is never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// The local chart demo (`BOTABOT_CHART_DEMO=1`): made-up data, never saved to fleet.json.
     #[serde(skip)]
     pub demo: bool,

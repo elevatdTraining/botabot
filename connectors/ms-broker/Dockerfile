@@ -8,7 +8,8 @@ FROM rust:1.95-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY server/Cargo.toml server/Cargo.toml
-# connectors/core and connectors/ms-broker in full; only the manifests of the other connectors.
+# connectors/core, connectors/events and connectors/ms-broker in full; only the manifests of the
+# other connectors.
 COPY connectors connectors
 # The other workspace members only need a target to exist; their code isn't built.
 RUN mkdir -p src server/src && echo 'fn main(){}' | tee src/main.rs server/src/main.rs >/dev/null \

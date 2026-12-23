@@ -13,15 +13,28 @@
 //!   three-step Agent ID exchange ([`agentid`]) -> `authorization: Bearer <agent token>`.
 //! - **Taint and confirmations** (D1, [`taint`]): `:8083` for `delegate-mcp` and `git-broker`,
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
+//! - **Embers' tools** (`:8085`, [`ember_tools`]): the MCP server an ember's session calls, with
+//!   the ember's own Graph token kept here; its records in [`ember_store`].
+//! - **The sponsor's cards** ([`ember_cards`], on `:8080`): approve (mail and chat both sent from
+//!   the sponsor, through "Botabot approvals", with the app's approval token), edit, decline.
+//! - **Waking embers** ([`ember_source`]): every minute, as each ember, its new mail and chat
+//!   messages go to the event broker's `/ingest`; the event broker calls back on `:8086`
+//!   (`POST /ember/wake`), which starts or continues the thread's kagent session as the ember.
 //!
 //! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
 //! unlinked people get nothing; one audit line per decision, never a token.
 
 pub mod agentid;
 pub mod authz;
+pub mod ember;
+pub mod ember_cards;
+pub mod ember_source;
+pub mod ember_store;
+pub mod ember_tools;
 pub mod entra;
 pub mod identity;
 pub mod link;
+pub mod shown;
 pub mod store;
 pub mod taint;
 
@@ -35,8 +48,11 @@ use serde::Deserialize;
 
 pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredential};
 pub use authz::authz_router;
+pub use ember::{Ember, Embers};
+pub use ember_source::ember_wake_router;
+pub use ember_tools::ember_tools_router;
 pub use entra::{Claims, EntraVerifier};
-pub use identity::{Identity, IdentityError, Owner};
+pub use identity::{Identity, IdentityError, Owner, OwnerKind};
 pub use link::link_router;
 pub use store::{Counts, KubeStore, Link, LinkStore, MemoryStore};
 pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
@@ -45,12 +61,15 @@ pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
 pub const USER_ROLE: &str = "Botabot.User";
 /// What a mail agent's token is for. Fixed here: no caller chooses a scope.
 pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+/// What a mail agent that may also read the calendar gets (`CALENDAR_AGENTS`).
+pub const GRAPH_MAIL_CALENDAR_SCOPE: &str =
+    "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
 
 /// What an ext_authz listener hands out tokens for. Each purpose has its own listener, its own
 /// allowed callers and its own scope, all fixed by the broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read`.
+    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read`, plus `Calendars.Read` for `CALENDAR_AGENTS`.
     Mail,
     /// `:8082`, the `delegate` gateway: callers `DELEGATE_FROM`, scope `SERVER_SCOPE`.
     Delegate,
@@ -73,8 +92,9 @@ impl Purpose {
     }
 
     /// The scope of the agent token for this purpose.
-    pub fn scope(self, c: &Config) -> &str {
+    pub fn scope<'a>(self, c: &'a Config, agent: &str) -> &'a str {
         match self {
+            Purpose::Mail if c.calendar_agents.iter().any(|a| a == agent) => GRAPH_MAIL_CALENDAR_SCOPE,
             Purpose::Mail => GRAPH_MAIL_SCOPE,
             Purpose::Delegate => &c.server_scope,
         }
@@ -94,10 +114,16 @@ pub struct Config {
     pub callback_url: String,
     /// `https://login.microsoftonline.com`, or a test stub.
     pub token_base_url: String,
+    /// `https://graph.microsoft.com` (`GRAPH_BASE_URL`, a test override): where the embers' tools
+    /// call Graph, as `<base>/v1.0/...`.
+    pub graph_base_url: String,
     /// How long a started link may wait for its callback.
     pub link_ttl: Duration,
     /// The agents whose sessions may get a mail token (`MAIL_AGENTS`).
     pub mail_agents: Vec<String>,
+    /// The mail agents whose token also carries `Calendars.Read` (`CALENDAR_AGENTS`): the
+    /// agent's Entra identity must hold that consent, so no other agent is asked for it.
+    pub calendar_agents: Vec<String>,
     /// The agents whose sessions may delegate (`DELEGATE_FROM`).
     pub delegate_from: Vec<String>,
     /// The agents whose sessions may call a tool on the charts route (`CHARTS_FROM`).
@@ -119,7 +145,23 @@ pub struct Config {
     /// [`DEFAULT_KAGENT_GATEWAY_URL`]): whether a conversation is the caller's is asked there, with
     /// the caller's own token, as meter does (`/link/taint/summary`).
     pub kagent_gateway_url: String,
+    /// The event broker's in-cluster `/ingest` (`INGEST_URL`, default [`DEFAULT_INGEST_URL`]):
+    /// where the embers' Graph source posts each new message's event.
+    pub ingest_url: String,
+    /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
+    pub embers: Embers,
+    /// "Botabot approvals" (`APPROVALS_APP_ID`, required with `EMBER_IDS`): the agent identity
+    /// whose grant is exactly `Mail.Send ChatMessage.Send Chat.Create`. It sends an ember's
+    /// approved reply from the sponsor who approved it, with that click's own sign-in
+    /// ([`ember_cards`]). Blank when there are no embers.
+    pub approvals_app_id: String,
 }
+
+/// Microsoft Graph.
+pub const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com";
+
+/// The event broker's ingest, in the cluster.
+pub const DEFAULT_INGEST_URL: &str = "http://event-broker.events.svc.cluster.local:8081/ingest";
 
 /// The `kagent` gateway, in the cluster.
 pub const DEFAULT_KAGENT_GATEWAY_URL: &str = "http://kagent.agentgateway-system.svc.cluster.local:8083";
@@ -136,6 +178,12 @@ fn agent_list(setting: Option<&str>, default: &[&str]) -> Vec<String> {
 /// way to send data out (the assistant, with Exa) must never be handed a mail token.
 pub fn mail_agents(setting: Option<&str>) -> Vec<String> {
     agent_list(setting, &["kagent/mail", "kagent/mail-probe"])
+}
+
+/// The mail agents that may also read the calendar: `CALENDAR_AGENTS`, default `kagent/mail`
+/// (not `kagent/mail-probe`, whose identity has no calendar consent).
+pub fn calendar_agents(setting: Option<&str>) -> Vec<String> {
+    agent_list(setting, &["kagent/mail"])
 }
 
 /// The agents that may delegate: `DELEGATE_FROM`, default `kagent/assistant,kagent/probe`.
@@ -177,8 +225,12 @@ impl Config {
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
     /// `BLUEPRINT_ASSERTION_FILE`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
     /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]),
-    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
-    /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
+    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `INGEST_URL` (default
+    /// [`DEFAULT_INGEST_URL`]), `EMBER_IDS` with
+    /// `EMBERS_DIR` (default [`ember::DEFAULT_EMBERS_DIR`]; see [`Embers::load`]) and
+    /// `APPROVALS_APP_ID` (required with `EMBER_IDS`), and
+    /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`) and
+    /// `GRAPH_BASE_URL` (a test override; default `https://graph.microsoft.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         let optional = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let var = |k: &str| -> anyhow::Result<String> {
@@ -217,14 +269,37 @@ impl Config {
             Ok(v)
         };
         let assertion_file = std::path::PathBuf::from(var("BLUEPRINT_ASSERTION_FILE")?);
+        let embers = match optional("EMBER_IDS") {
+            None => Embers::default(),
+            Some(ids) => {
+                let dir = optional("EMBERS_DIR").unwrap_or_else(|| ember::DEFAULT_EMBERS_DIR.into());
+                Embers::load(&ids, std::path::Path::new(&dir))?
+            }
+        };
+        let approvals_app_id = optional("APPROVALS_APP_ID").unwrap_or_default();
+        if embers.iter().next().is_some() && approvals_app_id.is_empty() {
+            bail!("APPROVALS_APP_ID is not set: embers need it (their approved mail is sent through it)");
+        }
+        if !plain_id(&approvals_app_id) {
+            bail!("APPROVALS_APP_ID must be an appId");
+        }
+        if !approvals_app_id.is_empty()
+            && (approvals_app_id == agent_ids.blueprint
+                || agent_ids.map.values().any(|a| *a == approvals_app_id)
+                || embers.iter().any(|e| e.identity == approvals_app_id))
+        {
+            bail!("APPROVALS_APP_ID must be its own agent identity, not the blueprint, an agent's or an ember's");
+        }
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,
             link_app_id,
             callback_url: callback,
             token_base_url: url_setting("TOKEN_BASE_URL", "https://login.microsoftonline.com")?,
+            graph_base_url: url_setting("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL)?,
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
+            calendar_agents: calendar_agents(get("CALENDAR_AGENTS").as_deref()),
             delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
             charts_from: charts_from(get("CHARTS_FROM").as_deref()),
             server_scope: {
@@ -244,9 +319,12 @@ impl Config {
                 if list.is_empty() || !list.iter().all(|c| plain_id(c)) {
                     bail!("PERSON_CLIENTS must list appIds, comma-separated");
                 }
-                if let Some(c) =
-                    list.iter().find(|c| **c == agent_ids.blueprint || agent_ids.map.values().any(|a| a == *c))
-                {
+                if let Some(c) = list.iter().find(|c| {
+                    **c == agent_ids.blueprint
+                        || agent_ids.map.values().any(|a| a == *c)
+                        || embers.iter().any(|e| e.identity == **c)
+                        || **c == approvals_app_id
+                }) {
                     bail!(
                         "PERSON_CLIENTS names {c}, an agent identity or the blueprint: agents never act as the person"
                     );
@@ -256,7 +334,19 @@ impl Config {
             agent_ids,
             assertion_file,
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
+            ingest_url: url_setting("INGEST_URL", DEFAULT_INGEST_URL)?,
+            embers,
+            approvals_app_id,
         })
+    }
+
+    /// `api://<server>/.default`, from `SERVER_SCOPE` (`api://<server>/access_as_user`): what an
+    /// ember's token for the `kagent` gateway is for.
+    pub fn server_default_scope(&self) -> String {
+        match self.server_scope.rsplit_once('/') {
+            Some((api, _)) => format!("{api}/.default"),
+            None => self.server_scope.clone(),
+        }
     }
 
     /// `api://<blueprint>/access_as_user`: what the link asks for, and the person's token is for.
@@ -310,6 +400,10 @@ pub struct Broker<S: LinkStore> {
     slots: Mutex<HashMap<String, Slot>>,
     /// Entra Agent ID: the agents' identities, the SPIRE credential, the caches.
     pub(crate) agents: agentid::Agents,
+    /// The embers' T2s and agent-user tokens.
+    pub(crate) ember_tokens: ember::Tokens,
+    /// One lock per ember request, held while its card changes.
+    pub(crate) ember_locks: ember_store::Locks,
     /// D1: tainted sessions seen, calls held for confirmation, approvals.
     pub(crate) taints: taint::Taints,
 }
@@ -350,6 +444,8 @@ impl<S: LinkStore> Broker<S> {
             pending: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             agents,
+            ember_tokens: ember::Tokens::default(),
+            ember_locks: ember_store::Locks::default(),
             taints: taint::Taints::default(),
         }))
     }
@@ -379,6 +475,19 @@ impl<S: LinkStore> Broker<S> {
         self.token_post(&body).await
     }
 
+    /// Whose session `actor` (the bare actor token) belongs to, with its kind: an ember's when the
+    /// creator's oid is a registered ember's agent user, otherwise a person's (whose link, or its
+    /// absence, decides the rest as before). Every request that names its session by actor token
+    /// comes through here.
+    pub async fn resolve(&self, actor: &str) -> Result<Owner, IdentityError> {
+        let mut owner = self.identity.owner(actor).await?;
+        owner.kind = match self.config.embers.by_oid(&owner.creator) {
+            Some(e) => OwnerKind::Ember(e.name.clone()),
+            None => OwnerKind::Person,
+        };
+        Ok(owner)
+    }
+
     /// Verifies a person's token for the blueprint (audience the blueprint's appId or
     /// `api://<appId>`; no role: the blueprint has none). The oid it names is the person.
     pub(crate) async fn verify_person_token(&self, token: &str) -> Result<Claims, String> {
@@ -388,6 +497,15 @@ impl<S: LinkStore> Broker<S> {
 
     /// Posts `body` as it stands to the tenant's token endpoint, and reads the reply.
     pub(crate) async fn token_post(&self, body: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
+        self.token_post_coded(body).await.map_err(|(e, _)| e)
+    }
+
+    /// [`Broker::token_post`], with a refusal's first AADSTS number (`error_codes`) beside the
+    /// error: a number, safe to show, unlike the description.
+    pub(crate) async fn token_post_coded(
+        &self,
+        body: &[(&str, &str)],
+    ) -> Result<TokenReply, (TokenError, Option<u64>)> {
         let c = &self.config;
         let resp = self
             .http
@@ -396,11 +514,11 @@ impl<S: LinkStore> Broker<S> {
             .send()
             .await
             // without_url: the URL carries nothing secret, but keep the text short.
-            .map_err(|e| TokenError::Unreachable(e.without_url().to_string()))?;
+            .map_err(|e| (TokenError::Unreachable(e.without_url().to_string()), None))?;
         let status = resp.status().as_u16();
-        let data = identity::read_capped(resp, 1 << 20).await.map_err(TokenError::Unreachable)?;
+        let data = identity::read_capped(resp, 1 << 20).await.map_err(|e| (TokenError::Unreachable(e), None))?;
         if status >= 500 {
-            return Err(TokenError::Unreachable(format!("Entra returned {status}")));
+            return Err((TokenError::Unreachable(format!("Entra returned {status}")), None));
         }
         #[derive(Deserialize)]
         struct Raw {
@@ -416,17 +534,19 @@ impl<S: LinkStore> Broker<S> {
             error_codes: Vec<serde_json::Value>,
         }
         let raw: Raw = serde_json::from_slice(&data)
-            .map_err(|_| TokenError::Unreachable(format!("Entra returned {status} with no JSON")))?;
+            .map_err(|_| (TokenError::Unreachable(format!("Entra returned {status} with no JSON")), None))?;
         if status != 200 || !raw.error.is_empty() || raw.access_token.is_empty() {
             let code = if raw.error.is_empty() { format!("HTTP {status}") } else { raw.error };
             // AADSTS65001: nobody consented for this client to this scope.
             let no_consent = raw.error_codes.iter().any(|c| c.as_u64() == Some(65001));
+            let number = raw.error_codes.iter().find_map(|c| c.as_u64());
             // Only the error code, never its description (it can quote what was sent).
-            return Err(match code.as_str() {
+            let e = match code.as_str() {
                 _ if no_consent => TokenError::Consent(format!("{code} (AADSTS65001)")),
                 "invalid_grant" | "interaction_required" | "consent_required" => TokenError::Grant(code),
                 _ => TokenError::Refused(code),
-            });
+            };
+            return Err((e, number));
         }
         Ok(TokenReply {
             access_token: Secret::new(raw.access_token),
@@ -468,6 +588,38 @@ pub enum TokenError {
     Refused(String),
     /// Entra couldn't be reached, or failed.
     Unreachable(String),
+}
+
+/// A logger that never passes on rmcp's `trace` records, whatever `RUST_LOG` says: rmcp logs every
+/// JSON-RPC payload at `trace`, which on the embers' tools listener is mail and chat text and the
+/// tools' arguments. Everything else goes to the inner logger.
+pub struct NoRmcpTrace<L>(pub L);
+
+fn is_rmcp_trace(m: &log::Metadata) -> bool {
+    m.level() == log::Level::Trace && (m.target() == "rmcp" || m.target().starts_with("rmcp::"))
+}
+
+impl<L: log::Log> log::Log for NoRmcpTrace<L> {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        !is_rmcp_trace(m) && self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record) {
+        if !is_rmcp_trace(r.metadata()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// `env_logger` from `RUST_LOG` (`info` by default), behind [`NoRmcpTrace`].
+pub fn init_logging() {
+    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let max = logger.filter();
+    if log::set_boxed_logger(Box::new(NoRmcpTrace(logger))).is_ok() {
+        log::set_max_level(max);
+    }
 }
 
 /// A JSON error body, `{"error": msg}`.

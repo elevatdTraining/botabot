@@ -12,6 +12,7 @@
 //! |---|---|
 //! | no actor token, or kagent doesn't accept it | 401 `no session identity on this request` |
 //! | the session wasn't created by a signed-in person | 403 |
+//! | the session is an ember's (its creator is the ember's agent user) | 403 `embers can't use <purpose>` |
 //! | the session's agent isn't one of the purpose's callers | 403 `<agent> may not use <purpose>` |
 //! | the person hasn't connected Microsoft 365 | 403 [`UNLINKED`] |
 //! | the link no longer works (`invalid_grant`) | 403 [`EXPIRED`] |
@@ -34,7 +35,7 @@ use axum::response::{IntoResponse, Response};
 
 use connector_core::Secret;
 
-use crate::identity::{IdentityError, Owner};
+use crate::identity::{IdentityError, Owner, OwnerKind};
 use crate::store::{Link, LinkStore};
 use crate::{Broker, Cached, PersonToken, Purpose, TokenError, bearer, error_json};
 
@@ -54,7 +55,7 @@ pub fn authz_router<S: LinkStore>(broker: Arc<Broker<S>>, purpose: Purpose) -> R
 }
 
 /// Why a request gets no token.
-enum Denied {
+pub(crate) enum Denied {
     Unlinked,
     /// The person's refresh grant is dead; Entra's error code.
     Expired(String),
@@ -79,7 +80,7 @@ async fn check<S: LinkStore>(State((b, purpose)): State<(Arc<Broker<S>>, Purpose
         audit(purpose, None, "deny-no-actor", "");
         return error_json(StatusCode::UNAUTHORIZED, NO_ACTOR);
     };
-    let owner = match b.identity.owner(actor).await {
+    let owner = match b.resolve(actor).await {
         Ok(o) => o,
         Err(e @ (IdentityError::NoActor | IdentityError::Rejected(_))) => {
             audit(purpose, None, "deny-no-actor", &e.to_string());
@@ -102,6 +103,11 @@ async fn check<S: LinkStore>(State((b, purpose)): State<(Arc<Broker<S>>, Purpose
             );
         }
     };
+    // An ember acts as its own agent user, never on a person's link: refused before anything else.
+    if let OwnerKind::Ember(name) = &owner.kind {
+        audit(purpose, Some(&owner), "deny-ember", name);
+        return error_json(StatusCode::FORBIDDEN, &format!("embers can't use {}", purpose.name()));
+    }
     // Checked before any token is minted: only the purpose's callers (for mail, the agents with
     // no way to send data out) get a token, whoever's session it is.
     if !purpose.callers(b.config()).contains(&owner.agent) {
@@ -178,7 +184,7 @@ async fn token_for<S: LinkStore>(b: &Arc<Broker<S>>, owner: &Owner, purpose: Pur
 /// The person's current token for the blueprint, from their own link only. The token Entra
 /// returns must name `oid`, and the oid it names travels with it ([`PersonToken`]), so one
 /// person's token never reaches another's session.
-async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonToken, Denied> {
+pub(crate) async fn person_token<S: LinkStore>(b: &Broker<S>, oid: &str) -> Result<PersonToken, Denied> {
     let slot = b.slot(oid);
     let mut cached = slot.lock().await;
     if let Some(c) = cached.as_ref()

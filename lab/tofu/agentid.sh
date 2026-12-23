@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Creates and deletes the Entra Agent ID objects that the msgraph provider can't create:
 # the agent identity blueprint (POST /applications needs the `OData-Version: 4.0` header,
-# which msgraph_resource 0.6 never sends), its blueprint principal, and agent identities.
-# tofu runs it from terraform_data provisioners in agents.tf and reads the ids back with
-# msgraph_resource data sources. Run inside `nix develop` after `az login`.
+# which msgraph_resource 0.6 never sends), its blueprint principal, agent identities, and the
+# agent users of embers (embers.tf). tofu runs it from terraform_data provisioners in agents.tf
+# and embers.tf and reads the ids back with msgraph_resource data sources. Run inside
+# `nix develop` after `az login`.
 #
-#   agentid.sh blueprint-apply   <name> <owner-object-ids, comma-separated>
-#   agentid.sh blueprint-destroy <name>
-#   agentid.sh agent-apply       <name> <blueprint name> <sponsor-object-ids, comma-separated>
-#   agentid.sh agent-destroy     <name>
+#   agentid.sh blueprint-apply    <name> <owner-object-ids, comma-separated>
+#   agentid.sh blueprint-destroy  <name>
+#   agentid.sh agent-apply        <name> <blueprint name> <sponsor-object-ids, comma-separated>
+#   agentid.sh agent-destroy      <name>
+#   agentid.sh agent-user-apply   <displayName> <upn> <agent identity object id> <sponsor object id>
+#   agentid.sh agent-user-destroy <upn>
 #
 # apply is idempotent: it looks the object up by displayName first and creates only what's
 # missing, then waits until the object is visible to the lookup agents.tf's data sources use.
@@ -189,10 +192,106 @@ agent_destroy() {
   done <<<"$objs"
 }
 
+# ---------------------------------------------------------------------------
+# Agent users (embers): a user account whose parent is an agent identity, so the agent has a
+# mailbox, a calendar and a Teams presence of its own. Microsoft's docs: Entra Agent ID, "agent
+# users" (https://learn.microsoft.com/entra/agent-id/identity-platform/agent-users) and the Graph
+# agentUser resource (https://learn.microsoft.com/graph/api/resources/agentuser?view=graph-rest-beta).
+# BETA: the agentUser create and its sponsors are /beta only. No passwordProfile and no key: the
+# agent user signs in only through its agent identity (user_fic), never with a secret. The
+# license is assigned by embers.tf (msgraph_resource_action assignLicense), not here.
+# ---------------------------------------------------------------------------
+
+# user_lookup <upn>  →  the match's {id, parent}, one JSON object per line (beta: v1.0 has no
+# identityParentId). Fails (non-zero) if the request fails.
+user_lookup() {
+  graph --method GET --url "$GRAPH/beta/users" \
+    --url-parameters "\$filter=userPrincipalName eq '$1'" "\$select=id,userPrincipalName,identityParentId" \
+    --query 'value[].{id:id, parent:identityParentId}' -o json | jq -c '.[]'
+}
+
+# user_ensure <body> <upn> <agent identity id>: print the agent user's id, creating it if missing.
+# An existing user with that UPN that is NOT this agent identity's child is an error, never reused.
+user_ensure() {
+  local objs parent
+  objs=$(user_lookup "$2") || return 1
+  if [[ -n $objs ]]; then
+    parent=$(jq -r '.parent // empty' <<<"$objs" | head -1)
+    if [[ $parent != "$3" ]]; then
+      echo "user $2 exists but is not agent identity $3's agent user (parent: ${parent:-none})" >&2
+      exit 1
+    fi
+    echo "exists: $(jq -r .id <<<"$objs" | head -1)" >&2
+    jq -r .id <<<"$objs" | head -1
+    return 0
+  fi
+  # POST /beta/users, body exactly:
+  #   {"@odata.type":"#microsoft.graph.agentUser","displayName":"<name>","userPrincipalName":"<upn>",
+  #    "mailNickname":"<local part>","accountEnabled":true,"identityParentId":"<agent identity id>",
+  #    "usageLocation":"US"}
+  # usageLocation is required before a license can be assigned.
+  graph --method POST --url "$GRAPH/beta/users" \
+    --headers "Content-Type=application/json" --body "$1" --query id -o tsv || return 1
+  echo "created" >&2
+}
+
+agent_user_apply() {
+  local name=$1 upn=$2 parent=$3 sponsor=$4 body id i objs
+  body=$(jq -cn --arg name "$name" --arg upn "$upn" --arg nick "${upn%@*}" --arg parent "$parent" '{
+    "@odata.type": "#microsoft.graph.agentUser",
+    displayName: $name,
+    userPrincipalName: $upn,
+    mailNickname: $nick,
+    accountEnabled: true,
+    identityParentId: $parent,
+    usageLocation: "US"
+  }')
+  id=$(retry user_ensure "$body" "$upn" "$parent")
+  [[ -n $id ]] || { echo "no id for agent user $upn" >&2; exit 1; }
+  echo "agent user $upn: $id"
+  # The sponsor, checked first so a re-run doesn't add it twice (Graph refuses a duplicate $ref).
+  # POST /beta/users/{id}/sponsors/$ref  {"@odata.id":"https://graph.microsoft.com/beta/users/<sponsor oid>"}
+  if graph --method GET --url "$GRAPH/beta/users/$id/sponsors" --url-parameters "\$select=id" \
+      --query 'value[].id' -o tsv | grep -qx "$sponsor"; then
+    echo "sponsor $sponsor: exists"
+  else
+    retry graph --method POST --url "$GRAPH/beta/users/$id/sponsors/\$ref" \
+      --headers "Content-Type=application/json" \
+      --body "$(jq -cn --arg s "$GRAPH/beta/users/$sponsor" '{"@odata.id": $s}')" -o none
+    echo "sponsor $sponsor: added"
+  fi
+  for i in $(seq 1 12); do
+    objs=$(user_lookup "$upn") || exit 1
+    [[ -n $objs ]] && { echo "agent user $upn visible"; return 0; }
+    sleep 5
+  done
+  echo "agent user $upn not visible after 60 s" >&2
+  exit 1
+}
+
+# Deletes only agent users (identityParentId set): a person with the same UPN is never touched.
+agent_user_destroy() {
+  local upn=$1 objs obj id
+  objs=$(user_lookup "$upn")
+  while read -r obj; do
+    [[ -n $obj ]] || continue
+    id=$(jq -r .id <<<"$obj")
+    if [[ -z $(jq -r '.parent // empty' <<<"$obj") ]]; then
+      echo "warning: skipping $id: $upn is not an agent user (no identityParentId)" >&2
+      continue
+    fi
+    graph --method DELETE --url "$GRAPH/beta/users/$id" -o none
+    echo "deleted agent user $upn ($id)"
+    purge "$id"
+  done <<<"$objs"
+}
+
 case ${1:-} in
 blueprint-apply) blueprint_apply "$2" "$3" ;;
 blueprint-destroy) blueprint_destroy "$2" ;;
 agent-apply) agent_apply "$2" "$3" "$4" ;;
 agent-destroy) agent_destroy "$2" ;;
-*) sed -n '2,21p' "$0"; exit 1 ;;
+agent-user-apply) agent_user_apply "$2" "$3" "$4" "$5" ;;
+agent-user-destroy) agent_user_destroy "$2" ;;
+*) sed -n '2,24p' "$0"; exit 1 ;;
 esac

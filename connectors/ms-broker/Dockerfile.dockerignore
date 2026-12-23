@@ -6,5 +6,6 @@
 !server/Cargo.toml
 !connectors/core
 !connectors/ms-broker
+!connectors/events
 !connectors/*/Cargo.toml
 connectors/*/target

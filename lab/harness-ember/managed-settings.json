@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "disableBypassPermissionsMode": "disable",
+    "allow": ["mcp__ember__navi_read_request", "mcp__ember__navi_free_busy", "mcp__ember__navi_hold", "mcp__ember__navi_draft_reply", "mcp__ember__navi_ask_sponsor"],
+    "deny": [
+      "Agent", "Task", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop",
+      "TeamCreate", "TeamDelete", "SendMessage", "ListAgents", "Skill", "Workflow",
+      "Bash", "BashOutput", "KillShell", "KillBash", "Monitor", "PowerShell", "REPL", "Sleep",
+      "Read", "Glob", "Grep", "LSP", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead",
+      "EnterWorktree", "ExitWorktree", "EnterPlanMode", "ExitPlanMode", "TodoWrite", "ToolSearch",
+      "WebSearch", "WebFetch", "WebBrowser", "Artifact", "DesignSync", "ReportFindings",
+      "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger", "PushNotification",
+      "SendUserFile", "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool",
+      "ListMcpResources", "ReadMcpResource", "ReadMcpResourceDirTool", "SlashCommand"
+    ]
+  },
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [{"serverName": "ember"}, {"serverName": "kagent_hitl"}],
+  "allowManagedHooksOnly": true,
+  "disableAllHooks": true,
+  "env": {"MCP_TOOL_TIMEOUT": "330000"}
+}

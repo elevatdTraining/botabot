@@ -1,0 +1,27 @@
+# A Claude Code harness for embers (Navi): kagent's own Claude runtime, nothing added, plus Claude
+# Code managed settings (lab/harness-ember/) like claude-noshell's: calls no managed allow rule
+# covers are refused (dontAsk, bypass off; the only allow rules are Navi's five ember tools,
+# mcp__ember__navi_*), every built-in tool is denied and so never offered to the model, only the
+# `ember` and `kagent_hitl` MCP servers load, no hooks run, and an MCP tool call may run 330 s.
+# Used by the embers' Agents (lab/embers/ember.py renders harnessRef claude-ember). The mail agent
+# stays on claude-noshell, whose allow list has only the mail tools: neither harness allows the
+# other's tools. Same Substrate placement and snapshots as `claude-noshell`.
+#
+# Image: kagent wants a digest. It comes from ECR, built by CI (.github/workflows/lab-images.yml)
+# and pinned with lab/cluster/pin-images.sh <commit-sha>. The ECR repository botabot/claude-ember
+# must exist first (botabot_images in ~/anvil/infra/eks/main.tf). Until it is pinned the image
+# line below names no digest: don't apply this file before pin-images.sh has rewritten it.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: claude-ember
+  namespace: kagent
+spec:
+  claude: {}
+  workload:
+    image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/claude-ember:unpinned
+  substrate:
+    snapshotPolicy:
+      location: s3://anvil-lab-substrate-676607241783/kagent/
+    workerPoolRef:
+      name: kagent-default

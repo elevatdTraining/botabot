@@ -6,13 +6,16 @@
 //!   can't clear it. `POST /taint/status {"session"}` answers delegate-mcp: `{"tainted": bool}`.
 //!   `POST /taint/check {actor_token, op, summary}` answers git-broker:
 //!   `{"allow": bool, "message"?}`; ops starting `git push ` or `pull request ` are gated.
+//!   `POST /shown` keeps a mail answer shown to the person instead of the assistant
+//!   ([`crate::shown`]).
 //! - **`:8084`** (the tools gateway's ext_authz, with the request's body): the JSON-RPC body (one
 //!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]; on the Linear
 //!   route, [`LINEAR_PATH`], every tool but [`LINEAR_READS`]). With none,
 //!   the call passes without asking anyone. Otherwise the actor token is resolved to its session;
 //!   untainted, it passes; tainted, each gated call needs a one-shot approval, or the request is
 //!   refused with 403 `needs your confirmation in Botabot: <tool> <summary>` and the call is held
-//!   for the session's creator to confirm. A body that can't be read while tainted is refused, and
+//!   for the session's creator to confirm (for an ember's session, the ember's sponsor: see
+//!   [`Answerer`]). A body that can't be read while tainted is refused, and
 //!   so is an empty POST body (the gateway may have dropped one too big to forward). A call whose
 //!   arguments carry hidden characters ([`is_hidden`]) or that is too long to show whole
 //!   ([`FULL_CHARS`]) is held for the person to see, escaped, and can only be denied.
@@ -66,7 +69,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::authz::NO_ACTOR;
-use crate::identity::{IdentityError, Owner};
+use crate::identity::{IdentityError, Owner, OwnerKind};
 use crate::store::{Counts, LinkStore};
 use crate::{Broker, bearer, error_json};
 
@@ -146,13 +149,56 @@ pub const REFUSED_HIDDEN: &str = "it has hidden characters (shown as ⟨U+…⟩
 /// Why a held call can't be allowed, for the person: it couldn't be shown whole.
 pub const REFUSED_TOO_LONG: &str = "too long to show in full, so it can't be allowed";
 
+/// Who may see and settle a held call: the person whose session it is, or for an ember's session
+/// the ember's sponsor. Both by the verified sign-in's oid, never by a UPN (which can change).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answerer {
+    /// The session creator's oid.
+    Person(String),
+    /// The sponsor's oid (`EMBER_IDS`).
+    Sponsor { ember: String, oid: String },
+}
+
+impl Answerer {
+    fn admits(&self, who: &Who) -> bool {
+        match self {
+            Answerer::Person(oid) => who.oid == oid,
+            Answerer::Sponsor { oid, .. } => !oid.is_empty() && who.oid == oid,
+        }
+    }
+
+    fn ember(&self) -> Option<String> {
+        match self {
+            Answerer::Person(_) => None,
+            Answerer::Sponsor { ember, .. } => Some(ember.clone()),
+        }
+    }
+}
+
+/// The person asking to see or settle held calls: their verified Botabot sign-in's oid.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Who<'a> {
+    pub oid: &'a str,
+}
+
+impl<'a> Who<'a> {
+    pub(crate) fn of(claims: &'a crate::Claims) -> Who<'a> {
+        Who { oid: &claims.oid }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn oid(oid: &'a str) -> Who<'a> {
+        Who { oid }
+    }
+}
+
 /// A call held for the person's confirmation.
 #[derive(Clone, Debug)]
 pub(crate) struct Held {
     pub id: String,
     pub session: String,
-    /// The session creator's oid: the only person who may see or confirm it.
-    pub person: String,
+    /// The only one who may see or confirm it.
+    pub answerer: Answerer,
     pub tool: String,
     pub summary: String,
     full: String,
@@ -171,6 +217,9 @@ pub(crate) struct Held {
 pub(crate) struct HeldView {
     id: String,
     session: String,
+    /// Set when the session is an ember's (the viewer is its sponsor): the ember's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ember: Option<String>,
     tool: String,
     /// One line, at most [`SUMMARY_CHARS`]; ends with `…` when cut.
     summary: String,
@@ -317,9 +366,9 @@ impl Taints {
         self.counting.load(Ordering::SeqCst)
     }
 
-    /// Holds a call for `person` to confirm, unless the same call is already held. Whether it is
+    /// Holds a call for `to` to confirm, unless the same call is already held. Whether it is
     /// newly held (and so counted): not when an unanswered card already counted the same call.
-    pub(crate) fn hold(&self, session: &str, person: &str, call: &Call, now: Instant) -> bool {
+    pub(crate) fn hold(&self, session: &str, to: &Answerer, call: &Call, now: Instant) -> bool {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
         if st.held.values().any(|h| h.fingerprint == call.fingerprint) {
@@ -332,7 +381,7 @@ impl Taints {
             Held {
                 id,
                 session: session.to_string(),
-                person: person.to_string(),
+                answerer: to.clone(),
                 tool: call.tool.clone(),
                 summary: call.summary.clone(),
                 full: call.full.clone(),
@@ -346,18 +395,18 @@ impl Taints {
         counted
     }
 
-    /// How many of `person`'s calls in `session` wait for their answer now: held calls and the
+    /// How many of `who`'s calls in `session` wait for their answer now: held calls and the
     /// calls of unanswered batches, each call once (a call both held and on a card is one).
-    pub(crate) fn pending_in(&self, session: &str, person: &str, now: Instant) -> u64 {
+    pub(crate) fn pending_in(&self, session: &str, who: &Who, now: Instant) -> u64 {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
         let mut calls: HashSet<&str> = st
             .held
             .values()
-            .filter(|h| h.session == session && h.person == person)
+            .filter(|h| h.session == session && h.answerer.admits(who))
             .map(|h| h.fingerprint.as_str())
             .collect();
-        for b in st.batches.values().filter(|b| b.session == session && b.person == person && b.answer.is_none()) {
+        for b in st.batches.values().filter(|b| b.session == session && b.person == who.oid && b.answer.is_none()) {
             calls.extend(b.calls.iter().map(|c| c.fingerprint.as_str()));
         }
         calls.len() as u64
@@ -385,19 +434,20 @@ impl Taints {
         missing
     }
 
-    /// `person`'s held calls and the calls of their unanswered batches (one entry per call, id
-    /// `<batch>-<n>`), oldest first.
-    pub(crate) fn held_for(&self, person: &str, now: Instant) -> Vec<HeldView> {
+    /// `who`'s held calls (their own sessions', and those of the embers they sponsor) and the
+    /// calls of their unanswered batches (one entry per call, id `<batch>-<n>`), oldest first.
+    pub(crate) fn held_for(&self, who: &Who, now: Instant) -> Vec<HeldView> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
         let mut mine: Vec<(Instant, usize, HeldView)> = st
             .held
             .values()
-            .filter(|h| h.person == person)
+            .filter(|h| h.answerer.admits(who))
             .map(|h| {
                 let view = HeldView {
                     id: h.id.clone(),
                     session: h.session.clone(),
+                    ember: h.answerer.ember(),
                     tool: h.tool.clone(),
                     summary: h.summary.clone(),
                     full: h.full.clone(),
@@ -411,11 +461,12 @@ impl Taints {
                 (h.until, 0, view)
             })
             .collect();
-        for b in st.batches.values().filter(|b| b.person == person && b.answer.is_none()) {
+        for b in st.batches.values().filter(|b| b.person == who.oid && b.answer.is_none()) {
             for (n, c) in b.calls.iter().enumerate() {
                 let view = HeldView {
                     id: format!("{}-{n}", b.id),
                     session: b.session.clone(),
+                    ember: None,
                     tool: c.tool.clone(),
                     summary: c.summary.clone(),
                     full: c.full.clone(),
@@ -486,15 +537,15 @@ impl Taints {
         Some((id, n))
     }
 
-    /// Answers `person`'s unanswered batch `id`: allowed, each of its calls passes once. Returns
+    /// Answers `who`'s unanswered batch `id`: allowed, each of its calls passes once. Returns
     /// the batch, whether a `request_approval` call was waiting for the answer (and so got it), and
     /// how many calls this answer decides for the counts: the ones the batch counted as held, and
     /// the gate-held copies settled with it (each call once).
     /// `None` when there's no such batch for this person (someone else's included).
-    pub(crate) fn answer(&self, person: &str, id: &str, allow: bool, now: Instant) -> Option<(Batch, bool, u64)> {
+    pub(crate) fn answer(&self, who: &Who, id: &str, allow: bool, now: Instant) -> Option<(Batch, bool, u64)> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
-        let b = st.batches.get_mut(id).filter(|b| b.person == person && b.answer.is_none())?;
+        let b = st.batches.get_mut(id).filter(|b| b.person == who.oid && b.answer.is_none())?;
         b.answer = Some(allow);
         let (batch, waiting) = (b.clone(), b.waiters > 0);
         // The same calls held by the gate are answered with the batch: no second card.
@@ -550,15 +601,15 @@ impl Taints {
         }
     }
 
-    /// Settles `person`'s held call `id`: allowed, the same call passes once; denied, it's dropped.
+    /// Settles `who`'s held call `id`: allowed, the same call passes once; denied, it's dropped.
     /// Returns it and whether this decision counts (not when an unanswered card counted the call:
     /// the card's answer does). [`Settle::NotFound`] when there's no such call for this person
     /// (someone else's id included); [`Settle::CannotAllow`] for an Allow of a call that can only
     /// be denied (it stays held).
-    pub(crate) fn confirm(&self, person: &str, id: &str, allow: bool, now: Instant) -> Result<(Held, bool), Settle> {
+    pub(crate) fn confirm(&self, who: &Who, id: &str, allow: bool, now: Instant) -> Result<(Held, bool), Settle> {
         let mut st = self.state.lock().unwrap();
         st.expire(now);
-        let Some(h) = st.held.get(id).filter(|h| h.person == person) else {
+        let Some(h) = st.held.get(id).filter(|h| h.answerer.admits(who)) else {
             return Err(Settle::NotFound);
         };
         if let (true, Some(why)) = (allow, h.refused) {
@@ -749,8 +800,8 @@ fn one_line(s: &str) -> String {
 }
 
 /// `s` exactly, but with hidden characters and odd whitespace escaped ([`visible`]), cut to `max`
-/// characters; and whether it was cut.
-fn shown(s: &str, max: usize) -> (String, bool) {
+/// characters; and whether it was cut. The embers' tools show mail and chat text with it too.
+pub(crate) fn shown(s: &str, max: usize) -> (String, bool) {
     let mut out = String::new();
     for c in s.chars() {
         visible(c, &mut out);
@@ -1008,6 +1059,7 @@ pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/taint/status", post(status::<S>))
         .route("/approval", post(ask_approval::<S>))
         .route("/approval/{id}", get(approval_status::<S>))
+        .route("/shown", post(crate::shown::show::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -1021,11 +1073,24 @@ struct TaintBody {
 }
 
 /// `namespace/name`, each part letters, digits, `-` and `.`.
-fn agent_name(a: &str) -> bool {
+pub(crate) fn agent_name(a: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty() && p.len() <= 253 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
     a.split_once('/').is_some_and(|(ns, name)| part(ns) && part(name))
+}
+
+/// Marks `session` tainted for good: persisted in the store first (so a restart can't clear it),
+/// then remembered here. `POST /taint` and a shown answer's "Use this" ([`crate::shown`]) both
+/// taint through this.
+pub(crate) async fn mark_tainted<S: LinkStore>(
+    b: &Broker<S>,
+    session: &str,
+    agent: Option<&str>,
+) -> anyhow::Result<()> {
+    b.store().taint(session, agent).await?;
+    b.taints.tainted.lock().unwrap().insert(session.to_string());
+    Ok(())
 }
 
 async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
@@ -1042,11 +1107,10 @@ async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             );
         }
     };
-    if let Err(e) = b.store().taint(&session, agent.as_deref()).await {
+    if let Err(e) = mark_tainted(&b, &session, agent.as_deref()).await {
         log::error!("audit session={} decision=taint-failed error={e:#}", session.escape_default());
         return error_json(StatusCode::BAD_GATEWAY, "couldn't record the taint");
     }
-    b.taints.tainted.lock().unwrap().insert(session.clone());
     log::info!("audit session={} decision=tainted", session.escape_default());
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1099,6 +1163,10 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             };
         }
     };
+    let Some(to) = answerer(&b, &owner) else {
+        audit(&owner.session, &owner.creator, kind, "deny-no-sponsor");
+        return deny(NO_SPONSOR);
+    };
     match is_tainted(&b, &owner.session).await {
         Ok(false) => {
             audit(&owner.session, &owner.creator, kind, "allow-untainted");
@@ -1112,7 +1180,7 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             let calls = [call];
             let now = Instant::now();
             if calls[0].refused.is_some() {
-                let new = b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+                let new = b.taints.hold(&owner.session, &to, &calls[0], now);
                 audit(&owner.session, &owner.creator, kind, "held-refused");
                 count(&b, &owner.session, held(new.into()));
                 return deny(&calls[0].message());
@@ -1121,7 +1189,7 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
                 audit(&owner.session, &owner.creator, kind, "allow-confirmed");
                 return allow();
             }
-            let new = b.taints.hold(&owner.session, &owner.creator, &calls[0], now);
+            let new = b.taints.hold(&owner.session, &to, &calls[0], now);
             audit(&owner.session, &owner.creator, kind, "held");
             count(&b, &owner.session, held(new.into()));
             deny(&calls[0].message())
@@ -1214,6 +1282,12 @@ async fn ask_approval<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes
             );
         }
     };
+    // An ember's session never reaches here (the delegate gateway refuses it); if one did, its
+    // creator is no person who could answer the card.
+    if b.config().embers.by_oid(&person).is_some() {
+        log::info!("audit session={} decision=approval-refused-ember", session.escape_default());
+        return error_json(StatusCode::FORBIDDEN, "approval is asked only in a session a person started in Botabot");
+    }
     match is_tainted(&b, session).await {
         Ok(false) => {
             audit(session, &person, &tools, "approval-not-needed");
@@ -1283,8 +1357,22 @@ enum OwnerError {
     Down(String),
 }
 
+/// The refusal when an ember's session has no sponsor to hold its calls for.
+pub const NO_SPONSOR: &str = "this ember has no sponsor on record, so its calls can't be held for anyone";
+
+/// Who settles `owner`'s held calls: the person, or for an ember's session its sponsor. `None`
+/// (fail closed: the caller refuses) for an ember the registry doesn't know.
+pub(crate) fn answerer<S: LinkStore>(b: &Broker<S>, owner: &Owner) -> Option<Answerer> {
+    match &owner.kind {
+        OwnerKind::Person => Some(Answerer::Person(owner.creator.clone())),
+        OwnerKind::Ember(name) => {
+            b.config().embers.get(name).map(|e| Answerer::Sponsor { ember: name.clone(), oid: e.sponsor_oid.clone() })
+        }
+    }
+}
+
 async fn owner<S: LinkStore>(b: &Broker<S>, actor: &str) -> Result<Owner, OwnerError> {
-    match b.identity.owner(actor).await {
+    match b.resolve(actor).await {
         Ok(o) => Ok(o),
         Err(e @ (IdentityError::NoActor | IdentityError::Rejected(_))) => {
             log::info!("audit decision=deny-no-actor detail={}", e.to_string().escape_default());
@@ -1332,6 +1420,10 @@ async fn tools_check<S: LinkStore>(
         Err(OwnerError::Down(m)) => return error_json(StatusCode::BAD_GATEWAY, &m),
     };
     let (session, person) = (owner.session.as_str(), owner.creator.as_str());
+    let Some(to) = answerer(&b, &owner) else {
+        audit(session, person, "-", "deny-no-sponsor");
+        return error_json(StatusCode::FORBIDDEN, NO_SPONSOR);
+    };
     let tools = match &calls {
         Ok(c) => c.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(","),
         Err(()) => "-".into(),
@@ -1361,7 +1453,7 @@ async fn tools_check<S: LinkStore>(
     if let Some(first) = refused.first() {
         let mut new = 0;
         for c in &refused {
-            new += u64::from(b.taints.hold(session, person, c, now));
+            new += u64::from(b.taints.hold(session, &to, c, now));
             audit(session, person, log_name(&c.tool), "held-refused");
         }
         count(&b, session, held(new));
@@ -1374,7 +1466,7 @@ async fn tools_check<S: LinkStore>(
     };
     let mut new = 0;
     for c in &missing {
-        new += u64::from(b.taints.hold(session, person, c, now));
+        new += u64::from(b.taints.hold(session, &to, c, now));
         audit(session, person, log_name(&c.tool), "held");
     }
     count(&b, session, held(new));
@@ -1428,12 +1520,12 @@ mod tests {
             .ask("s", "oid-a", vec![call(json!({"q": 1})), call(json!({"q": 1})), call(json!({"q": 2}))], "r", now)
             .unwrap();
         assert_eq!(n, 2);
-        let mine = t.held_for("oid-a", now);
+        let mine = t.held_for(&Who::oid("oid-a"), now);
         assert_eq!(mine.len(), 2);
         assert!(mine.iter().all(|v| v.batch.as_deref() == Some(id.as_str())));
-        assert!(t.held_for("oid-b", now).is_empty());
-        assert!(t.answer("oid-b", &id, true, now).is_none());
-        let (b, waiting, _) = t.answer("oid-a", &id, true, now).unwrap();
+        assert!(t.held_for(&Who::oid("oid-b"), now).is_empty());
+        assert!(t.answer(&Who::oid("oid-b"), &id, true, now).is_none());
+        let (b, waiting, _) = t.answer(&Who::oid("oid-a"), &id, true, now).unwrap();
         assert_eq!((b.calls.len(), waiting), (2, false));
         assert!(t.take_approvals(&[call(json!({"q": 1}))], now).is_empty());
         assert!(t.take_approvals(&[call(json!({"q": 2}))], now).is_empty());
@@ -1448,13 +1540,13 @@ mod tests {
     fn held_calls_and_approvals_expire_after_a_day() {
         let t = Taints::default();
         let now = Instant::now();
-        t.hold("s", "oid-a", &call(json!({"q": 1})), now);
-        assert_eq!(t.held_for("oid-a", now + PENDING_TTL - Duration::from_secs(1)).len(), 1);
-        assert!(t.held_for("oid-a", now + PENDING_TTL).is_empty());
+        t.hold("s", &Answerer::Person("oid-a".into()), &call(json!({"q": 1})), now);
+        assert_eq!(t.held_for(&Who::oid("oid-a"), now + PENDING_TTL - Duration::from_secs(1)).len(), 1);
+        assert!(t.held_for(&Who::oid("oid-a"), now + PENDING_TTL).is_empty());
 
-        t.hold("s", "oid-a", &call(json!({"q": 2})), now);
-        let id = t.held_for("oid-a", now)[0].id.clone();
-        assert!(t.confirm("oid-a", &id, true, now).is_ok());
+        t.hold("s", &Answerer::Person("oid-a".into()), &call(json!({"q": 2})), now);
+        let id = t.held_for(&Who::oid("oid-a"), now)[0].id.clone();
+        assert!(t.confirm(&Who::oid("oid-a"), &id, true, now).is_ok());
         let calls = [call(json!({"q": 2}))];
         assert_eq!(t.take_approvals(&calls, now + PENDING_TTL).len(), 1, "a day-old approval was used");
     }

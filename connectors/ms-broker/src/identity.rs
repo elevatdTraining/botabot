@@ -19,13 +19,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
-/// Who a request is for: the kagent session it came from, the person who created that session
-/// (their Entra object id), and the agent running it (`namespace/name`).
+/// Who a request is for: the kagent session it came from, who created that session (their Entra
+/// object id), the agent running it (`namespace/name`), and whether the creator is a person or an
+/// ember's agent user. [`Identity::owner`] knows no embers and always says [`OwnerKind::Person`];
+/// [`crate::Broker::resolve`] sets the kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub session: String,
     pub creator: String,
     pub agent: String,
+    pub kind: OwnerKind,
+}
+
+/// Whose a session is: a person's, or an ember's (its name), when the creator's oid is that
+/// ember's agent user. An ember's session never gets a person's token, nor a person's an ember's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerKind {
+    Person,
+    Ember(String),
 }
 
 /// Why a request has no owner. Each maps to one answer at the gateway.
@@ -127,7 +138,7 @@ impl Identity {
         }
         let creator = self.creator_of(&session, &ns, &name).await?;
         let creator = person_from_creator(&creator, &self.issuer)?;
-        Ok(Owner { session, creator, agent: format!("{ns}/{name}") })
+        Ok(Owner { session, creator, agent: format!("{ns}/{name}"), kind: OwnerKind::Person })
     }
 
     /// The person (Entra oid) who created `session` of `agent` (`namespace/name`), from kagent's
@@ -600,7 +611,15 @@ mod tests {
         let id = Identity::new(&url, token_file.to_str().unwrap(), ISSUER);
 
         let o = id.owner(&actor("actor-tok")).await.unwrap();
-        assert_eq!(o, Owner { session: "s2".into(), creator: "oid-123".into(), agent: "kagent/coder".into() });
+        assert_eq!(
+            o,
+            Owner {
+                session: "s2".into(),
+                creator: "oid-123".into(),
+                agent: "kagent/coder".into(),
+                kind: OwnerKind::Person
+            }
+        );
         let saw_now = saw.lock().unwrap().clone();
         assert!(saw_now[0].ends_with(&format!("Bearer {}", actor("actor-tok"))), "{saw_now:?}");
         assert!(saw_now[1].ends_with("Bearer sa-token"), "{saw_now:?}");
