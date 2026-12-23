@@ -25,6 +25,8 @@ pub struct Claims {
     /// The app the token was issued to: `azp` (v2 tokens) or `appid` (v1). An agent identity's
     /// on-behalf-of token names the person's `oid` too; only this tells them apart.
     pub client: Option<String>,
+    /// When it was issued (`iat`, seconds since the epoch), if it says.
+    pub iat: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +43,8 @@ struct RawClaims {
     azp: Option<String>,
     #[serde(default)]
     appid: Option<String>,
+    #[serde(default)]
+    iat: Option<u64>,
 }
 
 struct Keys {
@@ -134,7 +138,13 @@ impl EntraVerifier {
         {
             return Err(format!("your account doesn't have the {role} role"));
         }
-        Ok(Claims { oid: c.oid, upn: c.upn.or(c.preferred_username), roles: c.roles, client: c.azp.or(c.appid) })
+        Ok(Claims {
+            oid: c.oid,
+            upn: c.upn.or(c.preferred_username),
+            roles: c.roles,
+            client: c.azp.or(c.appid),
+            iat: c.iat,
+        })
     }
 }
 
@@ -186,8 +196,15 @@ mod tests {
         let c = v.verify(&jwt(good()), AUD, ROLE).await.unwrap();
         assert_eq!(
             c,
-            Claims { oid: "oid-1".into(), upn: Some("sam@example.com".into()), roles: vec![ROLE.into()], client: None }
+            Claims {
+                oid: "oid-1".into(),
+                upn: Some("sam@example.com".into()),
+                roles: vec![ROLE.into()],
+                client: None,
+                iat: c.iat,
+            }
         );
+        assert!(c.iat.is_some_and(|t| t.abs_diff(testutil::now()) < 5), "{:?}", c.iat);
         // The client: azp (v2), or appid (v1).
         let c = v.verify(&with(json!({"azp": "app-2"})), AUD, ROLE).await.unwrap();
         assert_eq!(c.client.as_deref(), Some("app-2"));

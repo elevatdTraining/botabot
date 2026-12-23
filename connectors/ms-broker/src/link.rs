@@ -90,6 +90,16 @@ fn random(n: usize) -> Vec<u8> {
 /// `PERSON_CLIENTS` (its `azp`, or `appid` in a v1 token): an agent identity's on-behalf-of token
 /// carries the person's oid, the server API's audience and their role too, and is refused (403),
 /// as is the blueprint's, whatever the setting says.
+/// Whether `client` (a token's `azp` or `appid`) is one of `PERSON_CLIENTS` and no agent's: not
+/// the blueprint, an agent identity, an ember's or Botabot approvals.
+pub(crate) fn is_person_client(c: &crate::Config, client: &str) -> bool {
+    let agent = client == c.agent_ids.blueprint
+        || c.agent_ids.map.values().any(|a| a == client)
+        || c.embers.iter().any(|e| e.identity == client)
+        || (!c.approvals_app_id.is_empty() && client == c.approvals_app_id);
+    !client.is_empty() && !agent && c.person_clients.iter().any(|p| p == client)
+}
+
 pub(crate) async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> Result<crate::Claims, Box<Response>> {
     let Some(token) = bearer(headers) else {
         return Err(Box::new(error_json(StatusCode::UNAUTHORIZED, "sign in to Botabot first")));
@@ -98,13 +108,8 @@ pub(crate) async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> 
         b.entra.verify(token, &b.config().entra_audience, USER_ROLE).await.map_err(|e| {
             Box::new(error_json(StatusCode::UNAUTHORIZED, &format!("your sign-in isn't valid here: {e}")))
         })?;
-    let c = b.config();
     let client = claims.client.as_deref().unwrap_or("");
-    let agent = client == c.agent_ids.blueprint
-        || c.agent_ids.map.values().any(|a| a == client)
-        || c.embers.iter().any(|e| e.identity == client)
-        || (!c.approvals_app_id.is_empty() && client == c.approvals_app_id);
-    if agent || !c.person_clients.iter().any(|p| p == client) {
+    if !is_person_client(b.config(), client) {
         log::info!(
             "audit person={} client={} decision=deny-not-the-person",
             claims.oid,

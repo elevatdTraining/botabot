@@ -193,9 +193,24 @@ async fn call(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>) 
 }
 
 async fn send(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>, body: String) -> Reply {
+    send_with(app, method, uri, bearer, &[], body).await
+}
+
+/// [`send`], with `extra` headers too.
+async fn send_with(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    extra: &[(&str, &str)],
+    body: String,
+) -> Reply {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(b) = bearer {
         req = req.header("authorization", format!("Bearer {b}"));
+    }
+    for (k, v) in extra {
+        req = req.header(*k, *v);
     }
     if !body.is_empty() {
         req = req.header("content-type", "application/json");
@@ -205,6 +220,19 @@ async fn send(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>, 
     let headers = resp.headers().clone();
     let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     Reply { status, headers, body }
+}
+
+/// `POST /link/ember/cards/{card}/approve` with `bearer` and, when given, the approval token.
+async fn approve_call(
+    b: &Arc<Broker<MemoryStore>>,
+    card: &str,
+    bearer: &str,
+    approval: Option<&str>,
+    body: String,
+) -> Reply {
+    let extra: Vec<(&str, &str)> = approval.map(|a| ("x-botabot-approval-token", a)).into_iter().collect();
+    let uri = format!("/link/ember/cards/{card}/approve");
+    send_with(link_router(b.clone()), "POST", &uri, Some(bearer), &extra, body).await
 }
 
 impl Lab {
@@ -4642,10 +4670,29 @@ impl NaviLab {
         body
     }
 
-    /// An approve as `oid`.
+    /// An approve as `oid`: their Botabot sign-in as the bearer, and their approval token.
     async fn approve(&self, oid: &str, card: &str, body: Option<Value>) -> Reply {
         let body = self.approve_body(card, body).await;
-        self.person_call(Some(oid), "POST", &format!("/link/ember/cards/{card}/approve"), Some(body)).await
+        let (bearer, approval) = (self.sign_in(oid), self.approval(oid));
+        approve_call(&self.lab.broker, card, &bearer, Some(&approval), body.to_string()).await
+    }
+
+    /// `oid`'s approval token: the Botabot app's own token for the blueprint
+    /// (`api://<blueprint>/access_as_user`), just acquired, as the app sends it on approve.
+    fn approval(&self, oid: &str) -> String {
+        self.approval_with(oid, json!({}))
+    }
+
+    /// [`NaviLab::approval`] with `claims` merged over it.
+    fn approval_with(&self, oid: &str, claims: Value) -> String {
+        let mut c = json!({ "aud": BLUEPRINT, "oid": oid, "azp": BOTABOT_APP, "scp": "access_as_user" });
+        for (k, v) in claims.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let token = jwt(c);
+        self.lab.entra.users.lock().unwrap().insert(token.clone(), oid.into());
+        self.lab.entra.secrets.lock().unwrap().push(token.clone());
+        token
     }
 
     async fn decline(&self, oid: &str, card: &str) -> Reply {
@@ -4780,9 +4827,9 @@ async fn approve_uses_only_the_clicks_token() {
         let n = navi_lab().await.with_card(channel).await;
         // Sam has a stored Microsoft 365 link: it's never read on this path.
         n.lab.linked(SPONSOR_OID).await;
-        let token = n.sign_in(SPONSOR_OID);
+        let (token, approval) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
         let body = n.approve_body("card-1", None).await;
-        let r = n.call_with(Some(&token), "POST", "/link/ember/cards/card-1/approve", Some(body)).await;
+        let r = approve_call(&n.lab.broker, "card-1", &token, Some(&approval), body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "{channel:?}: {}", r.body);
         assert_eq!(r.json()["state"], "approved");
         // T1 for Botabot approvals, then one OBO: its own client id, exactly the click's token.
@@ -4792,7 +4839,7 @@ async fn approve_uses_only_the_clicks_token() {
         assert_eq!(obo.len(), 1, "{forms:?}");
         assert_eq!(obo[0]["client_id"], APPROVALS_ID);
         assert_eq!(obo[0]["scope"], scope);
-        assert_eq!(obo[0]["assertion"], token, "not the click's own token");
+        assert_eq!(obo[0]["assertion"], approval, "not the click's own approval token");
         assert_eq!(obo[0]["requested_token_use"], "on_behalf_of");
         // The stored link: never refreshed.
         assert!(!n.lab.entra.grants().iter().any(|g| g == "refresh_token"), "{:?}", n.lab.entra.grants());
@@ -4801,8 +4848,8 @@ async fn approve_uses_only_the_clicks_token() {
         // A second approve (another card) does its own OBO: the token isn't cached.
         n.put_card("card-2", "req-1", n.stored("card-1").await.draft).await;
         let body = n.approve_body("card-2", None).await;
-        let again = n.sign_in(SPONSOR_OID);
-        let r = n.call_with(Some(&again), "POST", "/link/ember/cards/card-2/approve", Some(body)).await;
+        let (bearer, again) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
+        let r = approve_call(&n.lab.broker, "card-2", &bearer, Some(&again), body.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let obo = n.obo_forms();
         assert_eq!(obo.len(), 2, "cached: {obo:?}");
@@ -4843,6 +4890,75 @@ async fn approve_uses_only_the_clicks_token() {
             assert!(!lines.iter().any(|l| l.contains(s.as_str())), "a token reached the log");
         }
     }
+}
+
+/// Approve needs the app's approval token (the sponsor's own token for the blueprint) beside its
+/// bearer: without it, or with one that isn't a fresh, valid blueprint token from the Botabot
+/// app, nothing is exchanged or sent and the card stays Open.
+#[tokio::test]
+async fn approve_needs_the_approval_token() {
+    testutil::log_lines();
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let body = || async { n.approve_body("card-1", None).await.to_string() };
+    let bearer = n.sign_in(SPONSOR_OID);
+    let old = testutil::now() - 11 * 60;
+    let refused = [
+        (None, StatusCode::UNAUTHORIZED),
+        // The server API's token (the bearer itself) isn't one for the blueprint.
+        (Some(bearer.clone()), StatusCode::UNAUTHORIZED),
+        (Some(n.approval_with(SPONSOR_OID, json!({"iat": old, "nbf": old}))), StatusCode::UNAUTHORIZED),
+        (Some(n.approval_with(SPONSOR_OID, json!({"iat": null}))), StatusCode::UNAUTHORIZED),
+        (Some("not-a-token".to_string()), StatusCode::UNAUTHORIZED),
+        // A blueprint token for Sam that an agent identity holds, or one from Navi: not the app's.
+        (Some(n.approval_with(SPONSOR_OID, json!({"azp": NAVI_ID}))), StatusCode::FORBIDDEN),
+        (Some(n.approval_with(SPONSOR_OID, json!({"azp": "some-other-app"}))), StatusCode::FORBIDDEN),
+    ];
+    for (approval, status) in refused {
+        let r = approve_call(&n.lab.broker, "card-1", &bearer, approval.as_deref(), body().await).await;
+        assert_eq!(r.status, status, "{approval:?}: {}", r.body);
+        assert!(r.json()["error"].is_string(), "{}", r.body);
+    }
+    assert!(n.obo_forms().is_empty());
+    assert!(n.sends().is_empty());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    // Never logged.
+    let lines = testutil::log_lines();
+    let secrets = n.lab.entra.secrets.lock().unwrap().clone();
+    for s in &secrets {
+        assert!(!lines.iter().any(|l| l.contains(s.as_str())), "a token reached the log");
+    }
+    // With it, the same approve goes through.
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::OK);
+}
+
+/// The approval token must name the caller: Jamie's token beside Sam's bearer is refused.
+#[tokio::test]
+async fn approval_token_must_match_the_caller() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let (bearer, jamies) = (n.sign_in(SPONSOR_OID), n.approval(JAMIE_OID));
+    let body = n.approve_body("card-1", None).await.to_string();
+    let r = approve_call(&n.lab.broker, "card-1", &bearer, Some(&jamies), body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(n.obo_forms().is_empty());
+    assert!(n.sends().is_empty());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+}
+
+/// The OBO's assertion is the approval token, never the bearer (whose audience is Botabot's server
+/// API, which Entra refuses for an agent identity: AADSTS50013).
+#[tokio::test]
+async fn approval_token_is_the_obo_assertion() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let (bearer, approval) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
+    let body = n.approve_body("card-1", None).await.to_string();
+    let r = approve_call(&n.lab.broker, "card-1", &bearer, Some(&approval), body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let obo = n.obo_forms();
+    assert_eq!(obo.len(), 1, "{obo:?}");
+    assert_eq!(obo[0]["client_id"], APPROVALS_ID);
+    assert_eq!(obo[0]["assertion"], approval);
+    assert_ne!(obo[0]["assertion"], bearer);
+    n.sent_as_sam(MAIL_SEND);
 }
 
 #[tokio::test]
@@ -4936,10 +5052,9 @@ async fn sending_card_is_never_resent() {
     let n = navi_lab().await.with_card(Channel::Mail).await;
     n.graph.delay("POST", SEND_MAIL, Duration::from_millis(400));
     let (b, body) = (n.lab.broker.clone(), n.approve_body("card-1", None).await);
-    let token = n.sign_in(SPONSOR_OID);
-    let approving = tokio::spawn(async move {
-        send(link_router(b), "POST", "/link/ember/cards/card-1/approve", Some(&token), body.to_string()).await
-    });
+    let (token, approval) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
+    let approving =
+        tokio::spawn(async move { approve_call(&b, "card-1", &token, Some(&approval), body.to_string()).await });
     let mut seen = None;
     for _ in 0..100 {
         if n.graph.calls().iter().any(|c| c.path == SEND_MAIL) {
@@ -5196,14 +5311,8 @@ async fn approve_pins_what_the_sponsor_saw() {
     assert_eq!(n.stored("card-1").await.state, CardState::Open);
     // `seen` is required.
     for body in ["{}", r#"{"text": "x"}"#, ""] {
-        let r = send(
-            link_router(n.lab.broker.clone()),
-            "POST",
-            "/link/ember/cards/card-1/approve",
-            Some(&botabot(SPONSOR_OID)),
-            body.into(),
-        )
-        .await;
+        let approval = n.approval(SPONSOR_OID);
+        let r = approve_call(&n.lab.broker, "card-1", &botabot(SPONSOR_OID), Some(&approval), body.into()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
     }
     // Listed again, Sam sees the new text, and approves that.
@@ -5282,10 +5391,9 @@ async fn approve_sends_where_the_request_points_under_the_lock() {
     let lock = n.lab.broker.ember_locks.get("navi:conv-1");
     let held = lock.lock().await;
     let (b, body) = (n.lab.broker.clone(), n.approve_body("card-1", None).await);
-    let token = n.sign_in(SPONSOR_OID);
-    let approving = tokio::spawn(async move {
-        send(link_router(b), "POST", "/link/ember/cards/card-1/approve", Some(&token), body.to_string()).await
-    });
+    let (token, approval) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
+    let approving =
+        tokio::spawn(async move { approve_call(&b, "card-1", &token, Some(&approval), body.to_string()).await });
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(n.sends().is_empty());
     let r = crate::ember_store::Request {
@@ -5354,11 +5462,11 @@ async fn approve_follows_a_request_moved_to_another_thread() {
     let held = old.lock().await;
     let click = |n: &NaviLab| {
         let b = n.lab.broker.clone();
-        let token = n.sign_in(SPONSOR_OID);
+        let (token, approval) = (n.sign_in(SPONSOR_OID), n.approval(SPONSOR_OID));
         async move {
             let seen = crate::ember_cards::draft_hash(&b.card("card-1").await.unwrap().unwrap());
             let body = json!({"seen": seen}).to_string();
-            send(link_router(b), "POST", "/link/ember/cards/card-1/approve", Some(&token), body).await
+            approve_call(&b, "card-1", &token, Some(&approval), body).await
         }
     };
     let first = tokio::spawn(click(&n));

@@ -14,9 +14,12 @@
 //!   was never recorded can only be approved with an edit.
 //!
 //!   **The reply is sent from the sponsor**, through "Botabot approvals", with a token from an
-//!   on-behalf-of exchange of **this request's own bearer** (the sponsor's Botabot sign-in that
-//!   [`crate::link::person`] just verified): never the sponsor's stored Microsoft 365 link, and
-//!   never cached. Who it goes to comes from the card's request, never from the body or the ember:
+//!   on-behalf-of exchange of **the app's approval token** ([`APPROVAL_HEADER`]: the sponsor's own
+//!   token for the blueprint, `api://<blueprint>/access_as_user`, acquired for this click, at most
+//!   10 minutes old, the same oid as the bearer [`crate::link::person`] just verified): never the
+//!   bearer itself (its audience is Botabot's server API, which an agent identity's OBO refuses),
+//!   never the sponsor's stored Microsoft 365 link, and never cached. Missing or invalid: 401
+//!   [`APPROVAL_SIGN_IN`]; another person's or an agent's: 403; the card stays Open. Who it goes to comes from the card's request, never from the body or the ember:
 //!   - mail found in the sponsor's Inbox ([`Source::SponsorInbox`]): `POST
 //!     /me/messages/{message_id}/reply`, to the sender only, the draft as its comment
 //!     (`Mail.Send`);
@@ -517,6 +520,42 @@ async fn send<S: LinkStore>(
     Ok(())
 }
 
+/// The header the app sends its approval token in.
+pub const APPROVAL_HEADER: &str = "x-botabot-approval-token";
+/// How old an approval token may be: the app acquires one for each approve.
+pub const APPROVAL_MAX_AGE: u64 = 10 * 60;
+pub const APPROVAL_SIGN_IN: &str = "sign in to Botabot again to approve this";
+pub const APPROVAL_NOT_YOURS: &str = "this approval isn't from your own Botabot sign-in";
+
+/// The approve's OBO assertion: the [`APPROVAL_HEADER`] token, the sponsor's own token for the
+/// blueprint (`api://<blueprint>/access_as_user`, the only audience an agent identity's OBO
+/// takes), acquired by the Botabot app for this click. It must verify for the blueprint, name the
+/// same oid as the request's bearer `who`, come from one of `PERSON_CLIENTS` (no agent's), and be
+/// at most [`APPROVAL_MAX_AGE`] old. Never cached, never logged, never the stored link. Missing or
+/// invalid: 401 [`APPROVAL_SIGN_IN`]; someone else's or an agent's: 403 [`APPROVAL_NOT_YOURS`].
+async fn approval_token<S: LinkStore>(
+    b: &Broker<S>,
+    headers: &HeaderMap,
+    who: &crate::Claims,
+) -> Result<Secret, Answer> {
+    let sign_in = || fail(StatusCode::UNAUTHORIZED, APPROVAL_SIGN_IN, "deny-no-approval-token");
+    let raw = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return Err(sign_in());
+    }
+    let claims = b.verify_person_token(raw).await.map_err(|_| sign_in())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // A minute's leeway for a clock ahead of ours, as the verifier allows.
+    if !claims.iat.is_some_and(|t| t <= now + 60 && now.saturating_sub(t) <= APPROVAL_MAX_AGE) {
+        return Err(fail(StatusCode::UNAUTHORIZED, APPROVAL_SIGN_IN, "deny-old-approval-token"));
+    }
+    let client = claims.client.as_deref().unwrap_or("");
+    if !claims.oid.eq_ignore_ascii_case(&who.oid) || !crate::link::is_person_client(b.config(), client) {
+        return Err(fail(StatusCode::FORBIDDEN, APPROVAL_NOT_YOURS, "deny-approval-not-yours"));
+    }
+    Ok(Secret::new(raw.to_string()))
+}
+
 pub(crate) async fn approve<S: LinkStore>(
     State(b): State<Arc<Broker<S>>>,
     Path(id): Path<String>,
@@ -527,8 +566,11 @@ pub(crate) async fn approve<S: LinkStore>(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    // The bearer `person` just verified as `who`'s own sign-in: the only assertion the send uses.
-    let click = Secret::new(crate::bearer(&headers).unwrap_or_default().to_string());
+    // The app's approval token, checked as `who`'s own: the only assertion the send uses.
+    let click = match approval_token(&b, &headers, &who).await {
+        Ok(t) => t,
+        Err(a) => return finish(&who.oid, &id, "approved", Err((Tag::none(), a))),
+    };
     // In its own task: a caller who hangs up after the send can't stop the card being recorded.
     let (b2, oid, id2) = (b.clone(), who.oid.clone(), id.clone());
     let settled = tokio::spawn(async move { approve_inner(&b2, &oid, &id2, &body, &click).await }).await;

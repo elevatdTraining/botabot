@@ -310,6 +310,13 @@ impl FakeEntra {
     }
 }
 
+/// The `aud` of a JWT's (unverified) payload, if `token` is one.
+fn jwt_aud(token: &str) -> Option<String> {
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: Value = serde_json::from_slice(&payload).ok()?;
+    claims.get("aud")?.as_str().map(String::from)
+}
+
 type Reply = (axum::http::StatusCode, axum::Json<Value>);
 
 fn bad(e: &str, code: u32) -> Reply {
@@ -425,6 +432,11 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
             else {
                 return bad("invalid_request", 50027);
             };
+            // An agent identity takes only an assertion issued to its blueprint (AADSTS50013 for
+            // one issued to another API, such as Botabot's server).
+            if jwt_aud(assertion).is_some_and(|aud| aud != BLUEPRINT && aud != format!("api://{BLUEPRINT}")) {
+                return bad("invalid_grant", 50013);
+            }
             if fake.no_consent.lock().unwrap().contains(agent) {
                 return bad("invalid_grant", 65001);
             }

@@ -15,8 +15,8 @@
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
 //! - **Embers' tools** (`:8085`, [`ember_tools`]): the MCP server an ember's session calls, with
 //!   the ember's own Graph token kept here; its records in [`ember_store`].
-//! - **The sponsor's cards** ([`ember_cards`], on `:8080`): approve (mail through "Botabot
-//!   approvals", on the sponsor's behalf; chat as the ember), edit, decline.
+//! - **The sponsor's cards** ([`ember_cards`], on `:8080`): approve (mail and chat both sent from
+//!   the sponsor, through "Botabot approvals", with the app's approval token), edit, decline.
 //! - **Waking embers** ([`ember_source`]): every minute, as each ember, its new mail and chat
 //!   messages go to the event broker's `/ingest`; the event broker calls back on `:8086`
 //!   (`POST /ember/wake`), which starts or continues the thread's kagent session as the ember.

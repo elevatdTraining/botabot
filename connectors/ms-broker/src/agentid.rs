@@ -12,9 +12,10 @@
 //!    comes from the [`Purpose`], never from a caller.
 //!
 //! "Botabot approvals" is the exception ([`Broker::approvals_token_from`]): its OBO's `assertion`
-//! is the sponsor's own Botabot sign-in, the bearer of the Approve request they just made, never
-//! a token from their stored link; and what it returns is used for that one approve and never
-//! cached.
+//! is the app's approval token sent with the Approve request (the sponsor's own token for the
+//! blueprint, `api://<blueprint>/access_as_user`: an agent identity takes only assertions issued
+//! to its blueprint), never the request's bearer (audience Botabot's server API) and never a token
+//! from their stored link; and what it returns is used for that one approve and never cached.
 //!
 //! Nothing here logs a token, T1, the JWT-SVID or an assertion: only agent names, person oids
 //! and scopes.
@@ -192,8 +193,9 @@ impl<S: LinkStore> Broker<S> {
 
     /// A token for "Botabot approvals" (`APPROVALS_APP_ID`) acting for the sponsor `oid`, for
     /// `scope` ([`APPROVALS_MAIL_SCOPE`] or [`APPROVALS_CHAT_SCOPE`]): how an approved reply is
-    /// sent from the sponsor. `assertion` is the bearer of the sponsor's own Approve request,
-    /// already verified as theirs; the stored link is never read here, and the token is not cached
+    /// sent from the sponsor. `assertion` is the approval token of the sponsor's own Approve
+    /// request (their blueprint token, already verified as theirs and fresh); the stored link is
+    /// never read here, and the token is not cached
     /// (the next approve makes its own exchange, with its own click's token).
     pub(crate) async fn approvals_token_from(
         &self,
