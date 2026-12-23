@@ -521,6 +521,8 @@ impl FakeGraph {
     }
 
     /// `(status, body)` for the next `method path` only (then the next queued, then [`answer`]).
+    /// Unused while mail approve is reworked (R4's send tests want it back).
+    #[allow(dead_code)]
     pub fn answer_once(&self, method: &str, path: &str, status: u16, body: Value) {
         self.queued.lock().unwrap().entry((method.into(), path.into())).or_default().push_back((status, body));
     }

@@ -2,7 +2,7 @@
 //!
 //! **The source** ([`poll`], every [`POLL_EVERY`] per ember, from `main`): as the ember's agent
 //! user, with its Graph token (which never leaves ms-broker),
-//! - mail: `GET /me/mailFolders/inbox/messages/delta?$select=id,from,subject,conversationId,receivedDateTime`,
+//! - mail: `GET /me/mailFolders/inbox/messages/delta?$select=id,from,subject,conversationId,receivedDateTime,internetMessageId`,
 //!   then the stored `@odata.nextLink` / `@odata.deltaLink`;
 //! - chats: `GET /me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`
 //!   (spike 3's fallback: no chat delta), each chat's latest message checked against the chat's
@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::ember_store::{CHAT_MARK, Channel, Request, SOURCE, WOKE};
+use crate::ember_store::{CHAT_MARK, Channel, Request, SOURCE, Source, WOKE};
 use crate::ember_tools::{GRAPH_SCOPE, seg};
 use crate::{Broker, Ember, LinkStore, error_json};
 
@@ -59,7 +59,7 @@ pub const POLL_EVERY: Duration = Duration::from_secs(60);
 /// The kagent namespace of the embers' Agents (`kagent/<ember>`).
 pub const EMBER_NAMESPACE: &str = "kagent";
 const MAIL_DELTA: &str = "/me/mailFolders/inbox/messages/delta";
-const MAIL_SELECT: &str = "id,from,subject,conversationId,receivedDateTime";
+const MAIL_SELECT: &str = "id,from,subject,conversationId,receivedDateTime,internetMessageId";
 /// On its first run the source starts this long before now: a message that came just before
 /// still wakes the ember, the Inbox's backlog doesn't.
 const BASELINE: Duration = Duration::from_secs(600);
@@ -485,6 +485,15 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
         subject: e.data.title.clone().unwrap_or_default(),
         received: e.time.clone(),
         message_id: ids("message_id"),
+        // R3 adds the sponsor's Inbox: until then every request is the ember's own.
+        source: match checked.channel {
+            Channel::Mail => Source::NaviMail,
+            Channel::Chat => Source::NaviChat,
+        },
+        internet_message_id: match checked.channel {
+            Channel::Mail => Some(ids("internet_message_id")).filter(|m| !m.is_empty()),
+            Channel::Chat => None,
+        },
     };
     // Written before the message, so the session's first tool call finds it.
     b.put_request(&request).await.map_err(store_failed)?;

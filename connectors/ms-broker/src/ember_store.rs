@@ -38,6 +38,20 @@ pub enum Channel {
     Chat,
 }
 
+/// Which mailbox or chat a request was found in: where `navi_read_request` reads it from (always
+/// with the ember's own token).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The ember's own mailbox (`/me`). What a request recorded before sources existed was.
+    #[default]
+    NaviMail,
+    /// One of the ember's Teams chats.
+    NaviChat,
+    /// The sponsor's Inbox, shared with the ember (`/users/{sponsor}`).
+    SponsorInbox,
+}
+
 /// One message that woke an ember, as its wake recorded it (Task 7). The tools take every target
 /// from here (and from the [`crate::Ember`]), never from their arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,8 +69,13 @@ pub struct Request {
     pub subject: String,
     /// RFC 3339.
     pub received: String,
-    /// The Graph id of the message, in the ember's mailbox or in the chat.
+    /// The Graph id of the message, in the mailbox or chat its `source` names.
     pub message_id: String,
+    #[serde(default)]
+    pub source: Source,
+    /// The mail's RFC 5322 `Message-ID` (Graph's `internetMessageId`); `None` for a chat.
+    #[serde(default)]
+    pub internet_message_id: Option<String>,
 }
 
 impl Request {
@@ -66,13 +85,13 @@ impl Request {
     }
 }
 
-/// The reply an ember drafted: a mail draft in its own mailbox, or a chat message's text.
+/// The reply an ember drafted: only text on the card (what the sponsor is shown). The ember writes
+/// to no mailbox; a mail reply is sent from the sponsor's when they approve it. (A record from
+/// before this still carries a `message_id`: it's ignored.)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Draft {
-    /// A draft in the ember's mailbox, and its text as last written (what the sponsor is shown).
     Mail {
-        message_id: String,
         #[serde(default)]
         text: String,
     },
@@ -92,8 +111,12 @@ pub struct HoldTimes {
 #[serde(rename_all = "lowercase")]
 pub enum CardState {
     Open,
+    /// The sponsor approved it and the reply is on its way (R4).
+    Sending,
     Approved,
     Declined,
+    /// Settled without a reply or a decline (R4).
+    Dismissed,
 }
 
 /// What an ember asks its sponsor to approve: one per request, Open until the sponsor acts.

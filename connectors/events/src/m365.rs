@@ -6,7 +6,8 @@
 //! - `id`: `m365:<ember>:<graph message id>` (a Graph id that doesn't fit an event id's
 //!   characters or length is replaced by `h.` and the first 40 hex of its SHA-256).
 //! - `data.ids`: `thread` (the mail conversation id, or the chat id), `sender_oid` (chat only:
-//!   mail's `from` has no oid), `sender_address`, `message_id`; `data.title`: the subject, cleaned.
+//!   mail's `from` has no oid), `sender_address`, `message_id`, `internet_message_id` (mail only:
+//!   its RFC 5322 `Message-ID`, `""` when Graph gave none); `data.title`: the subject, cleaned.
 //!   Never the message's body or preview.
 //! - The actor is the sender.
 
@@ -59,7 +60,7 @@ fn put(e: &mut CloudEvent, k: &str, v: &str) {
 }
 
 /// A message from the ember's Inbox delta (`id`, `from`, `subject`, `conversationId`,
-/// `receivedDateTime`).
+/// `receivedDateTime`, `internetMessageId`).
 pub fn mail_event(ember: &str, msg: &Value) -> CloudEvent {
     let id = str_at(msg, "/id");
     let address = str_at(msg, "/from/emailAddress/address").to_lowercase();
@@ -68,6 +69,7 @@ pub fn mail_event(ember: &str, msg: &Value) -> CloudEvent {
     put(&mut e, "sender_oid", "");
     put(&mut e, "sender_address", &address);
     put(&mut e, "message_id", id);
+    put(&mut e, "internet_message_id", str_at(msg, "/internetMessageId"));
     e.data.title = Some(clean_title(str_at(msg, "/subject")));
     e.botabotactorid = address.clone();
     e.botabotactorname = address;
@@ -103,6 +105,7 @@ mod tests {
             "conversationId": "conv-1",
             "receivedDateTime": "2026-12-23T10:00:00Z",
             "from": {"emailAddress": {"name": "Jamie", "address": "Jamie@insightfullens.com"}},
+            "internetMessageId": "<lunch-1@insightfullens.com>",
             "body": {"content": "the secret body"},
             "bodyPreview": "the secret preview",
         })
@@ -119,6 +122,7 @@ mod tests {
         assert_eq!(e.data.ids["thread"], "conv-1");
         assert_eq!(e.data.ids["sender_address"], "jamie@insightfullens.com");
         assert_eq!(e.data.ids["message_id"], "AAMkAGI2-THVSAAA_x=");
+        assert_eq!(e.data.ids["internet_message_id"], "<lunch-1@insightfullens.com>");
         assert_eq!(e.data.title.as_deref(), Some("Lunch?"));
         assert_eq!(e.botabotactorname, "jamie@insightfullens.com");
         let text = serde_json::to_string(&e).unwrap();

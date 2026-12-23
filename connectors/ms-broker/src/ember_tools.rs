@@ -4,10 +4,10 @@
 //!
 //! | Tool | Arguments | Graph, as the ember's agent user (`/me`) |
 //! |---|---|---|
-//! | `navi_read_request` | `{}` | the message and its thread, hidden characters escaped |
+//! | `navi_read_request` | `{}` | the message and its thread, hidden characters escaped: mail from the mailbox its `source` names (`/me`, or the sponsor's shared Inbox, `/users/{sponsor}`), chat from the chat |
 //! | `navi_free_busy` | `{start, end}`, at most 14 days | `POST /me/calendar/getSchedule` for exactly [sponsor, sender] |
 //! | `navi_hold` | `{start, end, title}` | `POST /users/{sponsor}/calendar/events`: tentative, no reminder, category `Navi hold`, no attendees |
-//! | `navi_draft_reply` | `{text}` | mail: `createReply`, then PATCH the draft's body; chat: kept on the card |
+//! | `navi_draft_reply` | `{text}` | none: the text is kept on the card (the ember writes to no mailbox) |
 //! | `navi_ask_sponsor` | `{summary}` | the card's summary, then a message in the 1:1 chat with the sponsor |
 //!
 //! Nothing is sent to anyone but the sponsor: no `/send`, `/reply`, `/replyAll` or `/forward`.
@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use crate::ember_store::{Card, CardState, Channel, Draft, HoldTimes, Request};
+use crate::ember_store::{Card, CardState, Channel, Draft, HoldTimes, Request, Source};
 use crate::taint::shown;
 use crate::{Broker, Ember, IdentityError, LinkStore, Owner, OwnerKind, bearer, error_json};
 
@@ -580,12 +580,17 @@ impl<S: LinkStore> Call<'_, S> {
         let get = reqwest::Method::GET;
         let (body, mut history) = match r.channel {
             Channel::Mail => {
-                let path = format!("/me/messages/{}", seg(&r.message_id));
+                // The mailbox it was found in: the ember's own, or the sponsor's shared Inbox.
+                let mailbox = match r.source {
+                    Source::SponsorInbox => format!("/users/{}", seg(self.sponsor())),
+                    Source::NaviMail | Source::NaviChat => "/me".to_string(),
+                };
+                let path = format!("{mailbox}/messages/{}", seg(&r.message_id));
                 let m = self.graph(&token, get.clone(), &path, &[("$select", "body")], None).await?;
                 let filter = format!("conversationId eq '{}'", odata_quoted(&r.thread));
                 let select = "from,receivedDateTime,bodyPreview";
                 let q = [("$filter", filter.as_str()), ("$select", select), ("$top", HISTORY)];
-                let list = self.graph(&token, get, "/me/messages", &q, None).await?;
+                let list = self.graph(&token, get, &format!("{mailbox}/messages"), &q, None).await?;
                 let history: Vec<(String, Value)> = list["value"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -749,37 +754,12 @@ impl<S: LinkStore> Call<'_, S> {
         let lock = self.broker.ember_locks.get(&self.request.lock_key());
         let _held = lock.lock().await;
         let mut card = self.card().await?;
-        match self.request.channel {
-            Channel::Mail => {
-                let token = self.token().await?;
-                let draft = match &card.draft {
-                    Some(Draft::Mail { message_id, .. }) => message_id.clone(),
-                    _ => {
-                        let path = format!("/me/messages/{}/createReply", seg(&self.request.message_id));
-                        let v = self.graph(&token, reqwest::Method::POST, &path, &[], Some(&json!({}))).await?;
-                        let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) else {
-                            return Err(Fail("Microsoft Graph made no draft".into(), "error-graph"));
-                        };
-                        // Recorded at once: a failed PATCH below leaves no draft unaccounted for.
-                        card.draft = Some(Draft::Mail { message_id: id.to_string(), text: String::new() });
-                        self.save(&card).await?;
-                        id.to_string()
-                    }
-                };
-                // createReply addresses the draft to the message's Reply-To when it has one: a header
-                // the sender chooses. The reply goes to the request's sender, and no one else.
-                let body = json!({
-                    "body": {"contentType": "text", "content": text},
-                    "toRecipients": [{"emailAddress": {"address": self.request.sender_address}}],
-                    "ccRecipients": [],
-                    "bccRecipients": [],
-                });
-                let path = format!("/me/messages/{}", seg(&draft));
-                self.graph(&token, reqwest::Method::PATCH, &path, &[], Some(&body)).await?;
-                card.draft = Some(Draft::Mail { message_id: draft, text: text.clone() });
-            }
-            Channel::Chat => card.draft = Some(Draft::Chat { text }),
-        }
+        // Only text on the card: the ember writes to no mailbox. A mail reply goes from the
+        // sponsor's, to the request's sender, when the sponsor approves it.
+        card.draft = Some(match self.request.channel {
+            Channel::Mail => Draft::Mail { text },
+            Channel::Chat => Draft::Chat { text },
+        });
         self.save(&card).await?;
         Ok(json!({
             "drafted": true,
