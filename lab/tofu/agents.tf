@@ -38,7 +38,7 @@ locals {
   # The hard ceiling: each agent identity may get exactly these delegated permissions, admin-
   # consented for everyone. Agent identities can't consent interactively, so nothing else gets in.
   agent_grants = {
-    mail             = { resource = data.azuread_service_principal.msgraph.object_id, scope = "Mail.Read" }
+    mail             = { resource = data.azuread_service_principal.msgraph.object_id, scope = "Mail.Read Calendars.Read" }
     "mail-probe"     = { resource = data.azuread_service_principal.msgraph.object_id, scope = "Mail.Read" }
     assistant        = { resource = azuread_service_principal.server.object_id, scope = "access_as_user" }
     probe            = { resource = azuread_service_principal.server.object_id, scope = "access_as_user" }

@@ -12,7 +12,7 @@
 # (blueprint's SPIRE credential → agent identity → user_fic), so no secret exists anywhere.
 #
 # And one identity that is not an ember: "Botabot approvals" (botabot-lab-approvals), the only
-# thing that sends an ember's approved mail, on behalf of the sponsor (Mail.Send.Shared only).
+# thing that sends an ember's approved mail, as the sponsor (Mail.Send, plus Teams messages to the sponsor).
 #
 # The agent identities and agent users are made by agentid.sh (see agents.tf for why).
 
@@ -34,13 +34,13 @@ locals {
   ember_domain = "insightfullens.com"
   ember_upns   = { for k, e in local.embers : k => "${k}@${local.ember_domain}" }
 
-  # The ceiling for every ember (plan Global Constraints): no Mail.Send, nothing else.
-  ember_graph_scopes = "Mail.ReadWrite Chat.Read Chat.Create ChatMessage.Send Calendars.ReadBasic Calendars.ReadWrite.Shared User.ReadBasic.All"
+  # The ceiling for every ember (plan Global Constraints): reads mail, never writes or sends it.
+  ember_graph_scopes = "Mail.Read Mail.Read.Shared Chat.Read Chat.Create ChatMessage.Send Calendars.ReadBasic Calendars.ReadWrite.Shared User.ReadBasic.All"
 
   # Agent identity key (displayName botabot-lab-<key>) → Graph scopes.
   ember_identities = merge(
     { for k, e in local.embers : "ember-${k}" => local.ember_graph_scopes },
-    { approvals = "Mail.Send.Shared" },
+    { approvals = "Mail.Send ChatMessage.Send Chat.Create" },
   )
 }
 
