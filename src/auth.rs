@@ -39,6 +39,11 @@ pub struct AuthConfig {
     /// Login host override (sovereign clouds, tests). Default https://login.microsoftonline.com
     #[serde(default)]
     pub authority_host: Option<String>,
+    /// The Agent ID blueprint's scope (`api://<blueprint>/access_as_user`): a fresh token for it
+    /// goes with each approve of an ember's card, as the assertion "Botabot approvals" sends with
+    /// (an agent identity takes no other). `lab/tofu` writes it.
+    #[serde(default)]
+    pub approval_scope: Option<String>,
 }
 
 impl AuthConfig {
@@ -314,6 +319,28 @@ pub fn access_token(config: &AuthConfig, scope: &str) -> anyhow::Result<String> 
     .ok_or_else(|| anyhow!("token response had no access_token"))
 }
 
+/// A new access token for `scope`, never a cached one, and not cached either: for a token that
+/// must have been issued just now (the approval token, at most 10 minutes old at the broker). The
+/// refresh token Entra rotates in is kept. Blocking; call off the UI thread.
+pub fn fresh_access_token(config: &AuthConfig, scope: &str) -> anyhow::Result<String> {
+    let refresh = with_cache(|c| c.refresh_token.clone())
+        .ok_or_else(|| anyhow!("not signed in to Entra — use “Sign in” in the sidebar"))?;
+    let full_scope = format!("{scope} offline_access");
+    let resp = token_request(
+        config,
+        &[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("scope", &full_scope)],
+    )
+    .context("asking Entra for a new token (try signing in again)")?;
+    let token = resp.get("access_token").and_then(Value::as_str).map(str::to_owned);
+    with_cache(|c| {
+        if let Some(rt) = resp.get("refresh_token").and_then(Value::as_str) {
+            c.refresh_token = Some(rt.to_owned());
+            persist(c);
+        }
+    });
+    token.ok_or_else(|| anyhow!("token response had no access_token"))
+}
+
 fn store_tokens(cache: &mut TokenCache, scope: &str, resp: &Value) {
     if let Some(rt) = resp.get("refresh_token").and_then(Value::as_str) {
         cache.refresh_token = Some(rt.to_owned());
@@ -421,6 +448,7 @@ mod tests {
             agent_scopes: [("kagent/k8s-agent".to_owned(), "api://a/access_as_user".to_owned())].into(),
             default_scope: None,
             authority_host: None,
+            approval_scope: None,
         };
         let p = begin_sign_in(cfg).unwrap();
         assert!(p.url.contains("code_challenge_method=S256"));
@@ -442,7 +470,7 @@ mod tests {
         let idp_url = format!("http://127.0.0.1:{}", idp.local_addr().unwrap().port());
         let idp_thread = std::thread::spawn(move || {
             let mut grants = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut s, _) = idp.accept().unwrap();
                 let mut data = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -482,6 +510,7 @@ mod tests {
             agent_scopes: [("kagent/k8s-agent".to_owned(), "api://agent/access_as_user".to_owned())].into(),
             default_scope: Some("api://other/access_as_user".into()),
             authority_host: Some(idp_url),
+            approval_scope: Some("api://bp/access_as_user".into()),
         };
         let pending = begin_sign_in(cfg.clone()).unwrap();
         let (redirect, state) = (pending.redirect_uri.clone(), pending.state.clone());
@@ -499,6 +528,10 @@ mod tests {
         // Cached token for the sign-in scope; refresh for a scope we haven't seen.
         assert_eq!(access_token(&cfg, "api://agent/access_as_user").unwrap(), "AT-openid profile offline_access api://agent/access_as_user");
         assert_eq!(access_token(&cfg, "api://other/access_as_user").unwrap(), "AT-api://other/access_as_user offline_access");
+        // A fresh token is asked for every time (the approval token: at most 10 minutes old).
+        let approval = cfg.approval_scope.clone().unwrap();
+        assert_eq!(fresh_access_token(&cfg, &approval).unwrap(), "AT-api://bp/access_as_user offline_access");
+        assert_eq!(fresh_access_token(&cfg, &approval).unwrap(), "AT-api://bp/access_as_user offline_access");
 
         let grants = idp_thread.join().unwrap();
         assert_eq!(grants[0]["grant_type"], "authorization_code");
@@ -506,8 +539,19 @@ mod tests {
         assert_eq!(grants[0]["code_verifier"].len(), 64);
         assert_eq!(grants[1]["grant_type"], "refresh_token");
         assert_eq!(grants[1]["refresh_token"], "RT-1");
+        assert_eq!(grants[2]["grant_type"], "refresh_token");
+        assert_eq!(grants[3]["grant_type"], "refresh_token");
+        assert_eq!(grants[3]["refresh_token"], "RT-3", "the rotated refresh token is kept");
         assert!(dir.join("tokens.json").is_file());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn approval_scope_is_read_from_auth_json() {
+        let c: AuthConfig = serde_json::from_str(r#"{"tenant_id": "t", "client_id": "c", "approval_scope": "api://bp/access_as_user"}"#).unwrap();
+        assert_eq!(c.approval_scope.as_deref(), Some("api://bp/access_as_user"));
+        let c: AuthConfig = serde_json::from_str(r#"{"tenant_id": "t", "client_id": "c"}"#).unwrap();
+        assert_eq!(c.approval_scope, None);
     }
 
     #[test]

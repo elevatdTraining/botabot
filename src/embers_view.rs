@@ -47,6 +47,8 @@ pub struct Embers {
     list: Vec<EmberCard>,
     /// The last refresh failed; the list is from before.
     error: Option<String>,
+    /// The person's ember's name, as the broker last said (`/link/ember/mine`).
+    mine: Option<String>,
     /// When each card was first listed: where it sits in the conversation (the broker's list has
     /// no time of its own).
     first_seen: HashMap<String, SystemTime>,
@@ -59,8 +61,8 @@ pub struct Embers {
     notes: HashMap<String, String>,
     /// Cards settled here (sent, declined, dismissed): a line where the card was.
     settled: Vec<(SystemTime, String)>,
-    /// The broker needs your Microsoft 365 connected to send mail for you.
-    needs_link: bool,
+    /// An approve had no approval token (or the broker refused it): sign in again to send.
+    needs_sign_in: bool,
     /// Mail answers shown in the pinned conversation's sessions (earlier ones included), by
     /// session, oldest session first. An earlier session's are asked once.
     shown: Vec<(String, Vec<ShownBlock>)>,
@@ -125,6 +127,16 @@ pub fn pinned_title(mine: Option<Option<&str>>, cards: &[EmberCard]) -> Option<S
         Some(Some(name)) => Some(ember_name(name)),
         Some(None) => Some(store::PINNED_NAME.to_owned()),
         None => pinned_name(cards),
+    }
+}
+
+/// What a failed refresh of the cards says: the ember by name (the broker's word, else the
+/// cards'), or "your ember".
+fn cards_error(mine: Option<&str>, cards: &[EmberCard]) -> String {
+    let name = mine.filter(|n| !n.trim().is_empty()).map(ember_name).or_else(|| pinned_name(cards));
+    match name {
+        Some(n) => format!("Couldn't refresh {n}'s cards"),
+        None => "Couldn't refresh your ember's cards".to_owned(),
     }
 }
 
@@ -381,6 +393,9 @@ impl Fleet {
                     Ok(list) => {
                         this.embers.error = None;
                         let mine = mine.ok();
+                        if let Some(m) = &mine {
+                            this.embers.mine = m.clone();
+                        }
                         if let (Some(name), Some(ix)) = (pinned_title(mine.as_ref().map(|m| m.as_deref()), &list), this.pinned_ix(cx))
                             && this.sessions[ix].read(cx).config.name != name
                         {
@@ -568,13 +583,12 @@ impl Fleet {
                 let e = &mut this.embers;
                 e.busy.remove(&card.id);
                 match result {
-                    Ok(Reply::Done { already_sent }) => {
-                        let what = match (action, already_sent, card.channel) {
-                            (CardAction::Dismiss, ..) => format!("Dismissed. Check your Sent Items for whether {who}'s reply went."),
-                            (CardAction::Decline, ..) => format!("Declined. {who}'s hold and draft are removed."),
-                            (_, true, _) => "That reply had already been sent.".to_owned(),
-                            (_, false, Channel::Mail) => format!("Sent {who}'s reply by mail. The hold stays on your calendar."),
-                            (_, false, Channel::Chat) => format!("Sent {who}'s reply in the chat."),
+                    Ok(Reply::Done) => {
+                        let what = match (action, card.channel) {
+                            (CardAction::Dismiss, _) => format!("Dismissed. Check your Sent Items for whether {who}'s reply went."),
+                            (CardAction::Decline, _) => format!("Declined. {who}'s hold and draft are removed."),
+                            (_, Channel::Mail) => format!("Sent {who}'s reply by mail. The hold stays on your calendar."),
+                            (_, Channel::Chat) => format!("Sent {who}'s reply in the chat."),
                         };
                         e.settle(&card.id, what);
                     }
@@ -597,9 +611,9 @@ impl Fleet {
                         e.notes.insert(card.id.clone(), format!("Not done: {}", one_line(&why, SUMMARY_MAX)));
                         this.check_embers(cx);
                     }
-                    Ok(Reply::Unlinked(_)) => {
-                        e.needs_link = true;
-                        e.notes.insert(card.id.clone(), "Not sent: connect Microsoft 365 first (below), then approve again.".into());
+                    Ok(Reply::SignIn(_)) => {
+                        e.needs_sign_in = true;
+                        e.notes.insert(card.id.clone(), "Not sent: sign in to Botabot again (below), then approve again.".into());
                     }
                     Err(err) => {
                         log::info!("embers: {err:#}");
@@ -669,47 +683,41 @@ impl Fleet {
         cx.notify();
     }
 
-    /// Microsoft 365 isn't connected (or the connection expired): the same offer as in a
-    /// conversation, and what happened after.
+    /// An approve couldn't get a fresh approval token (signed out, or Entra wants a new sign-in):
+    /// the offer to sign in again. Approve sends from you with that token alone, never your
+    /// Microsoft 365 link.
     pub(super) fn render_embers_link(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let card = || div().mx_5().mb_3().p_3().rounded_lg().border_1().flex().flex_col().gap_2().text_sm();
-        if let Some(upn) = self.m365.connected.clone().filter(|_| self.embers.needs_link) {
-            return Some(
-                card()
-                    .border_color(theme::green())
-                    .bg(theme::with_alpha(theme::green(), 0.08))
-                    .flex_row()
-                    .items_center()
-                    .child(div().flex_1().child(format!("Microsoft 365 connected as {upn}. Approve again to send.")))
-                    .child(button("embers-connected-ok", "OK", Kind::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.m365.connected = None;
-                        this.embers.needs_link = false;
-                        cx.notify();
-                    })))
-                    .into_any_element(),
-            );
-        }
-        if !self.embers.needs_link {
+        if !self.embers.needs_sign_in {
             return None;
         }
-        let busy = self.m365.connecting;
+        let busy = self.signing_in;
         Some(
-            card()
+            div()
+                .mx_5()
+                .mb_3()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
                 .border_color(theme::accent())
                 .bg(theme::with_alpha(theme::accent(), 0.08))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Connect Microsoft 365"))
-                .child(div().text_color(theme::text_muted()).child("Mail replies go out on your behalf, so Microsoft 365 needs to be connected first."))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Sign in again to approve"))
+                .child(div().text_color(theme::text_muted()).child("Approved replies go out from you, so Botabot asks Microsoft for a fresh sign-in each time."))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(
-                            button("embers-m365-connect", if busy { "Waiting for Microsoft…" } else { "Connect Microsoft 365" }, Kind::Primary)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.connect_m365(cx))),
+                            // A finished sign-in starts the embers afresh (reset_embers).
+                            button("embers-sign-in", if busy { "Waiting for Microsoft…" } else { "Sign in" }, Kind::Primary)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_in(cx))),
                         )
                         .when(busy, |d| d.child(div().text_xs().text_color(theme::text_faint()).child("Finish signing in in your browser.")))
-                        .when_some(self.m365.error.clone(), |d, e| d.child(div().text_xs().text_color(theme::red()).child(e))),
+                        .when_some(self.auth_error.clone(), |d, e| d.child(div().text_xs().text_color(theme::red()).child(e))),
                 )
                 .into_any_element(),
         )
@@ -750,7 +758,8 @@ impl Fleet {
             let at = block_time(block, &results).unwrap_or(now);
             out.push((at, self.render_shown_block(block, current.as_deref(), cx)));
         }
-        let errors = [("Couldn't refresh Navi's cards", &self.embers.error), ("Couldn't load the mail answers", &self.embers.shown_error)];
+        let cards = cards_error(self.embers.mine.as_deref(), &self.embers.list);
+        let errors = [(cards.as_str(), &self.embers.error), ("Couldn't load the mail answers", &self.embers.shown_error)];
         for (what, e) in errors {
             if let Some(e) = e {
                 out.push((now, div().text_xs().text_color(theme::red()).child(SharedString::from(format!("{what}: {e}"))).into_any_element()));
@@ -1003,6 +1012,13 @@ mod tests {
         // ctx-1 read, ctx-2 failed last time: ctx-2 again, and the current one always.
         let have = vec![("ctx-1".to_owned(), vec![]), ("ctx-3".to_owned(), vec![])];
         assert_eq!(shown_to_ask(&sessions, Some("ctx-3"), &have), ids(&["ctx-2", "ctx-3"]));
+    }
+
+    #[test]
+    fn refresh_errors_name_the_ember() {
+        assert_eq!(cards_error(Some("lumen"), &[]), "Couldn't refresh Lumen's cards");
+        assert_eq!(cards_error(None, &[card(None)]), "Couldn't refresh Navi's cards");
+        assert_eq!(cards_error(None, &[]), "Couldn't refresh your ember's cards");
     }
 
     #[test]

@@ -48,20 +48,23 @@ pub struct EmberCard {
 /// What the broker said to an approve or a decline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
-    /// Done. `already_sent`: an earlier approve had sent it (its answer was lost).
-    Done { already_sent: bool },
+    Done,
     /// The ember rewrote the draft since the list was read: nothing was sent.
     DraftChanged,
     /// Not done, and why (already settled, nothing to send yet, recipients changed, …).
     Refused(String),
-    /// The person's Microsoft 365 isn't connected (or the connection expired): offer Connect.
-    Unlinked(String),
+    /// No approval token could be had, or the broker refused it: nothing was sent. Offer Sign in.
+    SignIn(String),
     /// The broker stopped mid-send: the reply may have gone. The card is Sending now (Dismiss).
     MaybeSent,
 }
 
 /// The broker's wording for a draft rewritten since it was listed.
 pub const DRAFT_CHANGED: &str = "the draft changed since you looked";
+/// The broker's wording for an approve with no valid approval token (401).
+pub const APPROVAL_SIGN_IN: &str = "sign in to Botabot again to approve this";
+/// The header approve sends the approval token in (ms-broker's `APPROVAL_HEADER`).
+pub const APPROVAL_HEADER: &str = "x-botabot-approval-token";
 /// The broker's wording for a send that may have gone (the card stays Sending).
 pub const MAYBE_SENT: &str = "this may have been sent — check your Sent Items";
 
@@ -108,12 +111,13 @@ pub fn parse_reply(status: u16, body: &str) -> anyhow::Result<Reply> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let msg = v.get("error").and_then(Value::as_str).map(str::to_owned);
     match (status, msg) {
-        (200..=299, _) => Ok(Reply::Done { already_sent: v.get("already_sent").and_then(Value::as_bool) == Some(true) }),
+        (200..=299, _) => Ok(Reply::Done),
+        (401, Some(m)) if m == APPROVAL_SIGN_IN => Ok(Reply::SignIn(m)),
         (409, Some(m)) if m == DRAFT_CHANGED => Ok(Reply::DraftChanged),
         (409 | 502, Some(m)) if m == MAYBE_SENT => Ok(Reply::MaybeSent),
-        (404 | 409, Some(m)) => Ok(Reply::Refused(m)),
-        // The broker's own 403s: Microsoft 365 isn't connected, or the connection expired.
-        (403, Some(m)) if m.contains("Connect Microsoft 365") => Ok(Reply::Unlinked(m)),
+        // The broker's own 403s (JSON; the gateway's are plain text): not the person's approval
+        // token, or Botabot approvals refused.
+        (403 | 404 | 409, Some(m)) => Ok(Reply::Refused(m)),
         (_, Some(m)) if status >= 500 => Err(anyhow!("{m}")),
         _ => Err(explain_status(ureq::http::StatusCode::from_u16(status).unwrap_or(ureq::http::StatusCode::BAD_GATEWAY), body)),
     }
@@ -152,9 +156,30 @@ pub fn mine(kagent_url: &str) -> anyhow::Result<Option<String>> {
     Ok(parse_mine(&serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
-/// Approves card `id`: sends its draft as `seen` (its `draft_hash`), or `text` instead.
+/// Approves card `id`: sends its draft as `seen` (its `draft_hash`), or `text` instead. With the
+/// bearer goes the approval token: a token for the blueprint (`approval_scope` in auth.json),
+/// acquired silently for this click and never cached; the broker sends the reply with it alone.
+/// When none can be had (signed out, or Entra wants the person to sign in again): `SignIn`.
 pub fn approve(kagent_url: &str, id: &str, seen: &str, text: Option<&str>) -> anyhow::Result<Reply> {
-    post(kagent_url, id, "approve", approve_body(seen, text))
+    let bearer = token()?;
+    let approval = match approval_token() {
+        Ok(t) => t,
+        Err(e) => {
+            log::info!("embers: no approval token: {e:#}");
+            return Ok(Reply::SignIn(format!("{e:#}")));
+        }
+    };
+    post_as(kagent_url, id, "approve", approve_body(seen, text), &bearer, Some(&approval))
+}
+
+fn approval_token() -> anyhow::Result<String> {
+    let cfg = crate::auth::config().ok_or_else(|| anyhow!("sign in to Botabot first"))?;
+    let scope = cfg
+        .approval_scope
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("auth.json has no approval_scope: copy the lab's new botabot-auth.json (lab/tofu) and sign in again"))?;
+    crate::auth::fresh_access_token(&cfg, &scope)
 }
 
 /// Declines card `id`: the broker removes the hold and the draft.
@@ -168,8 +193,16 @@ pub fn dismiss(kagent_url: &str, id: &str) -> anyhow::Result<Reply> {
 }
 
 fn post(kagent_url: &str, id: &str, what: &str, body: Value) -> anyhow::Result<Reply> {
+    post_as(kagent_url, id, what, body, &token()?, None)
+}
+
+fn post_as(kagent_url: &str, id: &str, what: &str, body: Value, bearer: &str, approval: Option<&str>) -> anyhow::Result<Reply> {
     let url = format!("{}/link/ember/cards/{}/{what}", base_url(kagent_url), segment(id));
-    let resp = with_auth(agent().post(&url), Some(&token()?)).send_json(body).with_context(|| format!("POST {url}"))?;
+    let mut req = with_auth(agent().post(&url), Some(bearer));
+    if let Some(a) = approval {
+        req = req.header(APPROVAL_HEADER, a);
+    }
+    let resp = req.send_json(body).with_context(|| format!("POST {url}"))?;
     let status = resp.status().as_u16();
     parse_reply(status, &resp.into_body().read_to_string().unwrap_or_default())
 }
@@ -289,22 +322,72 @@ mod tests {
 
     #[test]
     fn replies_map_to_what_the_page_does() {
-        assert_eq!(parse_reply(200, r#"{"state":"approved"}"#).unwrap(), Reply::Done { already_sent: false });
-        assert_eq!(parse_reply(200, r#"{"state":"approved","already_sent":true}"#).unwrap(), Reply::Done { already_sent: true });
+        assert_eq!(parse_reply(200, r#"{"state":"approved"}"#).unwrap(), Reply::Done);
         assert_eq!(parse_reply(409, r#"{"error":"the draft changed since you looked"}"#).unwrap(), Reply::DraftChanged);
         assert_eq!(
             parse_reply(409, r#"{"error":"the draft's recipients changed"}"#).unwrap(),
             Reply::Refused("the draft's recipients changed".into())
         );
         assert_eq!(parse_reply(404, r#"{"error":"no such card"}"#).unwrap(), Reply::Refused("no such card".into()));
-        let unlinked = "the person hasn't connected Microsoft 365 yet: ask them to choose Connect Microsoft 365 in Botabot";
-        assert_eq!(parse_reply(403, &json!({"error": unlinked}).to_string()).unwrap(), Reply::Unlinked(unlinked.into()));
-        // The gateway's own 403 (no Botabot role) isn't about Microsoft 365.
+        // The broker's own 403s (another person's approval token, Botabot approvals refused) are
+        // shown as said; the gateway's (no Botabot role) is an error.
+        let refused = "Microsoft 365 wouldn't let Botabot approvals send this as you: sign in to Botabot again and retry";
+        assert_eq!(parse_reply(403, &json!({"error": refused}).to_string()).unwrap(), Reply::Refused(refused.into()));
         assert!(parse_reply(403, "RBAC: access denied").is_err());
         assert_eq!(parse_reply(409, &json!({"error": MAYBE_SENT}).to_string()).unwrap(), Reply::MaybeSent);
         assert_eq!(parse_reply(502, &json!({"error": MAYBE_SENT}).to_string()).unwrap(), Reply::MaybeSent);
         let e = parse_reply(502, r#"{"error":"couldn't send: try again shortly"}"#).unwrap_err();
         assert!(format!("{e:#}").contains("couldn't send"), "{e:#}");
+    }
+
+    #[test]
+    fn approval_sign_in_asks_to_sign_in_again() {
+        let r = parse_reply(401, &json!({"error": APPROVAL_SIGN_IN}).to_string()).unwrap();
+        assert_eq!(r, Reply::SignIn(APPROVAL_SIGN_IN.into()));
+        // The gateway's own 401 is still an error.
+        assert!(parse_reply(401, "Jwt is missing").is_err());
+    }
+
+    /// Approve sends the approval token in its own header beside the bearer; decline doesn't.
+    #[test]
+    fn approve_sends_the_approval_token() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
+        let seen = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = server.accept().unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if body.len() >= len || n == 0 {
+                            heads.push(head.to_ascii_lowercase());
+                            break;
+                        }
+                    }
+                }
+                let body = r#"{"state":"approved"}"#;
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            heads
+        });
+        let body = approve_body("ab12", None);
+        assert_eq!(post_as(&url, "card-1", "approve", body, "bearer-1", Some("approval-1")).unwrap(), Reply::Done);
+        assert_eq!(post_as(&url, "card-1", "decline", json!({}), "bearer-1", None).unwrap(), Reply::Done);
+        let heads = seen.join().unwrap();
+        assert!(heads[0].starts_with("post /link/ember/cards/card-1/approve"), "{}", heads[0]);
+        assert!(heads[0].contains("authorization: bearer bearer-1"), "{}", heads[0]);
+        assert!(heads[0].contains(&format!("{APPROVAL_HEADER}: approval-1")), "{}", heads[0]);
+        assert!(!heads[1].contains(APPROVAL_HEADER), "{}", heads[1]);
     }
 
     #[test]
