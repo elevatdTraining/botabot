@@ -125,8 +125,7 @@ pub struct Fleet {
     /// The Events page is showing (admins only; it asks the event broker).
     eventing: bool,
     events: events_view::Events,
-    /// The Embers page is showing: cards your embers prepared, to approve, edit or decline.
-    embering: bool,
+    /// The pinned conversation's cards and mail answers ([`embers_view`]).
     embers: embers_view::Embers,
     board: schedules_view::Board,
     github: github_view::Links,
@@ -318,7 +317,6 @@ impl Fleet {
             scheduling: false,
             eventing: false,
             events: Default::default(),
-            embering: false,
             embers: Default::default(),
             board,
             github: github_view::Links::default(),
@@ -355,10 +353,11 @@ impl Fleet {
         fleet.refresh_past(cx);
         fleet.load_stars(None, cx);
         fleet.check_events(cx);
-        if fleet.sessions.is_empty() {
-            fleet.new_conversation(window, cx);
-        } else {
-            fleet.select(0, window, cx);
+        fleet.ensure_pinned(cx);
+        // The first conversation in the list: the pinned one, when there is one.
+        match fleet.leads(cx).first() {
+            Some(&first) => fleet.select(first, window, cx),
+            None => fleet.new_conversation(window, cx),
         }
         fleet
     }
@@ -499,6 +498,8 @@ impl Fleet {
             manual_name: false,
             auto_named: false,
             demo: false,
+            pinned: false,
+            earlier: Vec::new(),
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -569,6 +570,8 @@ impl Fleet {
             self.poll_confirmations(cx);
             self.load_stars(None, cx);
             self.check_events(cx);
+            self.ensure_pinned(cx);
+            self.watch_pinned(cx);
         } else {
             // The agents' questions were the signed-out person's: the next person never sees them.
             for session in self.sessions.clone() {
@@ -732,6 +735,8 @@ impl Fleet {
             manual_name: false,
             auto_named: false,
             demo: false,
+            pinned: false,
+            earlier: Vec::new(),
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -797,9 +802,14 @@ impl Fleet {
                 None => leads.push(i),
             }
         }
+        let pinned = self.pinned_ix(cx);
         let rows: Vec<(usize, Option<String>, bool)> = leads
             .into_iter()
             .map(|i| {
+                // The pinned conversation is always first: it isn't starred.
+                if pinned == Some(i) {
+                    return (i, None, false);
+                }
                 let ctx = match configs[i].conversation.as_deref() {
                     Some(conv) => stars::star_context(groups[conv].iter().map(|&j| configs[j])),
                     None => stars::star_context([configs[i]]),
@@ -808,14 +818,19 @@ impl Fleet {
                 (i, ctx, starred)
             })
             .collect();
-        let order = stars::starred_first(&(0..rows.len()).collect::<Vec<_>>(), |r| rows[r].2);
+        let is_pinned: Vec<bool> = rows.iter().map(|r| pinned == Some(r.0)).collect();
+        let starred: Vec<bool> = rows.iter().map(|r| r.2).collect();
         let mut rows: Vec<Option<_>> = rows.into_iter().map(Some).collect();
-        order.into_iter().filter_map(|r| rows[r].take()).collect()
+        row_order(&is_pinned, &starred).into_iter().filter_map(|r| rows[r].take()).collect()
     }
 
     /// Where session `ix`'s conversation keeps its star; None when it can't be starred (a
     /// read-only view, a local session, or no kagent context yet).
     fn star_ctx(&self, ix: usize, cx: &App) -> Option<String> {
+        // The pinned conversation is always first: it isn't starred.
+        if self.sessions.get(ix).is_some_and(|s| s.read(cx).config.pinned) {
+            return None;
+        }
         stars::star_context(self.members(ix, cx).into_iter().map(|i| &self.sessions[i].read(cx).config))
     }
 
@@ -912,7 +927,7 @@ impl Fleet {
     }
 
     fn on_toggle_star(&mut self, _: &ToggleStar, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling && !self.eventing && !self.embering) {
+        if let Some(sel) = self.selected.filter(|_| !self.composing && !self.scheduling && !self.eventing) {
             self.toggle_star(sel, cx);
         }
     }
@@ -1029,11 +1044,12 @@ impl Fleet {
             return;
         }
         let switching = self.selected.is_none_or(|sel| !self.members(sel, cx).contains(&ix));
+        // Back from a page (Schedules, Events, the form): the conversation shows again.
+        let was_hidden = self.composing || self.scheduling || self.eventing;
         self.selected = Some(ix);
         self.composing = false;
         self.scheduling = false;
         self.eventing = false;
-        self.embering = false;
         self.renaming = false;
         if switching {
             self.adding = false;
@@ -1042,6 +1058,9 @@ impl Fleet {
             self.sessions[i].update(cx, |s, _| s.unread = false);
         }
         self.sessions[ix].update(cx, |s, _| s.scroll.scroll_to_bottom());
+        if switching || was_hidden {
+            self.watch_pinned(cx);
+        }
         window.focus(&self.prompt.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1050,7 +1069,6 @@ impl Fleet {
         self.composing = true;
         self.scheduling = false;
         self.eventing = false;
-        self.embering = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
             // Start from the default agent (assistant, or Forge in Claude Code mode) each time.
@@ -1083,6 +1101,8 @@ impl Fleet {
             manual_name: !text(&f.name, cx).is_empty(),
             auto_named: false,
             demo: false,
+            pinned: false,
+            earlier: Vec::new(),
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -1131,11 +1151,17 @@ impl Fleet {
         self.form.name.update(cx, |i, cx| i.set_value("", window, cx));
         self.form.first_prompt.update(cx, |i, cx| i.set_value("", window, cx));
         self.save(cx);
-        self.select(self.sessions.len() - count, window, cx);
+        let ix = self.sessions.len() - count;
+        // The first controller is known now: the person's pinned conversation can be made.
+        self.ensure_pinned(cx);
+        self.select(ix, window, cx);
     }
 
     fn remove_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.selected else { return };
+        if !can_remove(&self.sessions[ix].read(cx).config) {
+            return;
+        }
         let session = self.sessions.remove(ix);
         session.update(cx, |s, cx| s.stop(cx));
         self.save(cx);
@@ -1176,6 +1202,12 @@ impl Fleet {
                 if !self.sessions[ix].update(cx, |s, cx| s.send_prompt_with(text, sent, cx)) {
                     return;
                 }
+            }
+            Parsed::Add(_) if self.sessions[sel].read(cx).config.pinned => {
+                self.sessions[sel].update(cx, |s, cx| {
+                    s.note("This conversation stays with your assistant. Start a new conversation to bring in other agents.".into(), cx)
+                });
+                return;
             }
             Parsed::Add(agent) if agent.is_empty() => {
                 self.adding = true;
@@ -1411,7 +1443,10 @@ impl Fleet {
         let mut waiting = 0;
         let count = rows.len();
         let show_hints = hints_visible(self.modifier_since.map(|t| t.elapsed().as_millis()), cfg!(target_os = "macos"));
-        let starred_rows = rows.iter().take_while(|r| r.2).count();
+        let pinned = self.pinned_ix(cx);
+        let pinned_rows = rows.iter().take_while(|r| Some(r.0) == pinned).count();
+        let starred_rows = rows.iter().skip(pinned_rows).take_while(|r| r.2).count();
+        let cards_waiting = self.cards_waiting();
         // One row per conversation: its name, and a dot only for a status that matters (the one
         // that most needs you), and a star (shown on hover, filled when starred). Nothing about
         // agents, backends or money.
@@ -1424,8 +1459,9 @@ impl Fleet {
                 let group = self.members(ix, cx);
                 let s = self.sessions[ix].read(cx);
                 let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
-                let selected =
-                    !self.composing && !self.scheduling && !self.eventing && !self.embering && self.selected.is_some_and(|sel| group.contains(&sel));
+                let selected = !self.composing && !self.scheduling && !self.eventing && self.selected.is_some_and(|sel| group.contains(&sel));
+                // The pinned conversation's row counts the cards waiting in it.
+                let waiting_cards = (Some(ix) == pinned && cards_waiting > 0).then_some(cards_waiting);
                 let status = all.iter().map(|m| m.status).max_by_key(|st| status_rank(*st)).unwrap_or(s.status);
                 if matches!(status, Status::NeedsInput | Status::Asked) {
                     waiting += 1;
@@ -1458,6 +1494,9 @@ impl Fleet {
                             .child(s.config.name.clone()),
                     )
                     .children(row_status(status).map(|st| dot(status_color(st))))
+                    .children(waiting_cards.map(|n| {
+                        div().flex_none().px_2().rounded_md().text_xs().bg(theme::with_alpha(theme::accent(), 0.15)).text_color(theme::accent()).child(n.to_string())
+                    }))
                     .when(can_star, |d| {
                         d.child(
                             div()
@@ -1482,13 +1521,16 @@ impl Fleet {
             })
             .collect();
         // Starred conversations sit in their own section at the top.
+        // (The pinned conversation stays above both.)
         if starred_rows > 0 {
             let label = |text: &'static str| {
                 div().px_3().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_faint()).child(text)
             };
-            let rest = cards.split_off(starred_rows);
+            let mut starred = cards.split_off(pinned_rows);
+            let rest = starred.split_off(starred_rows);
             let any_rest = !rest.is_empty();
-            cards.insert(0, label("Starred").into_any_element());
+            cards.push(label("Starred").when(pinned_rows > 0, |d| d.pt_2()).into_any_element());
+            cards.extend(starred);
             if any_rest {
                 cards.push(label("Conversations").pt_2().into_any_element());
             }
@@ -1582,23 +1624,6 @@ impl Fleet {
                             .hover(|st| st.bg(theme::hover_bg()))
                             .child("Events")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_events(window, cx))),
-                    ),
-                )
-            })
-            .when(self.embers_available(), |d| {
-                d.child(
-                    div().px_2().pb_2().child(
-                        div()
-                            .id("embers")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .bg(if self.embering { theme::selected_bg() } else { theme::sidebar_bg() })
-                            .hover(|st| st.bg(theme::hover_bg()))
-                            .child("Embers")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_embers(window, cx))),
                     ),
                 )
             })
@@ -1957,9 +1982,33 @@ impl Fleet {
         if several {
             timed.sort_by_key(|(at, m, ix, ..)| (*at, *m, *ix));
         }
-        let mut entries: Vec<AnyElement> = Vec::with_capacity(timed.len());
+        // The pinned conversation: its ember's cards and the mail answers shown in it, drawn here
+        // between its messages by time (never put in its transcript, so never sent to its model).
+        let pinned = self.selected.filter(|&sel| !several && self.pinned_ix(cx) == Some(sel));
+        let mut inline: Vec<Option<AnyElement>> = Vec::new();
+        let mut slots: Vec<embers_view::Slot> = (0..timed.len()).map(embers_view::Slot::Entry).collect();
+        if let Some(ix) = pinned {
+            let (times, elements): (Vec<SystemTime>, Vec<AnyElement>) = self.pinned_inline(ix, cx).into_iter().unzip();
+            let entry_times: Vec<SystemTime> = timed.iter().map(|t| t.0).collect();
+            slots = embers_view::merge_by_time(&entry_times, &times);
+            inline = elements.into_iter().map(Some).collect();
+        }
+        let mut timed: Vec<Option<_>> = timed.into_iter().map(Some).collect();
+        let mut entries: Vec<AnyElement> = Vec::with_capacity(slots.len());
         let mut last = None;
-        for (_, m, _, user, element) in timed {
+        for slot in slots {
+            let (m, user, element) = match slot {
+                embers_view::Slot::Inline(j) => {
+                    if let Some(element) = inline[j].take() {
+                        entries.push(element);
+                    }
+                    continue;
+                }
+                embers_view::Slot::Entry(i) => match timed[i].take() {
+                    Some((_, m, _, user, element)) => (m, user, element),
+                    None => continue,
+                },
+            };
             // Say who's speaking whenever it changes.
             if several && last != Some((m, user)) {
                 let who = if user { format!("You → {}", shorts[m]) } else { shorts[m].clone() };
@@ -1982,7 +2031,10 @@ impl Fleet {
             group.iter().zip(&shorts).map(|(&i, short)| (i, short.clone(), self.sessions[i].read(cx).status)).collect();
         let hints = self.hints(cx);
         let (name, ro) = (session.read(cx).config.name.clone(), session.read(cx).config.read_only);
-        let title = self.render_title(name, ro, cx);
+        let is_pinned = pinned.is_some();
+        // The pinned conversation is named after the ember, not renamed.
+        let title = self.render_title(name, ro || is_pinned, cx);
+        let embers_link = if is_pinned { self.render_embers_link(cx) } else { None };
         let renaming = self.renaming;
         let s = session.read(cx);
         let kagent = s.config.backend == BackendKind::Kagent;
@@ -2037,7 +2089,13 @@ impl Fleet {
                     .when(self.info.open, |d| d.bg(theme::selected_bg()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_info(cx))),
             )
-            .when(!read_only && !renaming, |d| {
+            .when(is_pinned, |d| {
+                d.child(
+                    button("start-fresh", "Start fresh", Kind::Ghost)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_fresh(cx))),
+                )
+            })
+            .when(!read_only && !renaming && !is_pinned, |d| {
                 d.child(
                     button("rename", "Rename", Kind::Ghost)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_rename(window, cx))),
@@ -2047,10 +2105,12 @@ impl Fleet {
                 button("star", if starred { "★ Unstar" } else { "☆ Star" }, Kind::Ghost)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_star(ix, cx)))
             }))
-            .child(
-                button("remove", "Remove", Kind::Danger)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.remove_current(window, cx))),
-            );
+            .when(can_remove(&s.config), |d| {
+                d.child(
+                    button("remove", "Remove", Kind::Danger)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.remove_current(window, cx))),
+                )
+            });
 
         let transcript = div()
             .id("transcript")
@@ -2146,15 +2206,18 @@ impl Fleet {
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(ix, window, cx))),
                 );
             }
-            row.child(chip("add-agent", "+ Add agent", self.adding).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.adding = !this.adding;
-                if this.adding {
-                    this.refresh_agents(cx);
-                }
-                cx.notify();
-            })))
+            // The pinned conversation stays with the assistant alone.
+            row.when(!is_pinned, |row| {
+                row.child(chip("add-agent", "+ Add agent", self.adding).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.adding = !this.adding;
+                    if this.adding {
+                        this.refresh_agents(cx);
+                    }
+                    cx.notify();
+                })))
+            })
         });
-        let picker = (kagent && self.adding).then(|| {
+        let picker = (kagent && self.adding && !is_pinned).then(|| {
             let row = div()
                 .px_5()
                 .py_2()
@@ -2242,7 +2305,9 @@ impl Fleet {
                 .pt_2()
                 .text_sm()
                 .text_color(theme::text_muted())
-                .child(if demo {
+                .child(if demo && is_pinned {
+                    "Embers demo: made-up cards and a mail answer, shown here only (BOTABOT_EMBERS_DEMO=1). It isn't saved and nothing is sent."
+                } else if demo {
                     "Chart demo: made-up data, shown here only (BOTABOT_CHART_DEMO=1). It isn't saved and nothing is sent."
                 } else {
                     "Read-only: this is the work another agent did for your assistant. To change anything, ask your assistant."
@@ -2274,8 +2339,21 @@ impl Fleet {
             .children(confirmations)
             .children(github)
             .children(m365)
+            .children(embers_link)
             .child(composer)
     }
+}
+
+/// The sidebar's order of its rows: the pinned conversation first, then the starred ones, then the
+/// rest, each in the fleet's order.
+fn row_order(pinned: &[bool], starred: &[bool]) -> Vec<usize> {
+    let rest: Vec<usize> = (0..pinned.len()).filter(|&r| !pinned[r]).collect();
+    (0..pinned.len()).filter(|&r| pinned[r]).chain(stars::starred_first(&rest, |r| starred[r])).collect()
+}
+
+/// Whether a conversation can be removed: any but the pinned one.
+fn can_remove(config: &SessionConfig) -> bool {
+    !config.pinned
 }
 
 /// What fleet.json keeps: every conversation but the chart demo.
@@ -2378,6 +2456,18 @@ fn render_entry(
             .text_color(theme::red())
             .bg(theme::with_alpha(theme::red(), 0.08))
             .child(text_view("text", &truncate(text, 2000)))
+            .into_any_element(),
+        Entry::Fresh => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted())
+            .child(div().h(px(1.)).flex_1().bg(theme::border()))
+            .child("Started fresh")
+            .child(div().h(px(1.)).flex_1().bg(theme::border()))
             .into_any_element(),
         Entry::TurnEnd { is_error, cost_usd, duration_ms } => {
             let line = turn_end_text(*is_error, *duration_ms, *cost_usd);
@@ -2700,7 +2790,6 @@ fn relative_w() -> gpui::DefiniteLength {
 impl Render for Fleet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main: AnyElement = match (self.scheduling, self.composing, self.current().cloned()) {
-            _ if self.embering => self.render_embers(cx).into_any_element(),
             _ if self.eventing => self.render_events(cx).into_any_element(),
             (true, ..) => self.render_schedules(cx).into_any_element(),
             (false, false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
@@ -2760,6 +2849,8 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
         manual_name: false,
         auto_named: false,
         demo: false,
+        pinned: false,
+        earlier: Vec::new(),
     })
 }
 
@@ -2844,6 +2935,23 @@ mod tests {
         // And the flag itself never reaches the file.
         let json = serde_json::to_value(&demo).unwrap();
         assert!(json.get("demo").is_none(), "{json}");
+    }
+
+    #[test]
+    fn pinned_conversation_sorts_first_and_cannot_be_deleted() {
+        // Rows 0..4: 2 is pinned, 1 and 3 are starred. The pinned one comes first, then the starred,
+        // then the rest, each in the fleet's order.
+        assert_eq!(row_order(&[false, false, true, false], &[false, true, false, true]), vec![2, 1, 3, 0]);
+        // Nothing else pinned: as before (starred first).
+        assert_eq!(row_order(&[false, false, false], &[false, true, false]), vec![1, 0, 2]);
+        // A star on the pinned conversation doesn't move it, and it never counts as starred.
+        assert_eq!(row_order(&[false, true], &[true, true]), vec![1, 0]);
+        let pinned = SessionConfig { pinned: true, ..Default::default() };
+        assert!(!can_remove(&pinned), "the pinned conversation can't be removed");
+        assert!(can_remove(&SessionConfig::default()));
+        // The demo's pinned conversation is never saved either.
+        let demo = SessionConfig { pinned: true, demo: true, ..Default::default() };
+        assert!(saved_configs(vec![demo]).is_empty());
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub enum Entry {
         cost_usd: Option<f64>,
         duration_ms: Option<u64>,
     },
+    /// The pinned conversation was started fresh here: what's above is an earlier session's.
+    Fresh,
 }
 
 /// What a delegation step knows beyond its title: the agent it handed work to whose conversation
@@ -411,6 +413,23 @@ pub struct Session {
     charts_failed: std::collections::HashMap<String, u32>,
 }
 
+/// Questions left open in a session that's over (started fresh): closed.
+fn close_questions(transcript: &mut [Entry]) {
+    for e in transcript {
+        if let Entry::Question(c) = e
+            && matches!(c.state, CardState::Open | CardState::Sending)
+        {
+            c.state = CardState::Closed;
+        }
+    }
+}
+
+fn close_timed_questions(entries: &mut [(SystemTime, Entry)]) {
+    for (_, e) in entries {
+        close_questions(std::slice::from_mut(e));
+    }
+}
+
 /// Botabot's own message to the agent ("Confirmed: go ahead"). If kagent refuses it because a
 /// turn is still running there (A2A -32004), that's logged, not shown, and it's sent once more
 /// when the turn ends.
@@ -465,6 +484,10 @@ impl Session {
 
     /// Loads the transcript afresh (a read-only conversation's Refresh).
     pub fn reload_history(&mut self, cx: &mut Context<Self>) {
+        // A demo's transcript is made here: there's nothing to load it from.
+        if self.config.demo {
+            return;
+        }
         self.transcript.clear();
         self.times.clear();
         // Charts that couldn't be loaded are tried afresh.
@@ -476,21 +499,50 @@ impl Session {
     /// Replay a resumable session's earlier transcript: Claude Code's from its session file on
     /// disk, kagent's from the controller (which keeps every session's turns).
     pub fn load_history(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.config.resume.clone().filter(|s| !s.is_empty()) else { return };
+        if self.config.demo {
+            return;
+        }
+        let current = self.config.resume.clone().filter(|s| !s.is_empty());
+        // The pinned conversation's earlier sessions (Start fresh) come first, each above a divider.
+        let earlier: Vec<String> = if self.config.backend == BackendKind::Kagent { self.config.earlier.clone() } else { Vec::new() };
+        if current.is_none() && earlier.is_empty() {
+            return;
+        }
         let config = self.config.clone();
         cx.spawn(async move |this, cx| {
             let (entries, source) = cx
                 .background_executor()
                 .spawn(async move {
                     if config.backend == BackendKind::Kagent {
-                        match backend::kagent::load_history(&config) {
-                            Ok(events) => (history::timed_entries_from_events(events, 400), "kagent"),
-                            Err(e) => (
-                                vec![(SystemTime::now(), Entry::Notice(format!("Couldn't load earlier messages from kagent: {e:#}")))],
-                                "",
-                            ),
+                        let load = |id: &str| {
+                            let config = SessionConfig { resume: Some(id.to_owned()), ..config.clone() };
+                            match backend::kagent::load_history(&config) {
+                                Ok(events) => (history::timed_entries_from_events(events, 400), true),
+                                Err(e) => (
+                                    vec![(SystemTime::now(), Entry::Notice(format!("Couldn't load earlier messages from kagent: {e:#}")))],
+                                    false,
+                                ),
+                            }
+                        };
+                        let mut all = Vec::new();
+                        let mut ok = true;
+                        for id in &earlier {
+                            let (mut part, loaded) = load(id);
+                            ok &= loaded;
+                            // An earlier session's question can't be answered from here.
+                            close_timed_questions(&mut part);
+                            all.append(&mut part);
+                            let at = all.last().map(|(t, _)| *t).unwrap_or(SystemTime::UNIX_EPOCH);
+                            all.push((at, Entry::Fresh));
                         }
+                        if let Some(id) = &current {
+                            let (mut part, loaded) = load(id);
+                            ok &= loaded;
+                            all.append(&mut part);
+                        }
+                        (all, if ok { "kagent" } else { "" })
                     } else {
+                        let id = current.unwrap_or_default();
                         let entries = history::load_transcript(&config.cwd, &id, 400);
                         (entries.into_iter().map(|e| (SystemTime::UNIX_EPOCH, e)).collect(), "disk")
                     }
@@ -500,10 +552,10 @@ impl Session {
                 return;
             }
             let _ = this.update(cx, |s, cx| {
-                let count = entries.len();
+                let count = entries.iter().filter(|(_, e)| !matches!(e, Entry::Fresh)).count();
                 let last = entries.last().map(|(t, _)| *t).unwrap_or(SystemTime::UNIX_EPOCH);
                 let (mut times, mut merged): (Vec<SystemTime>, Vec<Entry>) = entries.into_iter().unzip();
-                if !source.is_empty() {
+                if !source.is_empty() && count > 0 {
                     merged.push(Entry::Notice(format!("— {count} earlier messages loaded from {source} —")));
                     times.push(last);
                 }
@@ -521,6 +573,32 @@ impl Session {
             });
         })
         .detach();
+    }
+
+    /// Start fresh (the pinned conversation's menu): the next message opens a new kagent session.
+    /// The current one's id is kept in `earlier`, so its messages stay above the divider.
+    pub fn start_fresh(&mut self, cx: &mut Context<Self>) {
+        self.stop(cx);
+        // The old session's events stop here (a late id or reply mustn't land in the new one),
+        // and its questions can't be answered any more.
+        self._pump = None;
+        close_questions(&mut self.transcript);
+        self.inflight = 0;
+        self.auto = None;
+        self._retry = None;
+        if let Some(id) = self.config.resume.take().filter(|id| !id.is_empty()) {
+            self.config.earlier.push(id);
+        }
+        self.push(Entry::Fresh, cx);
+        cx.emit(ConfigChanged);
+    }
+
+    /// The embers demo's Use this: the message is shown as the person's, and never sent.
+    pub fn show_demo_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.config.demo {
+            self.push(Entry::User(text), cx);
+            self.push(Entry::Notice("Demo: nothing was sent.".into()), cx);
+        }
     }
 
     /// Loads the chart references in the transcript that are waiting ([`ChartStep::Loading`]):

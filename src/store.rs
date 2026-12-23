@@ -13,7 +13,43 @@ fn path() -> Option<PathBuf> {
 pub fn load() -> Vec<SessionConfig> {
     let configs: Vec<SessionConfig> =
         path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    configs.into_iter().map(retire).collect()
+    one_pinned(configs.into_iter().map(retire).collect())
+}
+
+/// The pinned conversation's agent: the person's everyday assistant.
+pub const PINNED_AGENT: &str = "kagent/assistant";
+
+/// The pinned conversation's name until the person's ember is known.
+pub const PINNED_NAME: &str = "Assistant";
+
+/// A new pinned conversation: the person's assistant on `kagent_url`, as them, like any other.
+/// Its kagent session id is kept in `resume` once kagent gives one, so it's the same session
+/// next launch.
+pub fn pinned_config(kagent_url: &str, cwd: &str) -> SessionConfig {
+    SessionConfig {
+        name: PINNED_NAME.to_owned(),
+        backend: crate::backend::BackendKind::Kagent,
+        cwd: cwd.to_owned(),
+        kagent_url: kagent_url.trim().to_owned(),
+        kagent_agent: PINNED_AGENT.to_owned(),
+        // Named after the ember, never by namer.
+        manual_name: true,
+        pinned: true,
+        ..Default::default()
+    }
+}
+
+/// At most one conversation is pinned: the first saved one. Any other (a hand-edited file) is an
+/// ordinary conversation again.
+fn one_pinned(mut configs: Vec<SessionConfig>) -> Vec<SessionConfig> {
+    let mut seen = false;
+    for c in &mut configs {
+        if c.pinned && (seen || c.read_only || c.conversation.is_some()) {
+            c.pinned = false;
+        }
+        seen |= c.pinned;
+    }
+    configs
 }
 
 /// A saved conversation with a renamed agent's old name (kagent/coder, now kagent/forge) opens
@@ -123,6 +159,24 @@ mod tests {
         assert_eq!((old.kagent_agent.as_str(), old.resume.as_deref()), ("kagent/coder", Some("c")));
         assert!(!retire(saved("kagent/forge")).read_only);
         assert!(!retire(saved("kagent/assistant")).read_only);
+    }
+
+    #[test]
+    fn only_one_conversation_is_pinned() {
+        let pinned = |resume: &str| SessionConfig { pinned: true, resume: Some(resume.into()), ..Default::default() };
+        let got = one_pinned(vec![SessionConfig::default(), pinned("a"), pinned("b")]);
+        assert_eq!(got.iter().map(|c| c.pinned).collect::<Vec<_>>(), vec![false, true, false]);
+        // A pinned conversation keeps its session ids through a save and a load.
+        let mut c = pinned_config(" http://k:8083 ", "/tmp");
+        c.resume = Some("ctx-2".into());
+        c.earlier = vec!["ctx-1".into()];
+        let back: SessionConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.pinned && back.manual_name);
+        assert_eq!((back.resume.as_deref(), back.earlier.as_slice()), (Some("ctx-2"), &["ctx-1".to_owned()][..]));
+        assert_eq!((back.kagent_agent.as_str(), back.kagent_url.as_str(), back.name.as_str()), ("kagent/assistant", "http://k:8083", "Assistant"));
+        // Older files have neither field.
+        let old: SessionConfig = serde_json::from_str(r#"{"name":"x","backend":"Kagent","cwd":"","model":"","permission_mode":"Default","resume":null}"#).unwrap();
+        assert!(!old.pinned && old.earlier.is_empty());
     }
 
     #[test]

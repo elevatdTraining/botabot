@@ -54,10 +54,19 @@ pub enum Reply {
     Refused(String),
     /// The person's Microsoft 365 isn't connected (or the connection expired): offer Connect.
     Unlinked(String),
+    /// The broker stopped mid-send: the reply may have gone. The card is Sending now (Dismiss).
+    MaybeSent,
 }
 
 /// The broker's wording for a draft rewritten since it was listed.
 pub const DRAFT_CHANGED: &str = "the draft changed since you looked";
+/// The broker's wording for a send that may have gone (the card stays Sending).
+pub const MAYBE_SENT: &str = "this may have been sent — check your Sent Items";
+
+/// A card the broker stopped sending mid-way (`state` "sending"): it can only be dismissed.
+pub fn is_sending(card: &EmberCard) -> bool {
+    card.state == "sending"
+}
 
 pub fn parse_cards(v: &Value) -> Vec<EmberCard> {
     let Some(list) = v.as_array() else { return Vec::new() };
@@ -98,6 +107,7 @@ pub fn parse_reply(status: u16, body: &str) -> anyhow::Result<Reply> {
     match (status, msg) {
         (200..=299, _) => Ok(Reply::Done { already_sent: v.get("already_sent").and_then(Value::as_bool) == Some(true) }),
         (409, Some(m)) if m == DRAFT_CHANGED => Ok(Reply::DraftChanged),
+        (409 | 502, Some(m)) if m == MAYBE_SENT => Ok(Reply::MaybeSent),
         (404 | 409, Some(m)) => Ok(Reply::Refused(m)),
         // The broker's own 403s: Microsoft 365 isn't connected, or the connection expired.
         (403, Some(m)) if m.contains("Connect Microsoft 365") => Ok(Reply::Unlinked(m)),
@@ -132,6 +142,11 @@ pub fn decline(kagent_url: &str, id: &str) -> anyhow::Result<Reply> {
     post(kagent_url, id, "decline", json!({}))
 }
 
+/// Dismisses Sending card `id` (the reply may have gone; the hold stays).
+pub fn dismiss(kagent_url: &str, id: &str) -> anyhow::Result<Reply> {
+    post(kagent_url, id, "dismiss", json!({}))
+}
+
 fn post(kagent_url: &str, id: &str, what: &str, body: Value) -> anyhow::Result<Reply> {
     let url = format!("{}/link/ember/cards/{}/{what}", base_url(kagent_url), segment(id));
     let resp = with_auth(agent().post(&url), Some(&token()?)).send_json(body).with_context(|| format!("POST {url}"))?;
@@ -140,7 +155,7 @@ fn post(kagent_url: &str, id: &str, what: &str, body: Value) -> anyhow::Result<R
 }
 
 /// A card id as one path segment: anything but letters, digits, `-` and `_` is percent-encoded.
-fn segment(id: &str) -> String {
+pub(crate) fn segment(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for b in id.bytes() {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
@@ -168,7 +183,7 @@ pub fn draft_hash(text: Option<&str>) -> String {
 }
 
 /// Two made-up cards for `BOTABOT_EMBERS_DEMO=1`: a mail with a hold whose draft must be opened
-/// and edited first, and a chat reply ready to send.
+/// and edited first (open), and a chat reply the broker stopped sending mid-way (sending).
 pub fn demo_cards() -> Vec<EmberCard> {
     let chat = "Friday works for me. Shall we say 2pm, in the usual room?\n\nSam";
     vec![
@@ -190,7 +205,7 @@ pub fn demo_cards() -> Vec<EmberCard> {
             draft_text: Some(chat.into()),
             draft_hash: draft_hash(Some(chat)),
             hold: None,
-            state: "open".into(),
+            state: "sending".into(),
         },
     ]
 }
@@ -253,6 +268,8 @@ mod tests {
         assert_eq!(parse_reply(403, &json!({"error": unlinked}).to_string()).unwrap(), Reply::Unlinked(unlinked.into()));
         // The gateway's own 403 (no Botabot role) isn't about Microsoft 365.
         assert!(parse_reply(403, "RBAC: access denied").is_err());
+        assert_eq!(parse_reply(409, &json!({"error": MAYBE_SENT}).to_string()).unwrap(), Reply::MaybeSent);
+        assert_eq!(parse_reply(502, &json!({"error": MAYBE_SENT}).to_string()).unwrap(), Reply::MaybeSent);
         let e = parse_reply(502, r#"{"error":"couldn't send: try again shortly"}"#).unwrap_err();
         assert!(format!("{e:#}").contains("couldn't send"), "{e:#}");
     }
@@ -269,11 +286,12 @@ mod tests {
     }
 
     #[test]
-    fn demo_has_a_mail_with_a_hold_and_a_chat() {
+    fn demo_has_an_open_mail_with_a_hold_and_a_sending_chat() {
         let d = demo_cards();
         assert_eq!(d.len(), 2);
         assert!(d[0].channel == Channel::Mail && d[0].hold.is_some() && d[0].draft_text.is_none());
-        assert!(d[1].channel == Channel::Chat && d[1].draft_text.is_some());
+        assert!(!is_sending(&d[0]));
+        assert!(d[1].channel == Channel::Chat && d[1].draft_text.is_some() && is_sending(&d[1]));
         // The broker's hash of "" (a mail draft with no text).
         assert_eq!(d[0].draft_hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
