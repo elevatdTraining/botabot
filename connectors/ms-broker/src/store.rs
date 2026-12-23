@@ -64,6 +64,31 @@ pub trait LinkStore: Send + Sync + 'static {
     fn count(&self, session: &str, add: Counts) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// `session`'s counts, `None` when it isn't tainted. An error when the store can't tell.
     fn counts(&self, session: &str) -> impl Future<Output = anyhow::Result<Option<Counts>>> + Send;
+    /// Creates or replaces the ember record `(kind, id)` ([`crate::ember_store`]): JSON with
+    /// nothing secret in it. `kind` is a lowercase word.
+    fn put_record(&self, kind: &str, id: &str, record: &Value) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// The ember record `(kind, id)`, `None` if there is none.
+    fn get_record(&self, kind: &str, id: &str) -> impl Future<Output = anyhow::Result<Option<Value>>> + Send;
+    /// Every ember record of `kind`.
+    fn records(&self, kind: &str) -> impl Future<Output = anyhow::Result<Vec<Value>>> + Send;
+}
+
+/// The label every ember record's ConfigMap carries, with its kind as the value.
+pub const EMBER_REC_LABEL: &str = "botabot.dev/ember-rec";
+
+/// An ember record's ConfigMap name: a hash of its kind and id, so the name reveals neither.
+pub fn ember_rec_name(kind: &str, id: &str) -> String {
+    format!("ember-rec-{}", &hex::encode(Sha256::digest(format!("{kind}{id}").as_bytes()))[..20])
+}
+
+/// The record in an ember record ConfigMap, if it is the record `(kind, id)` (or of `kind`, when
+/// `id` is `None`): its label, its `kind` and its `id` must all agree.
+fn record_from(cm: &Value, kind: &str, id: Option<&str>) -> Option<Value> {
+    let data = &cm["data"];
+    let ok = cm["metadata"]["labels"][EMBER_REC_LABEL] == kind
+        && data["kind"] == kind
+        && id.is_none_or(|id| data["id"] == id);
+    ok.then(|| data["record"].as_str().and_then(|r| serde_json::from_str(r).ok())).flatten()
 }
 
 /// A tainted session's outbound calls held for the person's OK (each call held, and each call on
@@ -172,9 +197,13 @@ impl KubeStore {
     }
 
     fn path(&self, name: Option<&str>) -> String {
+        self.path_in("secrets", name)
+    }
+
+    fn path_in(&self, resource: &str, name: Option<&str>) -> String {
         match name {
-            Some(n) => format!("{}/api/v1/namespaces/{}/secrets/{n}", self.api, self.namespace),
-            None => format!("{}/api/v1/namespaces/{}/secrets", self.api, self.namespace),
+            Some(n) => format!("{}/api/v1/namespaces/{}/{resource}/{n}", self.api, self.namespace),
+            None => format!("{}/api/v1/namespaces/{}/{resource}", self.api, self.namespace),
         }
     }
 
@@ -362,6 +391,60 @@ impl LinkStore for KubeStore {
     async fn counts(&self, session: &str) -> anyhow::Result<Option<Counts>> {
         Ok(self.taint_secret(session).await?.map(|s| Counts::from_annotations(&s["metadata"]["annotations"])))
     }
+
+    async fn put_record(&self, kind: &str, id: &str, record: &Value) -> anyhow::Result<()> {
+        let name = ember_rec_name(kind, id);
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": name,
+                "namespace": self.namespace,
+                "labels": { EMBER_REC_LABEL: kind, "app.kubernetes.io/managed-by": "ms-broker" },
+            },
+            "data": { "kind": kind, "id": id, "record": record.to_string() },
+        });
+        let url = self.path_in("configmaps", Some(&name));
+        let (mut status, _) = self.send(reqwest::Method::PUT, &url, Some(&body)).await?;
+        if status == 404 {
+            (status, _) = self.send(reqwest::Method::POST, &self.path_in("configmaps", None), Some(&body)).await?;
+        }
+        if status >= 300 {
+            bail!("saving ember {kind}: HTTP {status}");
+        }
+        Ok(())
+    }
+
+    async fn get_record(&self, kind: &str, id: &str) -> anyhow::Result<Option<Value>> {
+        let url = self.path_in("configmaps", Some(&ember_rec_name(kind, id)));
+        let (status, data) = self.send(reqwest::Method::GET, &url, None).await?;
+        match status {
+            404 => Ok(None),
+            200 => {
+                let cm: Value = serde_json::from_slice(&data).with_context(|| format!("reading ember {kind}"))?;
+                Ok(record_from(&cm, kind, Some(id)))
+            }
+            s => bail!("reading ember {kind}: HTTP {s}"),
+        }
+    }
+
+    async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
+        let selector: String =
+            url::form_urlencoded::byte_serialize(format!("{EMBER_REC_LABEL}={kind}").as_bytes()).collect();
+        let url = format!("{}?labelSelector={selector}", self.path_in("configmaps", None));
+        let (status, data) = self.send(reqwest::Method::GET, &url, None).await?;
+        if status != 200 {
+            bail!("listing ember {kind}s: HTTP {status}");
+        }
+        let list: Value = serde_json::from_slice(&data).with_context(|| format!("reading ember {kind}s"))?;
+        Ok(list["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|cm| record_from(cm, kind, None))
+            .collect())
+    }
 }
 
 impl KubeStore {
@@ -387,6 +470,8 @@ pub struct MemoryStore {
     links: Mutex<HashMap<String, Link>>,
     /// session -> its agent, if known, when it was tainted, and its counts.
     tainted: Mutex<HashMap<String, MemoryTaint>>,
+    /// (kind, id) -> ember record.
+    records: Mutex<HashMap<(String, String), Value>>,
 }
 
 /// A taint in [`MemoryStore`]: the session's agent, when it was tainted, its counts.
@@ -437,6 +522,16 @@ impl LinkStore for MemoryStore {
     }
     async fn counts(&self, session: &str) -> anyhow::Result<Option<Counts>> {
         Ok(self.tainted.lock().unwrap().get(session).map(|(_, _, c)| *c))
+    }
+    async fn put_record(&self, kind: &str, id: &str, record: &Value) -> anyhow::Result<()> {
+        self.records.lock().unwrap().insert((kind.to_string(), id.to_string()), record.clone());
+        Ok(())
+    }
+    async fn get_record(&self, kind: &str, id: &str) -> anyhow::Result<Option<Value>> {
+        Ok(self.records.lock().unwrap().get(&(kind.to_string(), id.to_string())).cloned())
+    }
+    async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(self.records.lock().unwrap().iter().filter(|((k, _), _)| k == kind).map(|(_, v)| v.clone()).collect())
     }
 }
 
@@ -640,8 +735,9 @@ pub(crate) mod tests {
         assert!(down.taints().await.is_err());
     }
 
-    /// A fake API server holding Secrets in one namespace; records each request's method, path
-    /// and Authorization header.
+    /// A fake API server holding Secrets and ConfigMaps in one namespace (`mail`); records each
+    /// request's method, path and Authorization header. The map holds Secrets by name and
+    /// ConfigMaps as `configmaps/<name>`.
     pub(crate) async fn fake_api() -> (String, Arc<Mutex<HashMap<String, Value>>>, Arc<Mutex<Vec<String>>>) {
         let secrets = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let saw = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -653,11 +749,16 @@ pub(crate) mod tests {
                     let auth = headers.get("authorization").map(|v| v.to_str().unwrap().to_string());
                     saw.lock().unwrap().push(format!("{method} {} {}", uri.path(), auth.unwrap_or_default()));
                     let path = uri.path();
-                    let prefix = "/api/v1/namespaces/mail/secrets";
-                    let Some(rest) = path.strip_prefix(prefix) else {
-                        return (StatusCode::NOT_FOUND, axum::Json(json!({})));
+                    // Secrets are kept by name, ConfigMaps by `configmaps/<name>`.
+                    let (rest, kind) = match path.strip_prefix("/api/v1/namespaces/mail/secrets") {
+                        Some(rest) => (rest, ""),
+                        None => match path.strip_prefix("/api/v1/namespaces/mail/configmaps") {
+                            Some(rest) => (rest, "configmaps/"),
+                            None => return (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                        },
                     };
-                    let name = rest.trim_start_matches('/').to_string();
+                    let bare = rest.trim_start_matches('/').to_string();
+                    let name = if bare.is_empty() { String::new() } else { format!("{kind}{bare}") };
                     let mut map = secrets.lock().unwrap();
                     match method {
                         Method::GET if name.is_empty() => {
@@ -667,7 +768,9 @@ pub(crate) mod tests {
                                 .and_then(|l| l.split_once('='))
                                 .unwrap_or(("", ""));
                             let items: Vec<Value> = map
-                                .values()
+                                .iter()
+                                .filter(|(n, _)| n.starts_with("configmaps/") == !kind.is_empty())
+                                .map(|(_, s)| s)
                                 .filter(|s| k.is_empty() || s["metadata"]["labels"][k] == v)
                                 .cloned()
                                 .collect();
@@ -682,7 +785,7 @@ pub(crate) mod tests {
                                 return (StatusCode::NOT_FOUND, axum::Json(json!({"reason": "NotFound"})));
                             }
                             let mut v: Value = serde_json::from_slice(&body).unwrap();
-                            assert_eq!(v["metadata"]["name"], json!(name));
+                            assert_eq!(v["metadata"]["name"], json!(bare));
                             // As the API server: a stale resourceVersion is a conflict.
                             let now = map[&name]["metadata"]["resourceVersion"].as_str().unwrap_or("0").to_string();
                             if v["metadata"]["resourceVersion"].as_str().is_some_and(|rv| rv != now) {
@@ -700,7 +803,7 @@ pub(crate) mod tests {
                                     .format(&time::format_description::well_known::Rfc3339)
                                     .unwrap()
                             );
-                            let name = v["metadata"]["name"].as_str().unwrap().to_string();
+                            let name = format!("{kind}{}", v["metadata"]["name"].as_str().unwrap());
                             if map.contains_key(&name) {
                                 return (StatusCode::CONFLICT, axum::Json(json!({"reason": "AlreadyExists"})));
                             }

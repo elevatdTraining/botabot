@@ -44,7 +44,8 @@ pub struct Ember {
     pub user_oid: String,
     /// The agent user's UPN, its mail address (`navi@insightfullens.com`).
     pub address: String,
-    /// The person the ember works for, by UPN (from the ConfigMap; for display only).
+    /// The person the ember works for, by UPN (from the ConfigMap): shown, and the calendar and
+    /// free/busy address of its tools. Who may answer for the ember is `sponsor_oid`, never this.
     pub sponsor: String,
     /// The sponsor's Entra object id (from `EMBER_IDS`): the only one who may answer the ember's
     /// held calls.

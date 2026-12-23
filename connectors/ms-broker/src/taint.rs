@@ -798,8 +798,8 @@ fn one_line(s: &str) -> String {
 }
 
 /// `s` exactly, but with hidden characters and odd whitespace escaped ([`visible`]), cut to `max`
-/// characters; and whether it was cut.
-fn shown(s: &str, max: usize) -> (String, bool) {
+/// characters; and whether it was cut. The embers' tools show mail and chat text with it too.
+pub(crate) fn shown(s: &str, max: usize) -> (String, bool) {
     let mut out = String::new();
     for c in s.chars() {
         visible(c, &mut out);

@@ -13,6 +13,8 @@
 //!   three-step Agent ID exchange ([`agentid`]) -> `authorization: Bearer <agent token>`.
 //! - **Taint and confirmations** (D1, [`taint`]): `:8083` for `delegate-mcp` and `git-broker`,
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
+//! - **Embers' tools** (`:8085`, [`ember_tools`]): the MCP server an ember's session calls, with
+//!   the ember's own Graph token kept here; its records in [`ember_store`].
 //!
 //! The rules it keeps (from git-broker): reachable only through a gateway; never acts as itself;
 //! unlinked people get nothing; one audit line per decision, never a token.
@@ -20,6 +22,8 @@
 pub mod agentid;
 pub mod authz;
 pub mod ember;
+pub mod ember_store;
+pub mod ember_tools;
 pub mod entra;
 pub mod identity;
 pub mod link;
@@ -37,6 +41,7 @@ use serde::Deserialize;
 pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredential};
 pub use authz::authz_router;
 pub use ember::{Ember, Embers};
+pub use ember_tools::ember_tools_router;
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner, OwnerKind};
 pub use link::link_router;
@@ -96,6 +101,9 @@ pub struct Config {
     pub callback_url: String,
     /// `https://login.microsoftonline.com`, or a test stub.
     pub token_base_url: String,
+    /// `https://graph.microsoft.com` (`GRAPH_BASE_URL`, a test override): where the embers' tools
+    /// call Graph, as `<base>/v1.0/...`.
+    pub graph_base_url: String,
     /// How long a started link may wait for its callback.
     pub link_ttl: Duration,
     /// The agents whose sessions may get a mail token (`MAIL_AGENTS`).
@@ -124,6 +132,9 @@ pub struct Config {
     /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
     pub embers: Embers,
 }
+
+/// Microsoft Graph.
+pub const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com";
 
 /// The `kagent` gateway, in the cluster.
 pub const DEFAULT_KAGENT_GATEWAY_URL: &str = "http://kagent.agentgateway-system.svc.cluster.local:8083";
@@ -183,7 +194,8 @@ impl Config {
     /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]),
     /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `EMBER_IDS` with
     /// `EMBERS_DIR` (default [`ember::DEFAULT_EMBERS_DIR`]; see [`Embers::load`]) and
-    /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
+    /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`) and
+    /// `GRAPH_BASE_URL` (a test override; default `https://graph.microsoft.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         let optional = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let var = |k: &str| -> anyhow::Result<String> {
@@ -235,6 +247,7 @@ impl Config {
             link_app_id,
             callback_url: callback,
             token_base_url: url_setting("TOKEN_BASE_URL", "https://login.microsoftonline.com")?,
+            graph_base_url: url_setting("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL)?,
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
             delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
@@ -327,6 +340,8 @@ pub struct Broker<S: LinkStore> {
     pub(crate) agents: agentid::Agents,
     /// The embers' T2s and agent-user tokens.
     pub(crate) ember_tokens: ember::Tokens,
+    /// One lock per ember request, held while its card changes.
+    pub(crate) ember_locks: ember_store::Locks,
     /// D1: tainted sessions seen, calls held for confirmation, approvals.
     pub(crate) taints: taint::Taints,
 }
@@ -368,6 +383,7 @@ impl<S: LinkStore> Broker<S> {
             slots: Mutex::new(HashMap::new()),
             agents,
             ember_tokens: ember::Tokens::default(),
+            ember_locks: ember_store::Locks::default(),
             taints: taint::Taints::default(),
         }))
     }
@@ -510,6 +526,38 @@ pub enum TokenError {
     Refused(String),
     /// Entra couldn't be reached, or failed.
     Unreachable(String),
+}
+
+/// A logger that never passes on rmcp's `trace` records, whatever `RUST_LOG` says: rmcp logs every
+/// JSON-RPC payload at `trace`, which on the embers' tools listener is mail and chat text and the
+/// tools' arguments. Everything else goes to the inner logger.
+pub struct NoRmcpTrace<L>(pub L);
+
+fn is_rmcp_trace(m: &log::Metadata) -> bool {
+    m.level() == log::Level::Trace && (m.target() == "rmcp" || m.target().starts_with("rmcp::"))
+}
+
+impl<L: log::Log> log::Log for NoRmcpTrace<L> {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        !is_rmcp_trace(m) && self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record) {
+        if !is_rmcp_trace(r.metadata()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// `env_logger` from `RUST_LOG` (`info` by default), behind [`NoRmcpTrace`].
+pub fn init_logging() {
+    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let max = logger.filter();
+    if log::set_boxed_logger(Box::new(NoRmcpTrace(logger))).is_ok() {
+        log::set_max_level(max);
+    }
 }
 
 /// A JSON error body, `{"error": msg}`.

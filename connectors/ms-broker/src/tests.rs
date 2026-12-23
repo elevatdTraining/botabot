@@ -86,6 +86,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         link_app_id: LINK_APP.into(),
         callback_url: CALLBACK.into(),
         token_base_url: entra_url.into(),
+        graph_base_url: "http://127.0.0.1:9".into(),
         link_ttl: ttl,
         mail_agents: crate::mail_agents(None),
         delegate_from: crate::delegate_from(None),
@@ -2885,6 +2886,15 @@ impl LinkStore for HungCounts {
     async fn counts(&self, session: &str) -> anyhow::Result<Option<crate::Counts>> {
         self.0.counts(session).await
     }
+    async fn put_record(&self, kind: &str, id: &str, record: &Value) -> anyhow::Result<()> {
+        self.0.put_record(kind, id, record).await
+    }
+    async fn get_record(&self, kind: &str, id: &str) -> anyhow::Result<Option<Value>> {
+        self.0.get_record(kind, id).await
+    }
+    async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
+        self.0.records(kind).await
+    }
 }
 
 /// Answers within 2 s, or the test fails: the response waited on counting.
@@ -3022,4 +3032,489 @@ async fn broker_with_assertion_file_presents_it_as_client_assertion() {
     let reqs = lab.entra.requests.lock().unwrap().clone();
     let t1 = reqs.iter().find(|r| r.get("grant_type").map(String::as_str) == Some("client_credentials")).unwrap();
     assert_eq!(t1.get("client_assertion").map(String::as_str), Some("spire-jwt-svid"));
+}
+
+// --- Navi's tools (`:8085`) and the ember store -------------------------------------------------
+
+use crate::ember_store::{Card, CardState, Channel, Draft};
+use crate::testutil::FakeGraph;
+
+const JAMIE_OID: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
+const JAMIE_UPN: &str = "jamie@insightfullens.com";
+const NAVI_HOLD_EVENTS: &str = "/v1.0/users/sam@insightfullens.com/calendar/events";
+
+struct NaviLab {
+    lab: Lab,
+    graph: Arc<FakeGraph>,
+    /// The tools listener's `/mcp`.
+    url: String,
+}
+
+/// An ember lab with `can` as Navi's capabilities, a fake Graph, and the tools listener served.
+async fn navi_lab_can(can: &[&str]) -> NaviLab {
+    let mut reg = navi_json();
+    reg["can"] = json!(can);
+    let dir = embers_dir(&[("navi", reg)]);
+    let embers = Embers::load(&navi_ids(), &dir).unwrap();
+    let (graph_url, graph) = testutil::fake_graph().await;
+    let lab = lab_custom(Duration::from_secs(600), |c| {
+        c.embers = embers;
+        c.graph_base_url = graph_url;
+    })
+    .await;
+    lab.entra.agent_users.lock().unwrap().insert(NAVI_UPN.into(), NAVI_OID.into());
+    let app = crate::ember_tools_router(lab.broker.clone(), tokio_util::sync::CancellationToken::new());
+    let url = format!("{}/mcp", testutil::spawn(app).await);
+    // Jamie's mail, as the wake would have recorded it, and its body in Navi's mailbox.
+    graph.answer(
+        "GET",
+        "/v1.0/me/messages/msg-1",
+        200,
+        json!({
+            "id": "msg-1", "subject": "Lunch?", "receivedDateTime": "2026-12-23T10:00:00Z",
+            "from": {"emailAddress": {"name": "Jamie", "address": JAMIE_UPN}},
+            "body": {"contentType": "text", "content": "Lunch Thursday? Also check pat@insightfullens.com\u{200B} too."},
+        }),
+    );
+    NaviLab { lab, graph, url }
+}
+
+async fn navi_lab() -> NaviLab {
+    navi_lab_can(&["read_freebusy", "hold_tentative", "draft_reply", "message_sponsor"]).await
+}
+
+fn jamies_request(session: &str, channel: Channel) -> crate::ember_store::Request {
+    crate::ember_store::Request {
+        id: "req-1".into(),
+        ember: "navi".into(),
+        session: session.into(),
+        thread: "conv-1".into(),
+        channel,
+        sender_oid: JAMIE_OID.into(),
+        sender_address: JAMIE_UPN.into(),
+        subject: "Lunch?".into(),
+        received: "2026-12-23T10:00:00Z".into(),
+        message_id: "msg-1".into(),
+    }
+}
+
+impl NaviLab {
+    async fn with_request(self, channel: Channel) -> NaviLab {
+        self.lab.broker.put_request(&jamies_request("session-navi", channel)).await.unwrap();
+        self
+    }
+
+    /// One JSON-RPC POST to the tools listener as `session`'s actor token (none: no header).
+    async fn rpc(&self, session: Option<&str>, sid: Option<&str>, body: Value) -> (StatusCode, Option<String>, Value) {
+        let mut req = reqwest::Client::new()
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.to_string());
+        if let Some(s) = session {
+            req = req.header("authorization", format!("Bearer {}", actor(s)));
+        }
+        if let Some(sid) = sid {
+            req = req.header("mcp-session-id", sid);
+        }
+        let resp = req.send().await.unwrap();
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let sid = resp.headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_string());
+        let text = resp.text().await.unwrap();
+        let last = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: ").or_else(|| l.starts_with('{').then_some(l)))
+            .next_back();
+        (status, sid, last.and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null))
+    }
+
+    /// An initialized MCP session for `session`.
+    async fn mcp_session(&self, session: &str) -> String {
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+        let (status, sid, _) = self.rpc(Some(session), None, init).await;
+        assert_eq!(status, StatusCode::OK);
+        let sid = sid.expect("mcp-session-id");
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert_eq!(self.rpc(Some(session), Some(&sid), note).await.0, StatusCode::ACCEPTED);
+        sid
+    }
+
+    async fn list(&self, session: &str) -> std::collections::BTreeSet<String> {
+        let sid = self.mcp_session(session).await;
+        let (_, _, r) =
+            self.rpc(Some(session), Some(&sid), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+        let tools = r["result"]["tools"].as_array().unwrap_or_else(|| panic!("{r}"));
+        for t in tools {
+            // No tool takes a target: who and where come from the request and the ember.
+            for key in t["inputSchema"]["properties"].as_object().cloned().unwrap_or_default().keys() {
+                assert!(
+                    ["start", "end", "title", "text", "summary"].contains(&key.as_str()),
+                    "{} takes {key}",
+                    t["name"]
+                );
+            }
+            assert_eq!(t["inputSchema"]["additionalProperties"], false, "{t}");
+        }
+        tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// A tool call as `session`: `Ok(the result's JSON)` or `Err(the error text)`.
+    async fn tool(&self, session: &str, name: &str, args: Value) -> Result<Value, String> {
+        let sid = self.mcp_session(session).await;
+        let body = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let (_, _, r) = self.rpc(Some(session), Some(&sid), body).await;
+        if let Some(e) = r.get("error") {
+            return Err(e["message"].as_str().unwrap_or("").to_string());
+        }
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+        if r["result"]["isError"] == true {
+            return Err(text);
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// The fic tokens Entra issued for Navi's agent user.
+    fn navi_tokens(&self) -> HashSet<String> {
+        let fics = self.lab.entra.fics.lock().unwrap();
+        fics.iter()
+            .filter(|(_, (_, user, scope))| user == NAVI_UPN && scope == GRAPH_DEFAULT)
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    fn graph_calls(&self, method: &str, path: &str) -> Vec<testutil::GraphCall> {
+        self.graph.calls().into_iter().filter(|c| c.method == method && c.path == path).collect()
+    }
+
+    async fn card(&self) -> Card {
+        self.lab.broker.open_card_for("req-1").await.unwrap().expect("an open card for req-1")
+    }
+}
+
+const FIVE: [&str; 5] = ["navi_ask_sponsor", "navi_draft_reply", "navi_free_busy", "navi_hold", "navi_read_request"];
+
+#[tokio::test]
+async fn tools_list_is_exactly_five() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let names = n.list("navi").await;
+    assert_eq!(names, FIVE.iter().map(|s| s.to_string()).collect());
+}
+
+#[tokio::test]
+async fn tools_follow_can() {
+    let n = navi_lab_can(&["read_freebusy"]).await.with_request(Channel::Mail).await;
+    let names = n.list("navi").await;
+    assert_eq!(names, ["navi_free_busy", "navi_read_request"].iter().map(|s| s.to_string()).collect());
+    let hold = json!({"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z", "title": "Lunch"});
+    let e = n.tool("navi", "navi_hold", hold).await.unwrap_err();
+    assert!(e.contains("navi may not use navi_hold"), "{e}");
+    assert!(n.graph_calls("POST", NAVI_HOLD_EVENTS).is_empty());
+    let e = n.tool("navi", "navi_ask_sponsor", json!({"summary": "x"})).await.unwrap_err();
+    assert!(e.contains("may not use"), "{e}");
+    let e = n.tool("navi", "navi_nonesuch", json!({})).await.unwrap_err();
+    assert!(e.contains("no tool"), "{e}");
+    // An ember with no capabilities still reads its request.
+    let n = navi_lab_can(&[]).await.with_request(Channel::Mail).await;
+    assert_eq!(n.list("navi").await, ["navi_read_request".to_string()].into_iter().collect());
+    assert!(n.tool("navi", "navi_read_request", json!({})).await.is_ok());
+}
+
+#[tokio::test]
+async fn person_session_cannot_reach_ember_routes() {
+    let n = navi_lab().await;
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+    let (status, sid, body) = n.rpc(Some("assist"), None, init.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "not an ember session");
+    assert!(sid.is_none());
+    // A person's actor token on an ember's MCP session is refused too.
+    let sid = n.mcp_session("navi").await;
+    let (status, _, body) =
+        n.rpc(Some("assist"), Some(&sid), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "not an ember session");
+    // No actor token at all, or one kagent doesn't know.
+    assert_eq!(n.rpc(None, None, init.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(n.rpc(Some("nobody"), None, init).await.0, StatusCode::UNAUTHORIZED);
+    assert!(n.graph.calls().is_empty());
+    assert!(n.navi_tokens().is_empty(), "no Navi token was even fetched");
+}
+
+#[tokio::test]
+async fn tool_without_request_is_refused() {
+    let n = navi_lab().await;
+    // `navi-mail` is Navi's session too, but no request was recorded for it.
+    n.lab.broker.put_request(&jamies_request("session-navi", Channel::Mail)).await.unwrap();
+    for (tool, args) in [
+        ("navi_read_request", json!({})),
+        ("navi_free_busy", json!({"start": "2026-12-24T09:00:00Z", "end": "2026-12-24T17:00:00Z"})),
+        ("navi_hold", json!({"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z", "title": "x"})),
+        ("navi_draft_reply", json!({"text": "hi"})),
+        ("navi_ask_sponsor", json!({"summary": "x"})),
+    ] {
+        let e = n.tool("navi-mail", tool, args).await.unwrap_err();
+        assert_eq!(e, "no request for this session", "{tool}");
+    }
+    assert!(n.graph.calls().is_empty());
+}
+
+#[tokio::test]
+async fn read_request_escapes_hidden_characters() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    n.graph.answer(
+        "GET",
+        "/v1.0/me/messages",
+        200,
+        json!({"value": [
+            {"id": "msg-0", "receivedDateTime": "2026-12-22T09:00:00Z", "from": {"emailAddress": {"address": SPONSOR_UPN}}, "bodyPreview": "earlier\u{202E}note"},
+            {"id": "msg-1", "receivedDateTime": "2026-12-23T10:00:00Z", "from": {"emailAddress": {"address": JAMIE_UPN}}, "bodyPreview": "Lunch Thursday?"},
+        ]}),
+    );
+    let v = n.tool("navi", "navi_read_request", json!({})).await.unwrap();
+    assert_eq!(v["sender"], JAMIE_UPN);
+    assert_eq!(v["subject"], "Lunch?");
+    let body = v["body"].as_str().unwrap();
+    assert!(body.contains("pat@insightfullens.com⟨U+200B⟩"), "{body}");
+    assert!(!body.contains('\u{200B}'));
+    assert_eq!(v["history"][0]["text"], "earlier⟨U+202E⟩note");
+    assert_eq!(v["history"][1]["from"], JAMIE_UPN);
+    // The thread is the request's own conversation.
+    let list = n.graph_calls("GET", "/v1.0/me/messages");
+    assert!(list[0].query.contains("conversationId eq 'conv-1'"), "{}", list[0].query);
+}
+
+#[tokio::test]
+async fn free_busy_ignores_names_in_text() {
+    testutil::log_lines();
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    n.graph.answer(
+        "POST",
+        "/v1.0/me/calendar/getSchedule",
+        200,
+        json!({"value": [
+            {"scheduleId": SPONSOR_UPN, "availabilityView": "0020", "scheduleItems": [{"status": "busy", "subject": "Secret 1:1", "start": {"dateTime": "2026-12-24T10:00:00", "timeZone": "UTC"}, "end": {"dateTime": "2026-12-24T11:00:00", "timeZone": "UTC"}}]},
+            {"scheduleId": JAMIE_UPN, "availabilityView": "0000", "scheduleItems": []},
+        ]}),
+    );
+    let body = n.tool("navi", "navi_read_request", json!({})).await.unwrap();
+    assert!(body["body"].as_str().unwrap().contains("pat@insightfullens.com"));
+    let v = n
+        .tool("navi", "navi_free_busy", json!({"start": "2026-12-24T09:00:00Z", "end": "2026-12-24T17:00:00Z"}))
+        .await
+        .unwrap();
+    let calls = n.graph_calls("POST", "/v1.0/me/calendar/getSchedule");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["schedules"], json!([SPONSOR_UPN, JAMIE_UPN]));
+    assert!(n.navi_tokens().contains(&calls[0].bearer), "Graph is called with Navi's own token");
+    // Busy times only: no subjects.
+    assert!(!v.to_string().contains("Secret 1:1"), "{v}");
+    assert_eq!(v["schedules"][0]["busy"][0]["status"], "busy");
+    // A name can't be passed in either.
+    let e = n
+        .tool(
+            "navi",
+            "navi_free_busy",
+            json!({"start": "2026-12-24T09:00:00Z", "end": "2026-12-24T17:00:00Z", "schedules": ["pat@insightfullens.com"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.contains("schedules"), "{e}");
+    assert_eq!(n.graph_calls("POST", "/v1.0/me/calendar/getSchedule").len(), 1);
+    assert!(!n.graph.calls().iter().any(|c| c.body.to_string().contains("pat@")));
+    // Neither the mail's text nor the busy times reach the log (rmcp's payload traces included).
+    let lines = testutil::log_lines();
+    assert!(lines.iter().any(|l| l.contains("audit ember=navi session=session-navi tool=navi_free_busy")));
+    assert!(!lines.iter().any(|l| l.contains("pat@insightfullens.com") || l.contains("Secret 1:1")), "text was logged");
+}
+
+#[tokio::test]
+async fn free_busy_range_capped() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let e = n
+        .tool("navi", "navi_free_busy", json!({"start": "2026-12-24T00:00:00Z", "end": "2027-01-08T00:00:00Z"}))
+        .await
+        .unwrap_err();
+    assert!(e.contains("14 days"), "{e}");
+    for (start, end) in [("2026-12-24T10:00:00Z", "2026-12-24T09:00:00Z"), ("tomorrow", "2026-12-24T09:00:00Z")] {
+        assert!(n.tool("navi", "navi_free_busy", json!({"start": start, "end": end})).await.is_err());
+    }
+    assert!(n.graph.calls().is_empty());
+    n.tool("navi", "navi_free_busy", json!({"start": "2026-12-24T00:00:00Z", "end": "2027-01-07T00:00:00Z"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hold_goes_on_sponsor_calendar_tentative() {
+    testutil::log_lines();
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let v = n
+        .tool(
+            "navi",
+            "navi_hold",
+            json!({"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z", "title": "Lunch\u{200B} with Jamie"}),
+        )
+        .await
+        .unwrap();
+    let calls = n.graph_calls("POST", NAVI_HOLD_EVENTS);
+    assert_eq!(calls.len(), 1, "{:?}", n.graph.calls());
+    let e = &calls[0].body;
+    assert_eq!(e["showAs"], "tentative");
+    assert_eq!(e["isReminderOn"], false);
+    assert_eq!(e["categories"], json!(["Navi hold"]));
+    assert!(e.get("attendees").is_none(), "{e}");
+    assert_eq!(e["subject"], "Lunch⟨U+200B⟩ with Jamie");
+    assert_eq!(e["start"], json!({"dateTime": "2026-12-24T12:00:00", "timeZone": "UTC"}));
+    assert!(n.navi_tokens().contains(&calls[0].bearer));
+    // The hold is on the request's open card.
+    let card = n.card().await;
+    assert_eq!(card.hold_event_id.as_deref(), Some("events-0"));
+    assert_eq!((card.state, card.summary.as_str(), card.ember.as_str()), (CardState::Open, "", "navi"));
+    assert_eq!(card.sponsor_oid, SPONSOR_OID);
+    assert_eq!(v["held"], true);
+    // A second hold for the same request is refused (one hold per card).
+    let again = json!({"start": "2026-12-24T14:00:00Z", "end": "2026-12-24T15:00:00Z", "title": "x"});
+    assert!(n.tool("navi", "navi_hold", again).await.unwrap_err().contains("already"));
+    // One audit line per call; no token in the log or the results.
+    let lines = testutil::log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("audit ember=navi session=session-navi tool=navi_hold decision=ok")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("Lunch") && l.contains("audit ember=")), "arguments in the audit");
+    let secrets = n.lab.entra.secrets.lock().unwrap().clone();
+    for s in &secrets {
+        assert!(!lines.iter().any(|l| l.contains(s.as_str())), "a token reached the log");
+        assert!(!v.to_string().contains(s.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn draft_reply_creates_draft_not_send() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let v = n.tool("navi", "navi_draft_reply", json!({"text": "Thursday 12:00 works.\u{202E}"})).await.unwrap();
+    assert_eq!(v["drafted"], true);
+    let created = n.graph_calls("POST", "/v1.0/me/messages/msg-1/createReply");
+    assert_eq!(created.len(), 1);
+    let patched = n.graph_calls("PATCH", "/v1.0/me/messages/draft-0");
+    assert_eq!(patched.len(), 1, "{:?}", n.graph.calls());
+    assert_eq!(patched[0].body["body"], json!({"contentType": "text", "content": "Thursday 12:00 works.⟨U+202E⟩"}));
+    assert_eq!(n.card().await.draft, Some(Draft::Mail { message_id: "draft-0".into() }));
+    // A second draft rewrites the same draft.
+    n.tool("navi", "navi_draft_reply", json!({"text": "Thursday 12:30?"})).await.unwrap();
+    assert_eq!(n.graph_calls("POST", "/v1.0/me/messages/msg-1/createReply").len(), 1);
+    assert_eq!(n.graph_calls("PATCH", "/v1.0/me/messages/draft-0").len(), 2);
+    for c in n.graph.calls() {
+        for bad in ["/send", "/reply", "/replyAll", "/forward"] {
+            assert!(!c.path.ends_with(bad), "{} {}", c.method, c.path);
+        }
+    }
+    // In a chat, the draft is only kept on the card.
+    let c = navi_lab().await.with_request(Channel::Chat).await;
+    c.tool("navi", "navi_draft_reply", json!({"text": "Sure, 12:00."})).await.unwrap();
+    assert!(c.graph.calls().is_empty(), "{:?}", c.graph.calls());
+    assert_eq!(c.card().await.draft, Some(Draft::Chat { text: "Sure, 12:00.".into() }));
+}
+
+#[tokio::test]
+async fn ask_sponsor_posts_only_to_sponsor_chat() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let member = |oid: &str| json!({"@odata.type": "#microsoft.graph.aadUserConversationMember", "userId": oid});
+    // Navi's 1:1 with Jamie, and a group chat with Sam in it: neither is Sam's 1:1.
+    n.graph.answer(
+        "GET",
+        "/v1.0/me/chats",
+        200,
+        json!({"value": [
+            {"id": "chat-jamie", "chatType": "oneOnOne", "members": [member(NAVI_OID), member(JAMIE_OID)]},
+            {"id": "chat-group", "chatType": "group", "members": [member(NAVI_OID), member(SPONSOR_OID), member(JAMIE_OID)]},
+        ]}),
+    );
+    n.tool("navi", "navi_ask_sponsor", json!({"summary": "Jamie wants lunch Thursday\u{2066}; held 12-1."}))
+        .await
+        .unwrap();
+    let created = n.graph_calls("POST", "/v1.0/chats");
+    assert_eq!(created.len(), 1, "{:?}", n.graph.calls());
+    assert_eq!(created[0].body["chatType"], "oneOnOne");
+    let members: Vec<String> = created[0].body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["user@odata.bind"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        members,
+        [NAVI_OID, SPONSOR_OID].map(|o| format!("https://graph.microsoft.com/v1.0/users('{o}')")).to_vec()
+    );
+    let posted = n.graph_calls("POST", "/v1.0/chats/chats-0/messages");
+    assert_eq!(posted.len(), 1, "{:?}", n.graph.calls());
+    assert_eq!(
+        posted[0].body["body"],
+        json!({"contentType": "text", "content": "Jamie wants lunch Thursday⟨U+2066⟩; held 12-1.\n\nOpen Botabot to approve."})
+    );
+    let messages: Vec<_> =
+        n.graph.calls().into_iter().filter(|c| c.path.ends_with("/messages") && c.method == "POST").collect();
+    assert_eq!(messages.len(), 1, "posted nowhere else");
+    assert_eq!(n.card().await.summary, "Jamie wants lunch Thursday⟨U+2066⟩; held 12-1.");
+    // With a 1:1 with Sam already there, it posts there and creates none.
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    n.graph.answer(
+        "GET",
+        "/v1.0/me/chats",
+        200,
+        json!({"value": [{"id": "chat-sam", "chatType": "oneOnOne", "members": [member(SPONSOR_OID), member(NAVI_OID)]}]}),
+    );
+    n.tool("navi", "navi_ask_sponsor", json!({"summary": "Lunch?"})).await.unwrap();
+    assert!(n.graph_calls("POST", "/v1.0/chats").is_empty());
+    assert_eq!(n.graph_calls("POST", "/v1.0/chats/chat-sam/messages").len(), 1);
+    let listed = n.graph_calls("GET", "/v1.0/me/chats");
+    assert!(listed[0].query.contains("chatType eq 'oneOnOne'") && listed[0].query.contains("$expand=members"));
+}
+
+#[tokio::test]
+async fn cards_survive_a_restart() {
+    let lab = ember_lab().await;
+    let (api, objects, _) = crate::store::tests::fake_api().await;
+    let token_file = std::env::temp_dir().join(format!("ms-broker-cards-{}", std::process::id()));
+    std::fs::write(&token_file, "kube-sa").unwrap();
+    let broker = || {
+        Broker::new(
+            lab.broker.config().clone(),
+            Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+            EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+            crate::KubeStore::new(&api, "mail", token_file.to_str().unwrap(), None).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = broker();
+    first.put_request(&jamies_request("session-navi", Channel::Mail)).await.unwrap();
+    let card = Card {
+        id: "card-1".into(),
+        ember: "navi".into(),
+        sponsor_oid: SPONSOR_OID.into(),
+        request_id: "req-1".into(),
+        summary: "Lunch Thursday".into(),
+        hold_event_id: Some("evt-1".into()),
+        draft: Some(Draft::Mail { message_id: "draft-1".into() }),
+        state: CardState::Open,
+    };
+    first.put_card(&card).await.unwrap();
+    drop(first);
+    let second = broker();
+    assert_eq!(second.pending_cards(SPONSOR_OID).await.unwrap(), vec![card.clone()]);
+    assert!(second.pending_cards(JAMIE_OID).await.unwrap().is_empty());
+    assert_eq!(second.request_for_session("session-navi").await.unwrap().unwrap().id, "req-1");
+    assert!(second.request_for_session("session-other").await.unwrap().is_none());
+    // Settled cards aren't pending.
+    second.put_card(&Card { state: CardState::Approved, ..card }).await.unwrap();
+    assert!(second.pending_cards(SPONSOR_OID).await.unwrap().is_empty());
+    // ConfigMaps, `ember-rec-<hash>`, labelled by kind; nothing token-like, no Secret.
+    let objects = objects.lock().unwrap();
+    let names: Vec<&String> = objects.keys().collect();
+    assert!(names.iter().all(|n| n.starts_with("configmaps/ember-rec-")), "{names:?}");
+    let kinds: HashSet<&str> =
+        objects.values().map(|o| o["metadata"]["labels"]["botabot.dev/ember-rec"].as_str().unwrap()).collect();
+    assert!(kinds.contains("request") && kinds.contains("card"), "{kinds:?}");
+    let all = objects.values().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!all.contains("kube-sa") && !all.contains("eyJ"), "{all}");
 }

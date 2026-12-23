@@ -96,12 +96,13 @@ impl log::Log for Capture {
 }
 
 /// Installs a logger capturing every record from every crate at every level (once per process),
-/// and returns everything logged so far. Tests run in parallel: filter by something unique.
+/// behind the same [`crate::NoRmcpTrace`] filter `main` installs, and returns everything logged
+/// so far. Tests run in parallel: filter by something unique.
 pub fn log_lines() -> Vec<String> {
     static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
     let capture = CAPTURE.get_or_init(|| {
         let c: &'static Capture = Box::leak(Box::new(Capture(Mutex::new(Vec::new()))));
-        let _ = log::set_logger(c);
+        let _ = log::set_boxed_logger(Box::new(crate::NoRmcpTrace(c)));
         log::set_max_level(log::LevelFilter::Trace);
         c
     });
@@ -480,4 +481,86 @@ pub async fn fake_entra(tenant_id: &str) -> (String, Arc<FakeEntra>) {
         .route("/keys", axum::routing::get(|| async { axum::Json(tenant().jwks.clone()) }))
         .route(&format!("/{tenant_id}/oauth2/v2.0/token"), axum::routing::post(token));
     (spawn(app).await, fake)
+}
+
+/// One request the fake Graph saw.
+#[derive(Clone, Debug)]
+pub struct GraphCall {
+    pub method: String,
+    /// The path, `/v1.0/...`.
+    pub path: String,
+    /// The raw query string, percent-decoded.
+    pub query: String,
+    /// The JSON body (`null` when there was none).
+    pub body: Value,
+    /// The bearer token it carried.
+    pub bearer: String,
+}
+
+/// A fake Microsoft Graph: records every request and answers from [`FakeGraph::answers`] by
+/// `(method, path)`; otherwise a POST gets 201 `{"id": "<path's last segment>-<n>"}` (for
+/// `createReply`, `draft-<n>`), a PATCH 200 `{}`, a GET 200 `{"value": []}`.
+#[derive(Default)]
+pub struct FakeGraph {
+    pub calls: Mutex<Vec<GraphCall>>,
+    /// (method, path) -> (status, body).
+    pub answers: Mutex<HashMap<(String, String), (u16, Value)>>,
+    n: AtomicUsize,
+}
+
+impl FakeGraph {
+    pub fn answer(&self, method: &str, path: &str, status: u16, body: Value) {
+        self.answers.lock().unwrap().insert((method.into(), path.into()), (status, body));
+    }
+
+    pub fn calls(&self) -> Vec<GraphCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// Serves a [`FakeGraph`]; returns its base URL (calls go to `<base>/v1.0/...`).
+pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    let fake = Arc::new(FakeGraph::default());
+    let handler = {
+        let fake = fake.clone();
+        move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+            let fake = fake.clone();
+            async move {
+                let bearer = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .unwrap_or("")
+                    .to_string();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").replace('+', " ");
+                let query = percent_encoding::percent_decode_str(&query).decode_utf8_lossy().into_owned();
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                fake.calls.lock().unwrap().push(GraphCall {
+                    method: method.to_string(),
+                    path: path.clone(),
+                    query,
+                    body,
+                    bearer,
+                });
+                let answer = fake.answers.lock().unwrap().get(&(method.to_string(), path.clone())).cloned();
+                let (status, body) = match answer {
+                    Some(a) => a,
+                    None => {
+                        let n = fake.n.fetch_add(1, Ordering::SeqCst);
+                        let last = path.rsplit('/').next().unwrap_or("x");
+                        match method {
+                            Method::POST if last == "createReply" => (201, json!({"id": format!("draft-{n}")})),
+                            Method::POST => (201, json!({"id": format!("{last}-{n}")})),
+                            Method::PATCH => (200, json!({})),
+                            _ => (200, json!({"value": []})),
+                        }
+                    }
+                };
+                (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+            }
+        }
+    };
+    (spawn(axum::Router::new().fallback(handler)).await, fake)
 }

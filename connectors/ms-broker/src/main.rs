@@ -1,17 +1,18 @@
 //! ms-broker's listeners: `:8080` for linking and confirmations (through the `kagent` gateway),
 //! `:8081` for the `mail` gateway's ext_authz, `:8082` for the `delegate` gateway's ext_authz,
-//! `:8083` for the internal taint API (`delegate-mcp`, `git-broker`) and `:8084` for the tools
-//! gateway's ext_authz. See `README.md` for the environment.
+//! `:8083` for the internal taint API (`delegate-mcp`, `git-broker`), `:8084` for the tools
+//! gateway's ext_authz and `:8085` for the embers' tools (MCP, through the tools gateway). See
+//! `README.md` for the environment.
 //!
 //! `ms-broker ember-check <name> [scope]` starts no listener: it signs in as the ember's agent
 //! user, prints `upn=… oid=… scp=… aud=…` from the token's claims (never the token) and exits, 1
 //! with Entra's error code if the sign-in fails.
 
 use anyhow::Context;
-use connector_core::serve::{init_logging, serve};
+use connector_core::serve::serve;
 use ms_broker::{
-    Broker, Config, EntraVerifier, Identity, KubeStore, MemoryStore, Purpose, TokenError, authz_router, link_router,
-    taint_router, tools_authz_router,
+    Broker, Config, EntraVerifier, Identity, KubeStore, MemoryStore, Purpose, TokenError, authz_router,
+    ember_tools_router, init_logging, link_router, taint_router, tools_authz_router,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -102,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
             r
         }
     };
-    let (a, b, c, d, e) = tokio::join!(
+    let (a, b, c, d, e, f) = tokio::join!(
         run("ms-broker link", "LINK_ADDR", "0.0.0.0:8080", link_router(broker.clone())),
         run("ms-broker mail ext_authz", "AUTHZ_ADDR", "0.0.0.0:8081", authz_router(broker.clone(), Purpose::Mail)),
         run(
@@ -112,7 +113,8 @@ async fn main() -> anyhow::Result<()> {
             authz_router(broker.clone(), Purpose::Delegate)
         ),
         run("ms-broker taint", "TAINT_ADDR", "0.0.0.0:8083", taint_router(broker.clone())),
-        run("ms-broker tools ext_authz", "TOOLS_AUTHZ_ADDR", "0.0.0.0:8084", tools_authz_router(broker)),
+        run("ms-broker tools ext_authz", "TOOLS_AUTHZ_ADDR", "0.0.0.0:8084", tools_authz_router(broker.clone())),
+        run("ms-broker ember tools", "EMBER_TOOLS_ADDR", "0.0.0.0:8085", ember_tools_router(broker, shutdown.clone())),
     );
-    a.and(b).and(c).and(d).and(e)
+    a.and(b).and(c).and(d).and(e).and(f)
 }

@@ -131,14 +131,27 @@ together: the broker refuses to start with any of them missing or blank.
 | `EMBERS_DIR` | where the embers' ConfigMaps (`ember.py render`, key `ember.json`) are mounted as `<name>.json`; default `/etc/embers`. Every ember in `EMBER_IDS` must have one, or the broker won't start |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
-| `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084` |
+| `GRAPH_BASE_URL` | test override for `https://graph.microsoft.com`, where the embers' tools call Graph (may be `http`) |
+| `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR`, `EMBER_TOOLS_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084`, `:8085` |
 | `RUST_LOG` | default `info` |
 
 Gone with Agent ID: `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `MAIL_SCOPE` (the
 `botabot-lab-mail` app and its secret are no longer used by the broker).
 
 The pod needs a Role with `secrets: get, create, update, delete` in its namespace, and the
-projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has.
+projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has. The embers' records
+(requests and cards, `ember-rec-*` ConfigMaps labelled `botabot.dev/ember-rec`) need
+`configmaps: get, list, create, update` there too.
+
+## Embers' tools (`:8085`)
+
+An ember's session (its creator is the ember's agent user, [`Broker::resolve`]) calls
+`navi_read_request`, `navi_free_busy`, `navi_hold`, `navi_draft_reply` and `navi_ask_sponsor` here
+over MCP (`/mcp`). Anything else gets 403 `not an ember session`. The ember's `can` narrows the
+list. Every target comes from the session's request record and the ember, never from the tool's
+arguments; Graph is called with the ember's own token, which stays in the broker. Nothing is sent
+but the message to the sponsor's 1:1 chat; the sponsor approves the card in Botabot. See
+`src/ember_tools.rs`.
 
 ## Checking an ember's sign-in
 
