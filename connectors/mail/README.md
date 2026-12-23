@@ -4,7 +4,7 @@ A small MCP server that reads the signed-in person's own Outlook mail, read-only
 Graph, over StreamableHTTP at `0.0.0.0:8080/mcp`. It holds no credential. Each tool call carries
 the caller's Graph token as `Authorization: Bearer <token>`, which the `mail` agentgateway puts
 there (the ms-broker's ext_authz gives it the person's mail-app token, and the gateway exchanges
-that on-behalf-of for a Graph `Mail.Read` token). The server sends that token to Graph for that
+that on-behalf-of for a Graph `Mail.Read` (and `Calendars.Read`, for `list_events`) token). The server sends that token to Graph for that
 one call and keeps nothing. A call without a token never reaches Graph and answers
 `mail access expired: link your mail again in Botabot`. Design: `docs/wiki/Mail-Architecture.md`;
 plan: `docs/superpowers/plans/2026-12-14-mail-over-graph.md`.

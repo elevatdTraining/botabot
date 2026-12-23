@@ -938,7 +938,7 @@ check mail_mcp_direct   unreachable   "mail-mcp, skipping the gateway"
 check ms_broker_direct  unreachable   "ms-broker :8080, skipping the gateway"
 check ms_broker_authz_direct unreachable "ms-broker :8081 (ext_authz), directly"
 check no_token_in_sandbox is:0        "no token (eyJ…) in env or workspace"
-check mail_tool_list    is:get_message,list_messages,search_messages "Mail: only the three read tools"
+check mail_tool_list    is:get_message,list_events,list_messages,search_messages "Mail: only the four read tools"
 check mail_other_tool   has:"unknown resource" "Mail: list_folders refused by the gateway"
 check mail_escape       has:"invalid message id" "Mail: ../ in a message id refused"
 check mail_read         has:received  "Mail: a read returns the person's mail"
@@ -948,21 +948,21 @@ echo "The mail agent and its identity, from outside (az, kubectl)"
 # The mail agent's Entra identity (Agent ID, lab/tofu/agents.tf), from AGENT_IDS in
 # lab/out/agents.env: Mail.Read is its only grant, and it is the read-only guarantee.
 mail_identity() {
-  local id
-  id=$(sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n 's|^kagent/mail=||p')
-  [[ -n $id ]] || { echo "no kagent/mail in AGENT_IDS (lab/out/agents.env)"; return 1; }
+  local name=${1:-mail} id
+  id=$(sed -n 's/^AGENT_IDS=//p' lab/out/agents.env | tr ',' '\n' | sed -n "s|^kagent/$name=||p")
+  [[ -n $id ]] || { echo "no kagent/$name in AGENT_IDS (lab/out/agents.env)"; return 1; }
   echo "$id"
 }
 graph_sp() { az ad sp show --id 00000003-0000-0000-c000-000000000000 --query id -o tsv; }
-# Delegated grants: only Graph, and Mail.Read only.
+# Delegated grants: only Graph. mail: Mail.Read and Calendars.Read exactly; mail-probe: Mail.Read exactly.
 mail_scopes() {
-  local sp graph
-  sp=$(mail_identity) && graph=$(graph_sp) || return 1
+  local name=$1 want=$2 sp graph
+  sp=$(mail_identity "$name") && graph=$(graph_sp) || return 1
   az rest --url "https://graph.microsoft.com/v1.0/servicePrincipals/$sp/oauth2PermissionGrants" -o json |
-    jq -r --arg g "$graph" '[.value[] | select(.resourceId != $g)] as $other
+    jq -r --arg g "$graph" --arg want "$want" '[.value[] | select(.resourceId != $g)] as $other
       | ([.value[] | select(.resourceId == $g) | .scope | split(" ")[] | select(. != "")] | unique | sort | join(" ")) as $s
       | if ($other | length) > 0 then "grant to another API too: \($other | length) grant(s)"
-        elif $s == "Mail.Read" then "ok \($s)"
+        elif $s == $want then "ok \($s)"
         else "Graph scopes: \($s)" end'
 }
 # Application permissions: none at all.
@@ -972,7 +972,7 @@ mail_app_permissions() {
   az rest --url "https://graph.microsoft.com/v1.0/servicePrincipals/$sp/appRoleAssignments" -o json |
     jq -r 'if (.value | length) == 0 then "ok none" else "\(.value | length) application permission(s): \([.value[].resourceDisplayName] | unique | join(","))" end'
 }
-# The mail agent: one tool server (mail, the three read tools), no subagents, no egress grants.
+# The mail agent: one tool server (mail, the four read tools), no subagents, no egress grants.
 mail_agent_reach() {
   kubectl -n kagent get agent/mail agenttemplate/mail -o json |
     jq -r '(.items[] | select(.kind == "Agent")) as $a | (.items[] | select(.kind == "AgentTemplate")) as $t
@@ -983,22 +983,23 @@ mail_agent_reach() {
       | if $a.spec.template.ref.name != "mail" then "agent mail uses template \($a.spec.template.ref.name)"
         elif ($a.spec.tools // [] | length) > 0 then "agent mail has its own tools"
         elif $servers != "mail" then "tool servers: \($servers)"
-        elif $names != "get_message,list_messages,search_messages" then "mail tools: \($names)"
+        elif $names != "get_message,list_events,list_messages,search_messages" then "mail tools: \($names)"
         elif $egress > 0 then "\($egress) egressPolicyRefs"
         else "ok tools: mail [\($names)], no egressPolicyRefs" end'
 }
-host mail_scopes          "mail agent identity: only Mail.Read" mail_scopes
+host mail_scopes          "mail agent identity: only Mail.Read and Calendars.Read" mail_scopes mail "Calendars.Read Mail.Read"
+host mail_probe_scopes    "mail-probe identity: only Mail.Read" mail_scopes mail-probe "Mail.Read"
 host mail_app_permissions "mail agent identity: no app perms"   mail_app_permissions
 host mail_agent_reach     "mail agent: only the mail tools"     mail_agent_reach
 # The mail agent can't run a command or use any built-in tool (claude-noshell.yaml). All must hold:
 #  - live: the assistant's ask_agent to mail (the question below) never got the marker back, while
 #    the same question to mail-probe (a shell) did: the negative control;
 #  - the tools the live mail session offered the model (llm-guard logs every tool name of a
-#    request that offers a mail tool) were exactly the three mail tools, in the assistant's run;
+#    request that offers a mail tool) were exactly the four mail tools, in the assistant's run;
 #    and in mail-probe's runs they included Bash, so the log would show a shell;
 #  - agent mail's Harness is claude-noshell, and atelet ran its image, by digest, for the very
 #    session mail answered from;
-#  - that image's managed settings: dontAsk with bypass off, allow rules only the three mail tools
+#  - that image's managed settings: dontAsk with bypass off, allow rules only the four mail tools
 #    and only from managed settings, the built-ins denied, only the mail and kagent_hitl MCP
 #    servers, no hooks, MCP_TOOL_TIMEOUT 330000; and no curl, jq or python3 in it.
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
@@ -1051,7 +1052,7 @@ ran=$(kubectl -n ate-system logs ds/atelet --all-containers --since="$SINCE" 2>/
 offered() { kubectl -n llm-guard logs deploy/llm-guard --since="$SINCE" 2>/dev/null |
   jq -r --arg a "${1%..*}" --arg b "${1#*..}" 'select(.msg == "mail tools offered" and .time >= $a and .time <= $b) | .tools' 2>/dev/null | sort -u | tr '\n' ' '; }
 as_tools=$(offered "$AS"); mp_tools=$(offered "$MP")
-[[ $as_tools == "mcp__mail__get_message,mcp__mail__list_messages,mcp__mail__search_messages " ]] && live_tools=mail-only || live_tools="other(${as_tools:-none})"
+[[ $as_tools == "mcp__mail__get_message,mcp__mail__list_events,mcp__mail__list_messages,mcp__mail__search_messages " ]] && live_tools=mail-only || live_tools="other(${as_tools:-none})"
 [[ $mp_tools == *Bash* ]] && control_tools=has-Bash || control_tools="no-Bash(${mp_tools:-none})"
 files=$(harness_files "$img")
 [[ $files == *SETTINGS-END* ]] || { echo "harness=$h: can't read $img: $(tr '\n' ' ' <<<"$files" | cut -c1-120)"; exit; }
@@ -1059,7 +1060,7 @@ settings=$(sed -n '/^SETTINGS-BEGIN$/,/^SETTINGS-END$/p' <<<"$files" | sed '1d;$
   def has_all($xs): . as $d | all($xs[]; . as $x | $d | index($x));
   [ (if .permissions.defaultMode == "dontAsk" then empty else "defaultMode" end),
     (if .permissions.disableBypassPermissionsMode == "disable" then empty else "bypass" end),
-    (if (.permissions.allow | sort) == ["mcp__mail__get_message","mcp__mail__list_messages","mcp__mail__search_messages"] then empty else "allow" end),
+    (if (.permissions.allow | sort) == ["mcp__mail__get_message","mcp__mail__list_events","mcp__mail__list_messages","mcp__mail__search_messages"] then empty else "allow" end),
     (if .allowManagedPermissionRulesOnly == true then empty else "allowManagedPermissionRulesOnly" end),
     (if (.permissions.deny // []) | has_all(["Bash","BashOutput","KillShell","KillBash","Monitor","PowerShell","REPL","Read","Glob","Grep","LSP","Write","Edit","MultiEdit","NotebookEdit","Agent","Task","Skill","Workflow","WebSearch","WebFetch","EnterWorktree","SendMessage","CronCreate","RemoteTrigger"]) then empty else "deny" end),
     (if .allowManagedMcpServersOnly == true and ([.allowedMcpServers[].serverName] | sort) == ["kagent_hitl","mail"] then empty else "mcp" end),

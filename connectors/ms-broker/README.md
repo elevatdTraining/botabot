@@ -55,7 +55,7 @@ against the tenant.
 
 | Purpose | Listener | Callers (session's agent) | Agent token scope |
 |---|---|---|---|
-| `mail` | `:8081` | `MAIL_AGENTS`, default `kagent/mail,kagent/mail-probe` | `https://graph.microsoft.com/Mail.Read` |
+| `mail` | `:8081` | `MAIL_AGENTS`, default `kagent/mail,kagent/mail-probe` | `https://graph.microsoft.com/Mail.Read`; `kagent/mail` (`CALENDAR_AGENTS`) also gets `Calendars.Read` |
 | `delegate` | `:8082` | `DELEGATE_FROM`, default `kagent/assistant,kagent/probe` | `SERVER_SCOPE` |
 
 The scope is fixed by the purpose in code; nothing in a request chooses it.

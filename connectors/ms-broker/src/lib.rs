@@ -59,13 +59,16 @@ pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
 /// What a mail agent's token is for. Fixed here: no caller chooses a scope.
-pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
+pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+/// What a mail agent that may also read the calendar gets (`CALENDAR_AGENTS`).
+pub const GRAPH_MAIL_CALENDAR_SCOPE: &str =
+    "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
 
 /// What an ext_authz listener hands out tokens for. Each purpose has its own listener, its own
 /// allowed callers and its own scope, all fixed by the broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read` and `Calendars.Read`.
+    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read`, plus `Calendars.Read` for `CALENDAR_AGENTS`.
     Mail,
     /// `:8082`, the `delegate` gateway: callers `DELEGATE_FROM`, scope `SERVER_SCOPE`.
     Delegate,
@@ -88,8 +91,9 @@ impl Purpose {
     }
 
     /// The scope of the agent token for this purpose.
-    pub fn scope(self, c: &Config) -> &str {
+    pub fn scope<'a>(self, c: &'a Config, agent: &str) -> &'a str {
         match self {
+            Purpose::Mail if c.calendar_agents.iter().any(|a| a == agent) => GRAPH_MAIL_CALENDAR_SCOPE,
             Purpose::Mail => GRAPH_MAIL_SCOPE,
             Purpose::Delegate => &c.server_scope,
         }
@@ -116,6 +120,9 @@ pub struct Config {
     pub link_ttl: Duration,
     /// The agents whose sessions may get a mail token (`MAIL_AGENTS`).
     pub mail_agents: Vec<String>,
+    /// The mail agents whose token also carries `Calendars.Read` (`CALENDAR_AGENTS`): the
+    /// agent's Entra identity must hold that consent, so no other agent is asked for it.
+    pub calendar_agents: Vec<String>,
     /// The agents whose sessions may delegate (`DELEGATE_FROM`).
     pub delegate_from: Vec<String>,
     /// The agents whose sessions may call a tool on the charts route (`CHARTS_FROM`).
@@ -170,6 +177,12 @@ fn agent_list(setting: Option<&str>, default: &[&str]) -> Vec<String> {
 /// way to send data out (the assistant, with Exa) must never be handed a mail token.
 pub fn mail_agents(setting: Option<&str>) -> Vec<String> {
     agent_list(setting, &["kagent/mail", "kagent/mail-probe"])
+}
+
+/// The mail agents that may also read the calendar: `CALENDAR_AGENTS`, default `kagent/mail`
+/// (not `kagent/mail-probe`, whose identity has no calendar consent).
+pub fn calendar_agents(setting: Option<&str>) -> Vec<String> {
+    agent_list(setting, &["kagent/mail"])
 }
 
 /// The agents that may delegate: `DELEGATE_FROM`, default `kagent/assistant,kagent/probe`.
@@ -285,6 +298,7 @@ impl Config {
             graph_base_url: url_setting("GRAPH_BASE_URL", DEFAULT_GRAPH_BASE_URL)?,
             link_ttl: Duration::from_secs(600),
             mail_agents: mail_agents(get("MAIL_AGENTS").as_deref()),
+            calendar_agents: calendar_agents(get("CALENDAR_AGENTS").as_deref()),
             delegate_from: delegate_from(get("DELEGATE_FROM").as_deref()),
             charts_from: charts_from(get("CHARTS_FROM").as_deref()),
             server_scope: {

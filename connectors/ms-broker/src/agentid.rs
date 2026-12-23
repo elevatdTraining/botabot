@@ -183,7 +183,7 @@ impl<S: LinkStore> Broker<S> {
         person: &PersonToken,
         purpose: Purpose,
     ) -> Result<Secret, TokenError> {
-        let scope = purpose.scope(self.config());
+        let scope = purpose.scope(self.config(), agent);
         let Some(identity) = self.agents.ids.identity(agent) else {
             return Err(TokenError::NotSetUp(format!("{agent} has no agent identity")));
         };

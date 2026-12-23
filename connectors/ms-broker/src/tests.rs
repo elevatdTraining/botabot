@@ -26,6 +26,7 @@ const AUDIENCE: &str = "botabot-server";
 const SA: &str = "kagent-sa-token";
 const SERVER_SCOPE: &str = "api://botabot-server/access_as_user";
 const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
+const PROBE_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
 const MAIL_ID: &str = "mail-agent-id";
 const MAIL_PROBE_ID: &str = "mail-probe-agent-id";
 const ASSIST_ID: &str = "assistant-agent-id";
@@ -89,6 +90,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         graph_base_url: "http://127.0.0.1:9".into(),
         link_ttl: ttl,
         mail_agents: crate::mail_agents(None),
+        calendar_agents: crate::calendar_agents(None),
         delegate_from: crate::delegate_from(None),
         charts_from: crate::charts_from(None),
         server_scope: SERVER_SCOPE.into(),
@@ -552,7 +554,7 @@ async fn authz_only_for_the_mail_agents() {
     assert!(lab.entra.requests.lock().unwrap().is_empty(), "no token was minted for it");
     // The same person's mail-probe session gets its own agent's token.
     let r = lab.authz(Some(&actor("probe"))).await;
-    assert_eq!(lab.issued_to(&r), (MAIL_PROBE_ID.into(), "oid-a".into(), MAIL_SCOPE.into()));
+    assert_eq!(lab.issued_to(&r), (MAIL_PROBE_ID.into(), "oid-a".into(), PROBE_SCOPE.into()));
 }
 
 #[test]
@@ -568,8 +570,11 @@ fn agent_list_settings() {
 #[test]
 fn purposes_fix_their_scopes() {
     let c = config("http://127.0.0.1:9", Duration::from_secs(1));
-    assert_eq!(Purpose::Mail.scope(&c), MAIL_SCOPE);
-    assert_eq!(Purpose::Delegate.scope(&c), SERVER_SCOPE);
+    assert_eq!(Purpose::Mail.scope(&c, "kagent/mail"), MAIL_SCOPE);
+    // mail-probe has no calendar consent: exactly Mail.Read.
+    assert_eq!(Purpose::Mail.scope(&c, "kagent/mail-probe"), PROBE_SCOPE);
+    assert_eq!(Purpose::Delegate.scope(&c, "kagent/mail"), SERVER_SCOPE);
+    assert_eq!(crate::calendar_agents(Some(" x/y ")), vec!["x/y".to_string()]);
     assert_eq!(Purpose::Mail.callers(&c), crate::mail_agents(None).as_slice());
     assert_eq!(Purpose::Delegate.callers(&c), crate::delegate_from(None).as_slice());
     assert_eq!((Purpose::Mail.name(), Purpose::Delegate.name()), ("mail", "delegate"));

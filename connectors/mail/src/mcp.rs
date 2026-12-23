@@ -1,4 +1,4 @@
-//! The MCP face: four tools over `mail_mcp::Mail`. Each call uses the Graph token on the incoming
+//! The MCP face: five tools over `mail_mcp::Mail`. Each call uses the Graph token on the incoming
 //! request (`Authorization: Bearer <graph token>`, put there by the `mail` gateway's OBO exchange)
 //! and forgets it afterwards; the server holds no credential of its own.
 

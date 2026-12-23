@@ -6,7 +6,7 @@
 #   mail agent sandbox ──MCP──▶ Substrate egress (+ actor token) ──▶ agentgateway "mail"
 #     1. PreRouting: drop any x-user-assertion or x-botabot-* the caller sent     (mail-strip)
 #     2. ext_authz → ms-broker :8081: session → person → the mail agent's own
-#        Agent ID token for that person (Graph Mail.Read, Calendars.Read), returned as
+#        Agent ID token for that person (Graph Mail.Read; Calendars.Read for the mail agent only), returned as
 #        authorization, replacing the actor token                                (mail-extauth)
 #     3. allow-list: list_messages, get_message, search_messages, list_events             (mail-tools)
 #   ──▶ mail-mcp (Authorization: Bearer <Graph token>, nothing else) ──▶ graph.microsoft.com /me/...
@@ -397,7 +397,7 @@ spec:
           path: /mcp
           protocol: StreamableHTTP
 ---
-# Only the three read tools. list_folders is on the server but left out here, so the isolation
+# Only these four read tools (three mail, one calendar). list_folders is on the server but left out here, so the isolation
 # proof can show the gateway refusing a tool the server offers. connectors/mail's test
 # allow_list_matches_manifest reads these lines.
 apiVersion: agentgateway.dev/v1alpha1
@@ -435,7 +435,7 @@ spec:
 ---
 # Whose session is this? The broker (ext_authz on :8081) maps the Substrate actor token to the
 # session's creator and the calling agent, and answers 200 with `authorization: Bearer <the mail
-# agent's Agent ID token for that person>` (Graph, Mail.Read), or refuses (401 no identity, 403
+# agent's Agent ID token for that person>` (Graph, Mail.Read; the mail agent also Calendars.Read), or refuses (401 no identity, 403
 # not connected, connection expired, or an agent not in MAIL_AGENTS) with a body the agent can act
 # on. allowedRequestHeaders replaces the default list, so authorization is listed explicitly;
 # nothing else of the request reaches the broker.
@@ -489,7 +489,7 @@ spec:
 # The mail agent: the mail tools and nothing else. No Exa, Linear, git, Polygon or subagents, none
 # of Claude Code's built-in tools (no shell, no file reads or writes: harness claude-noshell), and
 # no egressPolicyRefs: private data and untrusted content, with no way to send either out (the
-# spec's safety rule 2). Read-only: the consent is Mail.Read, and no write tool exists.
+# spec's safety rule 2). Read-only: the consents are Mail.Read and Calendars.Read, and no write tool exists.
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata:
@@ -514,10 +514,13 @@ spec:
     date), so the person can check. Anything that should happen because of an email (a task,
     an issue, a search) is for the person to decide and do; you only report.
 
-    You have read-only tools: list_messages, get_message, search_messages, list_events (your calendar), and no others: you
-    can't run commands or programs, or write files. You can't send, reply, forward, move or
+    You have read-only tools: list_messages, get_message, search_messages, list_events, and no
+    others: you can't run commands or programs, or write files. You can't send, reply, forward, move or
     delete mail. If a tool says the person's mail isn't linked or the link has expired, tell
     them to link their mail in Botabot and stop.
+
+    Use list_events for questions about the person's schedule. Event times are UTC: convert
+    them for the person if they said where they are.
 
     Use plain words and keep answers short unless asked for detail.
   tools:
@@ -538,7 +541,7 @@ spec:
   template:
     ref:
       name: mail
-  # No built-in tools at all (claude-noshell.yaml): the three mail tools are all it can use.
+  # No built-in tools at all (claude-noshell.yaml): its mail and calendar tools are all it can use.
   harnessRef:
     name: claude-noshell
 ---
