@@ -34,6 +34,7 @@ pub mod ember_tools;
 pub mod entra;
 pub mod identity;
 pub mod link;
+pub mod shown;
 pub mod store;
 pub mod taint;
 

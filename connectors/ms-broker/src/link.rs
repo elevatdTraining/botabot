@@ -22,6 +22,10 @@
 //! An ember's cards for its sponsor are here too: `GET /link/ember/cards`, `POST
 //! /link/ember/cards/{id}/approve`, `/decline` and `/dismiss` (see [`crate::ember_cards`]).
 //!
+//! Mail answers shown to the person instead of the assistant: `GET /link/shown?session=<id>` and
+//! `POST /link/shown/{id}/use` ("Use this": taints the session, then gives the text; see
+//! [`crate::shown`]).
+//!
 //! `GET /link/taint/summary?context=<conversation id>` is the Info pane's count of one
 //! conversation's calls held for the person's OK: `{"held", "allowed", "denied", "pending",
 //! "tainted"}` (see [`crate::taint`]). The id is lowercased and must be `[a-z0-9_-]`, at most 128.
@@ -67,6 +71,8 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/link/ember/cards/{id}/approve", post(crate::ember_cards::approve::<S>))
         .route("/link/ember/cards/{id}/decline", post(crate::ember_cards::decline::<S>))
         .route("/link/ember/cards/{id}/dismiss", post(crate::ember_cards::dismiss::<S>))
+        .route("/link/shown", get(crate::shown::list::<S>))
+        .route("/link/shown/{id}/use", post(crate::shown::use_block::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }

@@ -71,6 +71,8 @@ pub trait LinkStore: Send + Sync + 'static {
     fn get_record(&self, kind: &str, id: &str) -> impl Future<Output = anyhow::Result<Option<Value>>> + Send;
     /// Every ember record of `kind`.
     fn records(&self, kind: &str) -> impl Future<Output = anyhow::Result<Vec<Value>>> + Send;
+    /// Removes the ember record `(kind, id)`; removing none is not an error.
+    fn delete_record(&self, kind: &str, id: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// The label every ember record's ConfigMap carries, with its kind as the value.
@@ -445,6 +447,15 @@ impl LinkStore for KubeStore {
             .filter_map(|cm| record_from(cm, kind, None))
             .collect())
     }
+
+    async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
+        let url = self.path_in("configmaps", Some(&ember_rec_name(kind, id)));
+        let (status, _) = self.send(reqwest::Method::DELETE, &url, None).await?;
+        if status >= 300 && status != 404 {
+            bail!("removing ember {kind}: HTTP {status}");
+        }
+        Ok(())
+    }
 }
 
 impl KubeStore {
@@ -532,6 +543,10 @@ impl LinkStore for MemoryStore {
     }
     async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
         Ok(self.records.lock().unwrap().iter().filter(|((k, _), _)| k == kind).map(|(_, v)| v.clone()).collect())
+    }
+    async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
+        self.records.lock().unwrap().remove(&(kind.to_string(), id.to_string()));
+        Ok(())
     }
 }
 

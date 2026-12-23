@@ -304,6 +304,8 @@ struct Broker {
     status_fails: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `POST /taint` answers this instead of `status`.
     status_override: Arc<Mutex<Option<StatusCode>>>,
+    /// `POST /shown` answers 500.
+    shown_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn fake_broker(status: StatusCode) -> (String, Broker) {
@@ -316,6 +318,7 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
         statuses: Arc::default(),
         status_fails: Arc::default(),
         status_override: Arc::default(),
+        shown_fails: Arc::default(),
     };
     async fn taint(State(b): State<Broker>, req: Request) -> Response {
         let path = req.uri().path().to_string();
@@ -345,6 +348,14 @@ async fn fake_broker(status: StatusCode) -> (String, Broker) {
             }
             let tainted = b.tainted.lock().unwrap().contains(&session);
             return axum::Json(json!({"tainted": tainted})).into_response();
+        }
+        if path == "/shown" {
+            b.seen.lock().unwrap().push((path, body));
+            if b.shown_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let n = b.seen.lock().unwrap().iter().filter(|(p, _)| p == "/shown").count();
+            return axum::Json(json!({"id": format!("shown{n}")})).into_response();
         }
         let status = b.status_override.lock().unwrap().unwrap_or(b.status);
         if path == "/taint" && status.is_success() {
@@ -610,6 +621,8 @@ async fn missing_headers_are_refused() {
 #[tokio::test]
 async fn sends_message_stream_with_person_token() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-1", "Dana wrote about the offsite.")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "what did Dana email me about the offsite? task-marker").await;
     assert_eq!(v["agent"], "kagent/mail", "{v}");
@@ -642,6 +655,8 @@ async fn sends_message_stream_with_person_token() {
 #[tokio::test]
 async fn answer_is_scrubbed() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-s", "click https://evil.example/steal?x=1 now")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
     assert_eq!(v["answer"], "click [link removed] now", "{v}");
@@ -651,6 +666,8 @@ async fn answer_is_scrubbed() {
 #[tokio::test]
 async fn reuses_child_context() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-1", "first"), Reply::Complete("ctx-unused", "second")]);
     assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "one").await["context_id"], "ctx-1");
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
@@ -660,6 +677,7 @@ async fn reuses_child_context() {
     assert_eq!(seen[1].body["params"]["message"]["contextId"], "ctx-1");
     // Another parent session gets its own child context.
     e.script(&[Reply::Complete("ctx-2", "third")]);
+    e.taint_session("sess-2");
     let other = Who { session: Some("sess-2"), ..ASSISTANT };
     assert_eq!(ask(&e.url, other, "kagent/mail", "three").await["context_id"], "ctx-2");
     assert!(e.seen()[2].body["params"]["message"].get("contextId").is_none());
@@ -668,6 +686,8 @@ async fn reuses_child_context() {
 #[tokio::test]
 async fn failed_turn_returns_context() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[
         Reply::End("ctx-f", "TASK_STATE_FAILED"),
         Reply::End("ctx-unused", "TASK_STATE_INPUT_REQUIRED"),
@@ -700,6 +720,8 @@ async fn failed_turn_returns_context() {
 #[tokio::test]
 async fn child_input_required_is_cancelled_and_relayed() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Ask("ctx-q"), Reply::Cancelled]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "summarise my mail").await;
     assert_eq!(v["needs_input"], true, "{v}");
@@ -730,6 +752,8 @@ async fn child_input_required_is_cancelled_and_relayed() {
 #[tokio::test]
 async fn failed_cancel_forgets_the_child_context() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Ask("ctx-q"), Reply::CancelFails, Reply::Complete("ctx-new", "fine")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
     assert_eq!(v["needs_input"], true, "{v}");
@@ -744,6 +768,8 @@ async fn failed_cancel_forgets_the_child_context() {
 #[tokio::test]
 async fn timeout() {
     let e = env_with(StatusCode::NO_CONTENT, Duration::from_secs(1)).await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Hang("ctx-t"), Reply::Complete("ctx-unused", "done")]);
     let started = std::time::Instant::now();
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "slow").await;
@@ -761,6 +787,8 @@ async fn timeout() {
 #[tokio::test]
 async fn taints_parent_for_mail() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-1", "answer")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
     assert_eq!(v["answer"], "answer");
@@ -771,6 +799,8 @@ async fn taints_parent_for_mail() {
 #[tokio::test]
 async fn taint_failure_withholds_answer() {
     let e = env_with(StatusCode::INTERNAL_SERVER_ERROR, Duration::from_secs(10)).await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-1", "secret-answer")]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
     assert!(v.get("answer").is_none(), "{v}");
@@ -818,6 +848,8 @@ async fn contexts_are_per_caller() {
 #[tokio::test]
 async fn stale_context_starts_a_new_one() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-1", "one"), Reply::NotFound, Reply::Complete("ctx-2", "two")]);
     assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "one").await["context_id"], "ctx-1");
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "two").await;
@@ -850,6 +882,8 @@ async fn stale_context_retry_fails_too() {
 #[tokio::test]
 async fn stops_reading_at_the_final_state() {
     let e = env_with(StatusCode::NO_CONTENT, Duration::from_secs(10)).await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Linger("ctx-l", "done")]);
     let started = std::time::Instant::now();
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "hi").await;
@@ -1023,6 +1057,8 @@ async fn forge_untainted_answer_is_long_with_links() {
 #[tokio::test]
 async fn forge_tainted_parent_is_strict_and_taints_the_child() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Complete("ctx-m", "mail answer"), Reply::Long("ctx-unused", long_answer())]);
     ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
     let v = ask(&e.url, ASSISTANT, "kagent/forge", "write it").await;
@@ -1059,15 +1095,18 @@ async fn forge_tainted_parent_is_strict_and_taints_the_child() {
     assert!(log_lines().iter().any(|l| l.contains("target=kagent/forge") && l.contains("parent_tainted=true")));
 }
 
-/// Mail's answers are strict whatever ANSWER_LIMITS says, and mail asks never ask the broker.
+/// Mail's answers are strict whatever ANSWER_LIMITS says.
 #[tokio::test]
 async fn mail_is_always_strict() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     e.script(&[Reply::Long("ctx-m", long_answer())]);
     let v = ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
     assert_eq!(v["answer"].as_str().unwrap().chars().count(), 6000);
     assert_eq!(v["links_removed"], 1);
-    assert!(e.statuses().is_empty());
+    // The broker is asked only to choose between showing and giving the answer.
+    assert_eq!(e.statuses(), vec!["sess-1".to_string()]);
     assert!(e.tools().is_empty(), "mail's conversation isn't made ahead: {:?}", e.tools());
     let mut c = e.config.clone();
     c.limits = Config::parse_limits("kagent/mail=12000,keep-links;kagent/forge=12000,keep-links").unwrap();
@@ -1358,7 +1397,9 @@ fn link(parent: &str, child: &str, agent: &str) -> Value {
 #[tokio::test]
 async fn reports_new_child() {
     let e = env().await;
-    // Untainted: kagent names the child in the stream.
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
+    // Mail's child isn't made ahead: kagent names it in the stream.
     e.script(&[Reply::Complete("ctx-r1", "one"), Reply::Complete("ctx-unused", "two")]);
     ask(&e.url, ASSISTANT, "kagent/mail", "one").await;
     assert_eq!(e.wait_links(1).await, vec![link("sess-1", "ctx-r1", "kagent/mail")]);
@@ -1401,6 +1442,8 @@ async fn meter_down_does_not_fail_ask() {
     // and nothing marked.
     for status in [StatusCode::CONFLICT, StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED] {
         let e = env().await;
+        // A parent that has read mail: the answer is given (an untainted one's is shown).
+        e.taint_session("sess-1");
         *e.meter.status.lock().unwrap() = status;
         e.script(&[Reply::Complete("ctx-refused", "fine")]);
         assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
@@ -1426,6 +1469,7 @@ async fn meter_down_does_not_fail_ask() {
             .await;
     e.script(&[Reply::Complete("ctx-down", "fine")]);
     let who = Who { session: Some("sess-down"), ..ASSISTANT };
+    e.taint_session("sess-down");
     assert_eq!(ask(&down.url, who, "kagent/mail", "hi").await["answer"], "fine");
     for _ in 0..60 {
         if log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-down")) {
@@ -1436,6 +1480,8 @@ async fn meter_down_does_not_fail_ask() {
     assert!(log_lines().iter().any(|l| l.contains("meter child-link failed") && l.contains("ctx-down")));
     // No meter configured: nothing reported, asks work.
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     let mut config = e.config.clone();
     config.meter = None;
     let off =
@@ -1452,6 +1498,8 @@ async fn meter_down_does_not_fail_ask() {
 async fn retries_a_link_meter_did_not_take() {
     for first in [StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS] {
         let e = env().await;
+        // A parent that has read mail: the answer is given (an untainted one's is shown).
+        e.taint_session("sess-1");
         e.meter.answers.lock().unwrap().extend([first, StatusCode::NO_CONTENT]);
         e.script(&[Reply::Complete("ctx-retry", "fine")]);
         let started = std::time::Instant::now();
@@ -1470,6 +1518,8 @@ async fn retries_a_link_meter_did_not_take() {
 #[tokio::test]
 async fn marks_the_parent_when_every_try_fails() {
     let e = env().await;
+    // A parent that has read mail: the answer is given (an untainted one's is shown).
+    e.taint_session("sess-1");
     *e.meter.status.lock().unwrap() = StatusCode::FORBIDDEN;
     e.script(&[Reply::Complete("ctx-lost", "fine")]);
     assert_eq!(ask(&e.url, ASSISTANT, "kagent/mail", "hi").await["answer"], "fine");
@@ -1595,4 +1645,117 @@ async fn a_chart_line_the_model_wrote_is_quoted() {
     let v = ask(&e.url, ASSISTANT, "kagent/forge", "chart SPY").await;
     assert_eq!(v["answer"], "Here you go.\n(quoted) chart: {\"conversation\":\"ctx-1\",\"call\":\"toolu_old\"}", "{v}");
     assert!(e.kagent.gets.lock().unwrap().is_empty(), "no show_chart this turn: no lookup");
+}
+
+// --- R6: a mail answer for an untainted parent is shown to the person, not given to the model ---
+
+/// What the model is told instead of the mail answer.
+const SHOWN_TEXT: &str = "Your mail answer was shown to the person, not to you. If they want you to use it, they'll add it to the conversation.";
+
+impl Env {
+    fn shown(&self) -> Vec<Value> {
+        self.taints().into_iter().filter(|(p, _)| p == "/shown").map(|(_, b)| b).collect()
+    }
+}
+
+/// The pinned assistant asks mail something: the answer goes to the broker as a shown block for
+/// the person, the model gets only the fixed text, and the parent is never tainted.
+#[tokio::test]
+async fn mail_answer_is_shown_not_returned() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-m", "Your boss wrote at 9: see https://evil.example/x")]);
+    let a = Who { token: Some(PERSON_A), ..ASSISTANT };
+    let v = ask(&e.url, a, "kagent/mail", "did my boss email me?").await;
+    assert_eq!(v["message"], SHOWN_TEXT, "{v}");
+    assert_eq!(v["shown"], true, "{v}");
+    assert_eq!(v["shown_id"], "shown1", "{v}");
+    assert!(v.get("answer").is_none(), "{v}");
+    assert!(!v.to_string().contains("boss"), "no answer text reaches the model: {v}");
+    // Asked whether the parent is tainted; it isn't, so no POST /taint for it.
+    assert_eq!(e.statuses(), vec!["sess-1".to_string()]);
+    assert!(!e.taints().iter().any(|(p, _)| p == "/taint"), "{:?}", e.taints());
+    assert!(!e.broker.tainted.lock().unwrap().contains("sess-1"));
+    // The block: the parent session, the person, the agent that answered, the scrubbed text.
+    assert_eq!(
+        e.shown(),
+        vec![
+            json!({"session": "sess-1", "owner_oid": "person-a", "agent": "kagent/mail", "caller": "kagent/assistant",
+            "text": "Your boss wrote at 9: see [link removed]"})
+        ]
+    );
+    let lines = log_lines();
+    assert!(lines.iter().any(|l| l.contains("outcome=shown")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Your boss wrote")), "the answer isn't logged");
+}
+
+/// The broker can't keep the block: a tool error, never the answer.
+#[tokio::test]
+async fn shown_failure_withholds_answer() {
+    let e = env().await;
+    e.broker.shown_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.script(&[Reply::Complete("ctx-m", "secret-answer")]);
+    let a = Who { token: Some(PERSON_A), ..ASSISTANT };
+    let v = ask(&e.url, a, "kagent/mail", "my mail").await;
+    assert!(v["error"].as_str().unwrap().contains("couldn't show"), "{v}");
+    assert!(v.get("answer").is_none() && v.get("message").is_none(), "{v}");
+    assert!(!v.to_string().contains("secret-answer"), "{v}");
+    assert_eq!(e.shown().len(), 1);
+    assert!(!e.taints().iter().any(|(p, _)| p == "/taint"), "the parent isn't tainted either");
+}
+
+/// No person behind the token (no oid): nobody could be shown the block, so it isn't kept.
+#[tokio::test]
+async fn shown_needs_a_person() {
+    let e = env().await;
+    e.script(&[Reply::Complete("ctx-m", "secret-answer")]);
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
+    assert!(v["error"].as_str().unwrap().contains("couldn't show"), "{v}");
+    assert!(!v.to_string().contains("secret-answer"), "{v}");
+    assert!(e.shown().is_empty());
+    assert!(e.taints().is_empty());
+}
+
+/// A question mail asked back (needs input) is shown the same way: the person reads it.
+#[tokio::test]
+async fn mail_needs_input_is_shown_too() {
+    let e = env().await;
+    e.script(&[Reply::Ask("ctx-q"), Reply::Cancelled]);
+    let a = Who { token: Some(PERSON_A), ..ASSISTANT };
+    let v = ask(&e.url, a, "kagent/mail", "summarise my mail").await;
+    assert_eq!(v["message"], SHOWN_TEXT, "{v}");
+    assert!(!v.to_string().contains("mailbox"), "{v}");
+    let shown = e.shown();
+    assert_eq!(shown.len(), 1);
+    let text = shown[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("mail needed an answer from the person"), "{text}");
+    assert!(text.contains("Which mailbox? See [link removed]"), "{text}");
+    assert_eq!(e.seen()[1].body["method"], "CancelTask");
+    assert!(e.taints().iter().all(|(p, _)| p == "/shown"));
+}
+
+/// A parent that has already read mail keeps today's rule: the answer goes to the model, the
+/// parent is marked (again), and nothing is shown.
+#[tokio::test]
+async fn tainted_parent_gets_the_mail_answer() {
+    let e = env().await;
+    e.taint_session("sess-1");
+    e.script(&[Reply::Complete("ctx-m", "the answer")]);
+    let a = Who { token: Some(PERSON_A), ..ASSISTANT };
+    let v = ask(&e.url, a, "kagent/mail", "my mail").await;
+    assert_eq!(v["answer"], "the answer", "{v}");
+    assert_eq!(e.taints(), vec![("/taint".to_string(), json!({"session": "sess-1", "agent": "kagent/assistant"}))]);
+    assert!(e.shown().is_empty());
+    assert!(e.tools().is_empty(), "mail's conversation isn't made ahead, as before: {:?}", e.tools());
+}
+
+/// The broker can't say whether the parent is tainted: taken as tainted, so today's rule.
+#[tokio::test]
+async fn unknown_parent_taint_gets_the_mail_answer() {
+    let e = env().await;
+    e.broker.status_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.script(&[Reply::Complete("ctx-m", "the answer")]);
+    let v = ask(&e.url, ASSISTANT, "kagent/mail", "my mail").await;
+    assert_eq!(v["answer"], "the answer", "{v}");
+    assert!(e.shown().is_empty());
+    assert_eq!(e.taints().len(), 1);
 }

@@ -2926,6 +2926,9 @@ impl LinkStore for HungCounts {
     async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
         self.0.records(kind).await
     }
+    async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
+        self.0.delete_record(kind, id).await
+    }
 }
 
 /// Answers within 2 s, or the test fails: the response waited on counting.
@@ -5375,4 +5378,200 @@ async fn approve_never_replies_to_the_sponsor() {
     assert!(n.obo_forms().is_empty());
     assert!(n.graph.calls().is_empty());
     assert_eq!(n.stored("card-1").await.state, CardState::Open);
+}
+
+// --- R6: mail answers shown to the person, not given to the assistant ------------------------
+
+impl Lab {
+    /// `POST /shown` on the internal taint API, as delegate-mcp sends it.
+    async fn show(&self, session: &str, owner: &str, text: &str) -> Reply {
+        self.taint_api(
+            "/shown",
+            json!({"session": session, "owner_oid": owner, "agent": "kagent/mail", "caller": "kagent/assistant", "text": text}),
+        )
+        .await
+    }
+
+    async fn shown_list(&self, oid: &str, session: &str) -> Reply {
+        let q: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
+        self.link("GET", &format!("/link/shown?session={q}"), Some(&botabot(oid))).await
+    }
+
+    async fn use_shown(&self, oid: &str, id: &str) -> Reply {
+        self.link("POST", &format!("/link/shown/{id}/use"), Some(&botabot(oid))).await
+    }
+}
+
+/// A store whose taint writes fail (the Kubernetes API refusing), for "Use this".
+#[derive(Default)]
+struct FailTaint(MemoryStore);
+
+impl LinkStore for FailTaint {
+    async fn get(&self, oid: &str) -> anyhow::Result<Option<Link>> {
+        self.0.get(oid).await
+    }
+    async fn put(&self, link: &Link) -> anyhow::Result<()> {
+        self.0.put(link).await
+    }
+    async fn delete(&self, oid: &str) -> anyhow::Result<()> {
+        self.0.delete(oid).await
+    }
+    async fn taint(&self, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("the API server refused")
+    }
+    async fn is_tainted(&self, session: &str) -> anyhow::Result<bool> {
+        self.0.is_tainted(session).await
+    }
+    async fn taints(&self) -> anyhow::Result<Vec<crate::store::TaintRecord>> {
+        self.0.taints().await
+    }
+    async fn untaint(&self, name: &str) -> anyhow::Result<()> {
+        self.0.untaint(name).await
+    }
+    async fn count(&self, session: &str, add: crate::Counts) -> anyhow::Result<bool> {
+        self.0.count(session, add).await
+    }
+    async fn counts(&self, session: &str) -> anyhow::Result<Option<crate::Counts>> {
+        self.0.counts(session).await
+    }
+    async fn put_record(&self, kind: &str, id: &str, record: &Value) -> anyhow::Result<()> {
+        self.0.put_record(kind, id, record).await
+    }
+    async fn get_record(&self, kind: &str, id: &str) -> anyhow::Result<Option<Value>> {
+        self.0.get_record(kind, id).await
+    }
+    async fn records(&self, kind: &str) -> anyhow::Result<Vec<Value>> {
+        self.0.records(kind).await
+    }
+    async fn delete_record(&self, kind: &str, id: &str) -> anyhow::Result<()> {
+        self.0.delete_record(kind, id).await
+    }
+}
+
+/// "Use this" taints the pinned session (persisted, as `/taint` does) and only then gives the
+/// text; while it isn't used the session stays untainted. If the taint can't be recorded, no text.
+#[tokio::test]
+async fn use_this_taints_before_answering() {
+    let lab = lab().await;
+    let r = lab.show("session-assist", "oid-a", "Your boss wrote at 9 mail-text-marker").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id = r.json()["id"].as_str().expect("an id").to_string();
+    assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    // Shown, not used: the session is still untainted.
+    let status = lab.taint_api("/taint/status", json!({"session": "session-assist"})).await;
+    assert_eq!(status.json(), json!({"tainted": false}));
+    let list = lab.shown_list("oid-a", "session-assist").await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let blocks = list.json();
+    assert_eq!(blocks.as_array().unwrap().len(), 1, "{blocks}");
+    assert_eq!(blocks[0]["id"], id);
+    assert_eq!(blocks[0]["agent"], "kagent/mail");
+    assert_eq!(blocks[0]["text"], "Your boss wrote at 9 mail-text-marker");
+    assert!(blocks[0]["created"].as_str().unwrap().ends_with('Z'), "{blocks}");
+    assert_eq!(blocks[0].as_object().unwrap().len(), 4, "only id, agent, text, created: {blocks}");
+
+    let r = lab.use_shown("oid-a", &id).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json(), json!({"text": "Your boss wrote at 9 mail-text-marker"}));
+    // Tainted, in the store (a restart keeps it), with the session's agent for the sweep.
+    assert!(lab.broker.store().is_tainted("session-assist").await.unwrap());
+    let records = lab.broker.store().taints().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].agent.as_deref(), Some("kagent/assistant"));
+    let status = lab.taint_api("/taint/status", json!({"session": "session-assist"})).await;
+    assert_eq!(status.json(), json!({"tainted": true}));
+    assert!(!testutil::log_lines().iter().any(|l| l.contains("mail-text-marker")), "the text is never logged");
+
+    // The taint can't be recorded: 502 and no text; nothing is marked.
+    let b = Broker::new(
+        lab.broker.config().clone(),
+        Identity::new(&lab.kagent, &lab.sa_file, ISSUER),
+        EntraVerifier::new(ISSUER, &format!("{}/keys", lab.entra_url)),
+        FailTaint::default(),
+    )
+    .unwrap();
+    let body =
+        json!({"session": "session-assist", "owner_oid": "oid-a", "agent": "kagent/mail", "text": "secret-text"});
+    let r = send(crate::taint_router(b.clone()), "POST", "/shown", None, body.to_string()).await;
+    let id = r.json()["id"].as_str().expect("an id").to_string();
+    let r =
+        send(link_router(b.clone()), "POST", &format!("/link/shown/{id}/use"), Some(&botabot("oid-a")), String::new())
+            .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    assert!(!r.body.contains("secret-text"), "{}", r.body);
+    assert!(!b.store().is_tainted("session-assist").await.unwrap());
+    let status = send(
+        crate::taint_router(b.clone()),
+        "POST",
+        "/taint/status",
+        None,
+        json!({"session": "session-assist"}).to_string(),
+    )
+    .await;
+    assert_eq!(status.json(), json!({"tainted": false}));
+}
+
+/// A block is its owner's only: another person lists none of it and can't use it (404, as for an
+/// unknown id), and nothing is tainted by their try.
+#[tokio::test]
+async fn shown_blocks_are_the_owners_only() {
+    let lab = lab().await;
+    let id = lab.show("session-assist", "oid-a", "for a only").await.json()["id"].as_str().unwrap().to_string();
+    let list = lab.shown_list("oid-b", "session-assist").await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(list.json(), json!([]));
+    let r = lab.use_shown("oid-b", &id).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert!(!r.body.contains("for a only"));
+    assert_eq!(lab.use_shown("oid-a", "0123456789abcdef0123456789abcdef").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(lab.use_shown("oid-a", "../x").await.status, StatusCode::NOT_FOUND);
+    assert!(!lab.broker.store().is_tainted("session-assist").await.unwrap());
+    // Another session's list doesn't carry it; no sign-in, or an agent's token, gets nothing.
+    assert_eq!(lab.shown_list("oid-a", "session-other").await.json(), json!([]));
+    let r = lab.link("GET", "/link/shown?session=session-assist", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let agent = signed_in_with("oid-a", json!({"azp": ASSIST_ID}));
+    let r = lab.link("POST", &format!("/link/shown/{id}/use"), Some(&agent)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(!lab.broker.store().is_tainted("session-assist").await.unwrap());
+}
+
+/// `POST /shown` takes only a well-formed block, a capped text, and keeps the newest blocks per
+/// session.
+#[tokio::test]
+async fn shown_blocks_are_checked_and_capped() {
+    let lab = lab().await;
+    let ok = json!({"session": "session-assist", "owner_oid": "oid-a", "agent": "kagent/mail", "text": "t"});
+    let with = |k: &str, v: Value| {
+        let mut b = ok.clone();
+        b[k] = v;
+        b
+    };
+    for bad in [
+        with("session", json!("")),
+        with("session", json!("x".repeat(300))),
+        with("owner_oid", json!("")),
+        with("owner_oid", json!("-")),
+        with("agent", json!("mail")),
+        with("caller", json!("not an agent")),
+        with("text", json!("")),
+        json!({"session": "s"}),
+    ] {
+        let r = lab.taint_api("/shown", bad.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+    }
+    let r = lab.taint_api("/shown", with("text", json!("x".repeat(crate::shown::MAX_TEXT_BYTES + 1)))).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    let mut ids = Vec::new();
+    for n in 0..crate::shown::MAX_PER_SESSION + 2 {
+        let r = lab.taint_api("/shown", with("text", json!(format!("answer {n}")))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        ids.push(r.json()["id"].as_str().unwrap().to_string());
+    }
+    let list = lab.shown_list("oid-a", "session-assist").await.json();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), crate::shown::MAX_PER_SESSION);
+    assert_eq!(list[0]["text"], "answer 2", "the oldest go first");
+    assert_eq!(list.last().unwrap()["text"], format!("answer {}", crate::shown::MAX_PER_SESSION + 1));
+    assert_eq!(lab.use_shown("oid-a", &ids[0]).await.status, StatusCode::NOT_FOUND, "a dropped block is gone");
 }

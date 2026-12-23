@@ -6,6 +6,8 @@
 //!   can't clear it. `POST /taint/status {"session"}` answers delegate-mcp: `{"tainted": bool}`.
 //!   `POST /taint/check {actor_token, op, summary}` answers git-broker:
 //!   `{"allow": bool, "message"?}`; ops starting `git push ` or `pull request ` are gated.
+//!   `POST /shown` keeps a mail answer shown to the person instead of the assistant
+//!   ([`crate::shown`]).
 //! - **`:8084`** (the tools gateway's ext_authz, with the request's body): the JSON-RPC body (one
 //!   message or a batch) is read for `tools/call`s of a gated tool ([`GATED_TOOLS`]; on the Linear
 //!   route, [`LINEAR_PATH`], every tool but [`LINEAR_READS`]). With none,
@@ -1057,6 +1059,7 @@ pub fn taint_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/taint/status", post(status::<S>))
         .route("/approval", post(ask_approval::<S>))
         .route("/approval/{id}", get(approval_status::<S>))
+        .route("/shown", post(crate::shown::show::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -1070,11 +1073,24 @@ struct TaintBody {
 }
 
 /// `namespace/name`, each part letters, digits, `-` and `.`.
-fn agent_name(a: &str) -> bool {
+pub(crate) fn agent_name(a: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty() && p.len() <= 253 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
     a.split_once('/').is_some_and(|(ns, name)| part(ns) && part(name))
+}
+
+/// Marks `session` tainted for good: persisted in the store first (so a restart can't clear it),
+/// then remembered here. `POST /taint` and a shown answer's "Use this" ([`crate::shown`]) both
+/// taint through this.
+pub(crate) async fn mark_tainted<S: LinkStore>(
+    b: &Broker<S>,
+    session: &str,
+    agent: Option<&str>,
+) -> anyhow::Result<()> {
+    b.store().taint(session, agent).await?;
+    b.taints.tainted.lock().unwrap().insert(session.to_string());
+    Ok(())
 }
 
 async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Response {
@@ -1091,11 +1107,10 @@ async fn taint<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             );
         }
     };
-    if let Err(e) = b.store().taint(&session, agent.as_deref()).await {
+    if let Err(e) = mark_tainted(&b, &session, agent.as_deref()).await {
         log::error!("audit session={} decision=taint-failed error={e:#}", session.escape_default());
         return error_json(StatusCode::BAD_GATEWAY, "couldn't record the taint");
     }
-    b.taints.tainted.lock().unwrap().insert(session.clone());
     log::info!("audit session={} decision=tainted", session.escape_default());
     StatusCode::NO_CONTENT.into_response()
 }
