@@ -148,25 +148,20 @@ pub const REFUSED_HIDDEN: &str = "it has hidden characters (shown as ⟨U+…⟩
 pub const REFUSED_TOO_LONG: &str = "too long to show in full, so it can't be allowed";
 
 /// Who may see and settle a held call: the person whose session it is, or for an ember's session
-/// the ember's sponsor (named by UPN in its ConfigMap, matched case-insensitively against the
-/// caller's verified sign-in).
+/// the ember's sponsor. Both by the verified sign-in's oid, never by a UPN (which can change).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Answerer {
     /// The session creator's oid.
     Person(String),
-    Sponsor {
-        ember: String,
-        upn: String,
-    },
+    /// The sponsor's oid (`EMBER_IDS`).
+    Sponsor { ember: String, oid: String },
 }
 
 impl Answerer {
     fn admits(&self, who: &Who) -> bool {
         match self {
             Answerer::Person(oid) => who.oid == oid,
-            Answerer::Sponsor { upn, .. } => {
-                !upn.is_empty() && who.upn.is_some_and(|u| u.trim().eq_ignore_ascii_case(upn.trim()))
-            }
+            Answerer::Sponsor { oid, .. } => !oid.is_empty() && who.oid == oid,
         }
     }
 
@@ -178,21 +173,20 @@ impl Answerer {
     }
 }
 
-/// The person asking to see or settle held calls: their verified Botabot sign-in's oid and UPN.
+/// The person asking to see or settle held calls: their verified Botabot sign-in's oid.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Who<'a> {
     pub oid: &'a str,
-    pub upn: Option<&'a str>,
 }
 
 impl<'a> Who<'a> {
     pub(crate) fn of(claims: &'a crate::Claims) -> Who<'a> {
-        Who { oid: &claims.oid, upn: claims.upn.as_deref() }
+        Who { oid: &claims.oid }
     }
 
     #[cfg(test)]
     pub(crate) fn oid(oid: &'a str) -> Who<'a> {
-        Who { oid, upn: None }
+        Who { oid }
     }
 }
 
@@ -1154,7 +1148,10 @@ async fn check<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: Bytes) -> Re
             };
         }
     };
-    let to = answerer(&b, &owner);
+    let Some(to) = answerer(&b, &owner) else {
+        audit(&owner.session, &owner.creator, kind, "deny-no-sponsor");
+        return deny(NO_SPONSOR);
+    };
     match is_tainted(&b, &owner.session).await {
         Ok(false) => {
             audit(&owner.session, &owner.creator, kind, "allow-untainted");
@@ -1345,16 +1342,17 @@ enum OwnerError {
     Down(String),
 }
 
-/// Who settles `owner`'s held calls: the person, or for an ember's session its sponsor.
-fn answerer<S: LinkStore>(b: &Broker<S>, owner: &Owner) -> Answerer {
+/// The refusal when an ember's session has no sponsor to hold its calls for.
+pub const NO_SPONSOR: &str = "this ember has no sponsor on record, so its calls can't be held for anyone";
+
+/// Who settles `owner`'s held calls: the person, or for an ember's session its sponsor. `None`
+/// (fail closed: the caller refuses) for an ember the registry doesn't know.
+pub(crate) fn answerer<S: LinkStore>(b: &Broker<S>, owner: &Owner) -> Option<Answerer> {
     match &owner.kind {
-        OwnerKind::Person => Answerer::Person(owner.creator.clone()),
-        OwnerKind::Ember(name) => match b.config().embers.get(name) {
-            Some(e) => Answerer::Sponsor { ember: name.clone(), upn: e.sponsor.trim().to_string() },
-            // resolve() found it in this same (fixed) registry; were it gone, its own oid, whom
-            // no one can sign in to Botabot as, holds it.
-            None => Answerer::Person(owner.creator.clone()),
-        },
+        OwnerKind::Person => Some(Answerer::Person(owner.creator.clone())),
+        OwnerKind::Ember(name) => {
+            b.config().embers.get(name).map(|e| Answerer::Sponsor { ember: name.clone(), oid: e.sponsor_oid.clone() })
+        }
     }
 }
 
@@ -1407,7 +1405,10 @@ async fn tools_check<S: LinkStore>(
         Err(OwnerError::Down(m)) => return error_json(StatusCode::BAD_GATEWAY, &m),
     };
     let (session, person) = (owner.session.as_str(), owner.creator.as_str());
-    let to = answerer(&b, &owner);
+    let Some(to) = answerer(&b, &owner) else {
+        audit(session, person, "-", "deny-no-sponsor");
+        return error_json(StatusCode::FORBIDDEN, NO_SPONSOR);
+    };
     let tools = match &calls {
         Ok(c) => c.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(","),
         Err(()) => "-".into(),

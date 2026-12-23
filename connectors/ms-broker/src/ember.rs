@@ -10,7 +10,7 @@
 //!    scope asked for. Cached per (ember, scope).
 //!
 //! Who the embers are comes from two places: `EMBER_IDS` (`<name>=<agent identity appId>:<agent
-//! user oid>`, from the lab's Terraform) and each ember's ConfigMap (`ember.py render`), mounted at
+//! user oid>:<sponsor oid>`, from the lab's Terraform) and each ember's ConfigMap (`ember.py render`), mounted at
 //! `EMBERS_DIR` as `<name>.json`. An ember named in one but not the other stops the broker.
 //!
 //! Nothing here logs or prints a token, T1, T2 or an assertion: only ember names, oids and scopes.
@@ -44,8 +44,11 @@ pub struct Ember {
     pub user_oid: String,
     /// The agent user's UPN, its mail address (`navi@insightfullens.com`).
     pub address: String,
-    /// The person the ember works for.
+    /// The person the ember works for, by UPN (from the ConfigMap; for display only).
     pub sponsor: String,
+    /// The sponsor's Entra object id (from `EMBER_IDS`): the only one who may answer the ember's
+    /// held calls.
+    pub sponsor_oid: String,
     /// The events it listens for.
     pub listens: Vec<String>,
     /// What it may do (enforced elsewhere).
@@ -75,13 +78,13 @@ fn guid_ish(v: &str) -> bool {
 }
 
 impl Embers {
-    /// `EMBER_IDS` (comma-separated `<name>=<agent identity appId>:<agent user oid>`, blank
+    /// `EMBER_IDS` (comma-separated `<name>=<agent identity appId>:<agent user oid>:<sponsor oid>`, blank
     /// entries skipped; blank is no embers), each with `<dir>/<name>.json`.
     pub fn load(setting: &str, dir: &Path) -> anyhow::Result<Embers> {
         let mut by_name = HashMap::new();
         for entry in setting.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let Some((name, ids)) = entry.split_once('=') else {
-                bail!("EMBER_IDS entry {entry:?} is not <name>=<agent identity appId>:<agent user oid>");
+                bail!("EMBER_IDS entry {entry:?} is not <name>=<agent identity appId>:<agent user oid>:<sponsor oid>");
             };
             let name = name.trim();
             // Also a file name: nothing that could leave `dir`.
@@ -90,11 +93,14 @@ impl Embers {
                     && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
                 "EMBER_IDS entry {entry:?}: the name must be lowercase letters and digits"
             );
-            let Some((identity, user_oid)) = ids.split_once(':').map(|(a, b)| (a.trim(), b.trim())) else {
-                bail!("EMBER_IDS entry for {name}: not <agent identity appId>:<agent user oid>");
+            let parts: Vec<&str> = ids.split(':').map(str::trim).collect();
+            let [identity, user_oid, sponsor_oid] = parts[..] else {
+                bail!("EMBER_IDS entry for {name}: not <agent identity appId>:<agent user oid>:<sponsor oid>");
             };
             ensure!(guid_ish(identity), "EMBER_IDS entry for {name}: the agent identity must be a GUID");
             ensure!(guid_ish(user_oid), "EMBER_IDS entry for {name}: the agent user's oid must be a GUID");
+            ensure!(guid_ish(sponsor_oid), "EMBER_IDS entry for {name}: the sponsor's oid must be a GUID");
+            ensure!(sponsor_oid != user_oid, "EMBER_IDS entry for {name}: an ember can't sponsor itself");
             let path = dir.join(format!("{name}.json"));
             let raw = std::fs::read(&path)
                 .with_context(|| format!("ember {name}: {} (its ConfigMap) can't be read", path.display()))?;
@@ -112,6 +118,7 @@ impl Embers {
                 user_oid: user_oid.to_string(),
                 address: reg.address,
                 sponsor: reg.sponsor,
+                sponsor_oid: sponsor_oid.to_string(),
                 listens: reg.listens,
                 can: reg.can,
             };

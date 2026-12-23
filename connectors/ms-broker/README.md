@@ -127,7 +127,7 @@ together: the broker refuses to start with any of them missing or blank.
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
 | `CHARTS_FROM` | the agents that may call a tool on the tools gateway's charts route (ext_authz asked on `/charts`, `lab/cluster/charts.yaml`): `show_chart`; default `kagent/assistant,kagent/forge` (the lab also sets it, `lab/cluster/mail.yaml`; the code default takes effect at the next ms-broker build). Never held after mail (not outbound) |
-| `EMBER_IDS` | `<name>=<agent identity appId>:<agent user oid>`, comma-separated (`lab/out/embers.env`): the embers. Optional; blank is none |
+| `EMBER_IDS` | `<name>=<agent identity appId>:<agent user oid>:<sponsor oid>`, comma-separated (`lab/out/embers.env`, from `lab/tofu/embers.tf`): the embers. Each entry needs all three ids, or the broker won't start. The sponsor oid decides who may confirm the ember's held calls (matched against the sign-in's `oid`, never a UPN). Optional; blank is none |
 | `EMBERS_DIR` | where the embers' ConfigMaps (`ember.py render`, key `ember.json`) are mounted as `<name>.json`; default `/etc/embers`. Every ember in `EMBER_IDS` must have one, or the broker won't start |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |

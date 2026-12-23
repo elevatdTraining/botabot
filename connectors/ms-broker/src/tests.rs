@@ -1110,6 +1110,13 @@ fn agent_ids_parse() {
 const NAVI_ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
 const NAVI_OID: &str = "22222222-aaaa-4bbb-8ccc-000000000002";
 const NAVI_UPN: &str = "navi@insightfullens.com";
+/// Sam's oid: Navi's sponsor, the third field of its `EMBER_IDS` entry.
+const SPONSOR_OID: &str = "33333333-aaaa-4bbb-8ccc-000000000003";
+
+/// Navi's `EMBER_IDS` entry.
+fn navi_ids() -> String {
+    format!("navi={NAVI_ID}:{NAVI_OID}:{SPONSOR_OID}")
+}
 const GRAPH_DEFAULT: &str = "https://graph.microsoft.com/.default";
 const USER_FIC: &str = "user_fic";
 const EXCHANGE: &str = "api://AzureADTokenExchange/.default";
@@ -1140,7 +1147,7 @@ fn embers_dir(files: &[(&str, Value)]) -> std::path::PathBuf {
 
 async fn ember_lab() -> Lab {
     let dir = embers_dir(&[("navi", navi_json())]);
-    let embers = Embers::load(&format!("navi={NAVI_ID}:{NAVI_OID}"), &dir).unwrap();
+    let embers = Embers::load(&navi_ids(), &dir).unwrap();
     let lab = lab_custom(Duration::from_secs(600), |c| c.embers = embers).await;
     lab.entra.agent_users.lock().unwrap().insert(NAVI_UPN.into(), NAVI_OID.into());
     lab
@@ -1297,9 +1304,9 @@ async fn ember_check_refuses_another_users_token() {
 
 const SPONSOR_UPN: &str = "sam@insightfullens.com";
 
-/// Sam's Botabot sign-in, his UPN as Entra writes it (any case: UPNs are case-insensitive).
+/// Sam's Botabot sign-in: his oid is Navi's sponsor oid.
 fn sams_sign_in() -> String {
-    signed_in_with("oid-sam", json!({ "azp": BOTABOT_APP, "upn": "Sam@InsightfulLens.com" }))
+    signed_in_with(SPONSOR_OID, json!({ "azp": BOTABOT_APP, "upn": SPONSOR_UPN }))
 }
 
 #[tokio::test]
@@ -1378,8 +1385,15 @@ async fn ember_held_call_goes_to_sponsor() {
     let as_navi = signed_in_with(NAVI_OID, json!({ "azp": BOTABOT_APP, "upn": NAVI_UPN }));
     assert!(pending(as_navi.clone()).await.is_empty());
     assert_eq!(confirm(as_navi, id.clone()).await, StatusCode::NOT_FOUND);
-    // A token that carries the sponsor's UPN but comes from an agent, not Sam's own sign-in.
-    let agents = signed_in_with("oid-sam", json!({ "azp": ASSIST_ID, "upn": SPONSOR_UPN }));
+    // A sign-in with the sponsor's UPN (any case) but another oid isn't the sponsor: the UPN
+    // can change hands, the oid can't.
+    for upn in [SPONSOR_UPN, "Sam@InsightfulLens.com"] {
+        let lookalike = signed_in_with("oid-other", json!({ "azp": BOTABOT_APP, "upn": upn }));
+        assert!(pending(lookalike.clone()).await.is_empty(), "{upn}");
+        assert_eq!(confirm(lookalike, id.clone()).await, StatusCode::NOT_FOUND, "{upn}");
+    }
+    // Sam's oid, but a token from an agent, not Sam's own sign-in.
+    let agents = signed_in_with(SPONSOR_OID, json!({ "azp": ASSIST_ID, "upn": SPONSOR_UPN }));
     assert_eq!(confirm(agents, id.clone()).await, StatusCode::FORBIDDEN);
     // Sam confirms it: the call passes, once.
     assert_eq!(confirm(sams_sign_in(), id.clone()).await, StatusCode::NO_CONTENT);
@@ -1392,6 +1406,24 @@ async fn ember_held_call_goes_to_sponsor() {
     assert_eq!(mine.len(), 1);
     assert!(mine[0].get("ember").is_none(), "{mine:?}");
     assert!(pending(sams_sign_in()).await.is_empty(), "oid-a's call isn't Sam's");
+}
+
+/// An ember the registry doesn't know has no one to hold its calls for: refused, never held.
+#[tokio::test]
+async fn ember_without_registry_entry_fails_closed() {
+    let lab = ember_lab().await;
+    let ghost = crate::Owner {
+        session: "session-ghost".into(),
+        creator: "44444444-aaaa-4bbb-8ccc-000000000004".into(),
+        agent: "kagent/assistant".into(),
+        kind: crate::OwnerKind::Ember("ghost".into()),
+    };
+    assert_eq!(crate::taint::answerer(&lab.broker, &ghost), None);
+    let navi = lab.broker.resolve(&actor("navi")).await.unwrap();
+    assert_eq!(
+        crate::taint::answerer(&lab.broker, &navi),
+        Some(crate::taint::Answerer::Sponsor { ember: "navi".into(), oid: SPONSOR_OID.into() })
+    );
 }
 
 #[tokio::test]
@@ -1428,11 +1460,12 @@ async fn ember_check_prints_only_the_claims() {
 #[test]
 fn embers_registry_reads_ids_and_configmap() {
     let dir = embers_dir(&[("navi", navi_json())]);
-    let ids = format!(" navi={NAVI_ID}:{NAVI_OID} ,");
+    let ids = format!(" {} ,", navi_ids());
     let c = Config::from_lookup(env(&[("EMBER_IDS", Some(&ids)), ("EMBERS_DIR", dir.to_str())])).unwrap();
     let navi = c.embers.get("navi").unwrap();
     assert_eq!((navi.name.as_str(), navi.identity.as_str(), navi.user_oid.as_str()), ("navi", NAVI_ID, NAVI_OID));
     assert_eq!((navi.address.as_str(), navi.sponsor.as_str()), (NAVI_UPN, "sam@insightfullens.com"));
+    assert_eq!(navi.sponsor_oid, SPONSOR_OID);
     assert_eq!(navi.listens, ["mail.received", "chat.message"]);
     assert_eq!(navi.can.len(), 4);
     assert_eq!(c.embers.by_oid(NAVI_OID).map(|e| e.name.as_str()), Some("navi"));
@@ -1447,7 +1480,7 @@ fn embers_registry_reads_ids_and_configmap() {
 #[test]
 fn embers_registry_rejects_missing_configmap() {
     let empty = embers_dir(&[]);
-    let ids = format!("navi={NAVI_ID}:{NAVI_OID}");
+    let ids = navi_ids();
     let e = Config::from_lookup(env(&[("EMBER_IDS", Some(&ids)), ("EMBERS_DIR", empty.to_str())])).unwrap_err();
     assert!(format!("{e:#}").contains("navi.json"), "{e:#}");
     // ...nor a broken one, or bad ids.
@@ -1460,22 +1493,28 @@ fn embers_registry_rejects_missing_configmap() {
         ),
     ]);
     for bad in [
-        "bad=aa-1:bb-2".to_string(),
-        "other=aa-1:bb-2".to_string(),
+        "bad=aa-1:bb-2:cc-3".to_string(),
+        "other=aa-1:bb-2:cc-3".to_string(),
         "navi".to_string(),
         format!("navi={NAVI_ID}"),
-        format!("navi=:{NAVI_OID}"),
-        format!("navi={NAVI_ID}:"),
-        format!("navi={NAVI_ID}:a b"),
-        format!("navi=a/b:{NAVI_OID}"),
-        format!("../navi={NAVI_ID}:{NAVI_OID}"),
-        format!("Navi={NAVI_ID}:{NAVI_OID}"),
-        format!("navi={NAVI_ID}:{NAVI_OID},navi={NAVI_ID}:{NAVI_OID}"),
+        // The old two-field form: no sponsor oid.
+        format!("navi={NAVI_ID}:{NAVI_OID}"),
+        format!("navi={NAVI_ID}:{NAVI_OID}:"),
+        format!("navi={NAVI_ID}:{NAVI_OID}:a b"),
+        format!("navi={NAVI_ID}:{NAVI_OID}:{SPONSOR_OID}:extra"),
+        format!("navi={NAVI_ID}:{NAVI_OID}:{NAVI_OID}"),
+        format!("navi=:{NAVI_OID}:{SPONSOR_OID}"),
+        format!("navi={NAVI_ID}::{SPONSOR_OID}"),
+        format!("navi={NAVI_ID}:a b:{SPONSOR_OID}"),
+        format!("navi=a/b:{NAVI_OID}:{SPONSOR_OID}"),
+        format!("../{}", navi_ids()),
+        format!("Navi={NAVI_ID}:{NAVI_OID}:{SPONSOR_OID}"),
+        format!("{},{}", navi_ids(), navi_ids()),
     ] {
         assert!(Embers::load(&bad, &dir).is_err(), "{bad} accepted");
     }
     // An ember's agent identity is never a person's client.
-    let ids = format!("navi={NAVI_ID}:{NAVI_OID}");
+    let ids = navi_ids();
     let clients = format!("dd-4,{NAVI_ID}");
     assert!(
         Config::from_lookup(env(&[
