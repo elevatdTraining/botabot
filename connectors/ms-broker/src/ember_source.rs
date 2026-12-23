@@ -4,28 +4,36 @@
 //! user, with its Graph token (which never leaves ms-broker),
 //! - mail: `GET /me/mailFolders/inbox/messages/delta?$select=id,from,subject,conversationId,receivedDateTime,internetMessageId`,
 //!   then the stored `@odata.nextLink` / `@odata.deltaLink`;
+//! - the sponsor's Inbox, which they share with the ember read-only: the same delta at
+//!   `/users/{sponsor}/mailFolders/inbox/messages/delta`, with its own place (and its own start);
 //! - chats: `GET /me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`
 //!   (spike 3's fallback: no chat delta), each chat's latest message checked against the chat's
 //!   stored mark.
 //!
 //! Each new message from a trusted sender becomes a CloudEvent ([`events::m365`]: ids, sender and
-//! subject, never the body) posted to the event broker's `INGEST_URL`. Trusted: the sender's
-//! address is in the ember's own domain (the tenant's: `@insightfullens.com` for Navi), isn't a
-//! guest (`#EXT#`), and isn't the ember itself, so an ember never wakes itself (its own replies,
-//! and its sponsor's approved mail sent as it). Anything from before the source first ran is
+//! subject, never the body; from the sponsor's Inbox not even the subject, `data.source =
+//! sponsor_inbox`) posted to the event broker's `INGEST_URL`. Trusted: the sender's address is in
+//! the ember's own domain (the tenant's: `@insightfullens.com` for Navi), isn't a guest (`#EXT#`),
+//! and is neither the ember (it never wakes itself) nor its sponsor (who talks to it in Botabot):
+//! by oid in a chat, by address in mail. Meeting invitations, responses and cancellations
+//! (`@odata.type` `#microsoft.graph.eventMessage*`) are skipped. Anything from before the source first ran is
 //! skipped (the first delta sync returns the whole Inbox). Mail must also carry Exchange's
 //! `X-MS-Exchange-Organization-AuthAs: Internal`, every such header of it (a spoofed tenant `From`
 //! from outside doesn't, and a forged `Internal` beside Exchange's own stamp doesn't pass), and the
 //! sponsor's 1:1 chat with the ember is never a request (it's the ember's channel to them). An
 //! expired delta link (410) starts the delta over; mail and chats each go on if the other fails.
 //! The place (delta link, chat marks) moves on only once its events are posted: a failed post is
-//! tried again on the next poll, and the ingest dedups on the event id.
+//! tried again on the next poll, and the ingest dedups on the event id. The three sources each go
+//! on if another fails.
 //!
 //! **The wake** (`EMBER_WAKE_ADDR`, default `0.0.0.0:8086`, [`ember_wake_router`]): `POST
 //! /ember/wake {ember, event}` from the event broker. No auth beyond the network policy (only the
 //! event broker reaches it), so the body is checked strictly: a known ember that listens for the
 //! event's type, the event its own (`subject`, an `m365:<ember>:` id), from a trusted sender, with
-//! a thread and a message. Then, holding the thread's wake lock: the thread's kagent session, or a new
+//! a thread and a message. A mail whose `internetMessageId` already made a request makes no second
+//! one: its copy in the sponsor's Inbox takes that request over (source, message, thread: a reply
+//! to it threads properly), and a later copy in the ember's mailbox is dropped (200). Then, holding
+//! the thread's wake lock: the thread's kagent session, or a new
 //! one (the `kagent` gateway's MCP `create_session` for `kagent/<ember>`, as the ember's agent user
 //! with a token for `api://<server>/.default`); the [`Request`]; and the A2A message `New request
 //! <event id>. Call navi_read_request.` into that session. 202; 200 for an event already delivered.
@@ -50,7 +58,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::ember_store::{CHAT_MARK, Channel, Request, SOURCE, Source, WOKE};
+use crate::ember_store::{CHAT_MARK, CardState, Channel, Request, SOURCE, Source, WOKE};
 use crate::ember_tools::{GRAPH_SCOPE, seg};
 use crate::{Broker, Ember, LinkStore, error_json};
 
@@ -58,7 +66,11 @@ use crate::{Broker, Ember, LinkStore, error_json};
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
 /// The kagent namespace of the embers' Agents (`kagent/<ember>`).
 pub const EMBER_NAMESPACE: &str = "kagent";
-const MAIL_DELTA: &str = "/me/mailFolders/inbox/messages/delta";
+const MAIL_DELTA: &str = "mailFolders/inbox/messages/delta";
+/// The sponsor's Inbox's `source` record: `<ember>:` and this.
+const SPONSOR_INBOX: &str = "sponsor_inbox";
+/// The longest RFC 5322 line, and so the longest `Message-ID` taken.
+const MAX_MESSAGE_ID: usize = 998;
 const MAIL_SELECT: &str = "id,from,subject,conversationId,receivedDateTime,internetMessageId";
 /// On its first run the source starts this long before now: a message that came just before
 /// still wakes the ember, the Inbox's backlog doesn't.
@@ -77,14 +89,63 @@ fn parse_time(s: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).ok()
 }
 
-/// Whether `address` may wake `ember`: in the ember's own domain, not a guest, not the ember.
+/// Whether `address` may wake `ember`: in the ember's own domain, not a guest, not the ember,
+/// not its sponsor.
 pub(crate) fn trusted(ember: &Ember, address: &str) -> bool {
+    distrust(ember, address).is_none()
+}
+
+/// Why `address` may not wake `ember` (a log's `decision`), if it may not.
+fn distrust(ember: &Ember, address: &str) -> Option<&'static str> {
     let a = address.trim().to_lowercase();
     let own = ember.address.trim().to_lowercase();
+    if a == own {
+        return Some("own");
+    }
+    if a == ember.sponsor.trim().to_lowercase() {
+        return Some("sponsor");
+    }
     let (Some((local, domain)), Some((_, tenant))) = (a.rsplit_once('@'), own.rsplit_once('@')) else {
-        return false;
+        return Some("untrusted-sender");
     };
-    !local.is_empty() && !tenant.is_empty() && domain == tenant && !a.contains("#ext#") && a != own
+    let ok = !local.is_empty() && !tenant.is_empty() && domain == tenant && !a.contains("#ext#");
+    (!ok).then_some("untrusted-sender")
+}
+
+/// A mail's RFC 5322 `Message-ID` as requests are keyed by: trimmed; `None` if empty, over
+/// [`MAX_MESSAGE_ID`] bytes, or holding a control character (CR, LF, ...).
+pub(crate) fn message_id(raw: &str) -> Option<String> {
+    let m = raw.trim();
+    let ok = !m.is_empty() && m.len() <= MAX_MESSAGE_ID && !m.chars().any(char::is_control);
+    ok.then(|| m.to_string())
+}
+
+/// Whether a delta item is a meeting invitation, response or cancellation.
+fn invitation(m: &Value) -> bool {
+    m["@odata.type"].as_str().is_some_and(|t| t.starts_with("#microsoft.graph.eventMessage"))
+}
+
+/// One mailbox the source reads: the ember's own, or the sponsor's Inbox.
+struct Mailbox {
+    source: Source,
+    /// The `source` record of its place.
+    place: String,
+    /// Its root under the Graph base: `me`, or `users/<sponsor>`.
+    root: String,
+}
+
+impl Mailbox {
+    fn own(ember: &Ember) -> Mailbox {
+        Mailbox { source: Source::NaviMail, place: ember.name.clone(), root: "me".into() }
+    }
+
+    fn sponsor_inbox(ember: &Ember) -> Mailbox {
+        Mailbox {
+            source: Source::SponsorInbox,
+            place: format!("{}:{SPONSOR_INBOX}", ember.name),
+            root: format!("users/{}", seg(ember.sponsor.trim())),
+        }
+    }
 }
 
 /// Where an ember's source is: when it first ran, and where the mail delta goes on from.
@@ -182,37 +243,63 @@ pub async fn poll<S: LinkStore>(broker: &Broker<S>, ember: &Ember) -> anyhow::Re
         .ember_token(ember, GRAPH_SCOPE)
         .await
         .map_err(|e| anyhow!("{} couldn't sign in to Microsoft 365: {e:?}", ember.name))?;
-    let mut place: Place = match broker.store().get_record(SOURCE, &ember.name).await? {
-        Some(v) => serde_json::from_value(v).context("reading the source's place")?,
-        None => {
-            let p = Place { since: rfc3339(OffsetDateTime::now_utc() - BASELINE), mail_delta: None };
-            broker.store().put_record(SOURCE, &ember.name, &serde_json::to_value(&p)?).await?;
-            p
-        }
-    };
+    let own = Mailbox::own(ember);
+    let mut place = load_place(broker, &own.place).await?;
     let since = parse_time(&place.since).ok_or_else(|| anyhow!("the source's start time is unreadable"))?;
-    // Mail and chats each go on whatever the other does: both errors are reported.
+    // Each source goes on whatever the others do: every error is reported.
     let mail = match listens("mail.received") {
-        true => poll_mail(broker, ember, &token, &mut place, since).await,
+        true => poll_mail(broker, ember, &token, &own, &mut place, since).await,
+        false => Ok(0),
+    };
+    let inbox = match listens("mail.received") {
+        true => poll_sponsor_inbox(broker, ember, &token).await,
         false => Ok(0),
     };
     let chats = match listens("chat.message") {
         true => poll_chats(broker, ember, &token, since).await,
         false => Ok(0),
     };
-    match (mail, chats) {
-        (Ok(m), Ok(c)) => Ok(m + c),
-        (Err(m), Ok(c)) => Err(m.context(format!("mail (chats posted {c})"))),
-        (Ok(m), Err(c)) => Err(c.context(format!("chats (mail posted {m})"))),
-        (Err(m), Err(c)) => Err(anyhow!("mail: {m:#}; chats: {c:#}")),
+    let results = [("mail", mail), ("the sponsor's inbox", inbox), ("chats", chats)];
+    let posted: usize = results.iter().filter_map(|(_, r)| r.as_ref().ok()).sum();
+    let failed: Vec<String> =
+        results.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{n}: {e:#}"))).collect();
+    match failed.is_empty() {
+        true => Ok(posted),
+        false => Err(anyhow!("{} (posted {posted})", failed.join("; "))),
     }
+}
+
+/// The place in the `source` record `key`; a new one (starting [`BASELINE`] ago) if none.
+async fn load_place<S: LinkStore>(broker: &Broker<S>, key: &str) -> anyhow::Result<Place> {
+    Ok(match broker.store().get_record(SOURCE, key).await? {
+        Some(v) => serde_json::from_value(v).context("reading the source's place")?,
+        None => {
+            let p = Place { since: rfc3339(OffsetDateTime::now_utc() - BASELINE), mail_delta: None };
+            broker.store().put_record(SOURCE, key, &serde_json::to_value(&p)?).await?;
+            p
+        }
+    })
+}
+
+/// The sponsor's Inbox: its own place, and its own start (it may be read later than the ember's
+/// mailbox first was, and its backlog must not wake the ember).
+async fn poll_sponsor_inbox<S: LinkStore>(broker: &Broker<S>, ember: &Ember, token: &Secret) -> anyhow::Result<usize> {
+    let inbox = Mailbox::sponsor_inbox(ember);
+    let mut place = load_place(broker, &inbox.place).await?;
+    let since = parse_time(&place.since).ok_or_else(|| anyhow!("the inbox's start time is unreadable"))?;
+    poll_mail(broker, ember, token, &inbox, &mut place, since).await
 }
 
 /// Whether Exchange authenticated the mail as from inside the organisation
 /// (`X-MS-Exchange-Organization-AuthAs`: at least one, and every one `Internal`): a spoofed tenant
 /// `From` from outside isn't. `Ok(false)` when the message is gone.
-async fn authenticated_internal<S: LinkStore>(broker: &Broker<S>, token: &Secret, id: &str) -> anyhow::Result<bool> {
-    let url = format!("{}me/messages/{}", graph_base(broker), seg(id));
+async fn authenticated_internal<S: LinkStore>(
+    broker: &Broker<S>,
+    token: &Secret,
+    mailbox: &Mailbox,
+    id: &str,
+) -> anyhow::Result<bool> {
+    let url = format!("{}{}/messages/{}", graph_base(broker), mailbox.root, seg(id));
     let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")]).await {
         Ok(m) => m,
         Err(e) if graph_status(&e) == Some(404) => return Ok(false),
@@ -237,11 +324,13 @@ async fn poll_mail<S: LinkStore>(
     broker: &Broker<S>,
     ember: &Ember,
     token: &Secret,
+    mailbox: &Mailbox,
     place: &mut Place,
     since: OffsetDateTime,
 ) -> anyhow::Result<usize> {
     let base = graph_base(broker);
-    let first = format!("{}{}", base.trim_end_matches('/'), MAIL_DELTA);
+    let first = format!("{base}{}/{MAIL_DELTA}", mailbox.root);
+    let key = mailbox.place.as_str();
     let mut posted = 0;
     let mut resynced = false;
     for _ in 0..MAX_PAGES {
@@ -254,9 +343,12 @@ async fn poll_mail<S: LinkStore>(
             // The stored link expired (syncStateNotFound, resyncRequired): start the delta over,
             // keeping `since`; what comes again is deduped (the ingest, and the wake's `woke`).
             Err(e) if graph_status(&e) == Some(410) && place.mail_delta.is_some() && !resynced => {
-                log::warn!("ember source: ember={} the mail delta link expired: starting over", ember.name);
+                log::warn!(
+                    "ember source: ember={} source={key} the mail delta link expired: starting over",
+                    ember.name
+                );
                 place.mail_delta = None;
-                broker.store().put_record(SOURCE, &ember.name, &serde_json::to_value(&*place)?).await?;
+                broker.store().put_record(SOURCE, key, &serde_json::to_value(&*place)?).await?;
                 resynced = true;
                 continue;
             }
@@ -269,15 +361,27 @@ async fn poll_mail<S: LinkStore>(
             let from = m.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("");
             let received = m["receivedDateTime"].as_str().and_then(parse_time);
             let id = m["id"].as_str().unwrap_or("");
-            if id.is_empty() || !trusted(ember, from) || received.is_none_or(|t| t < since) {
+            // The backlog (from before the source ran) is passed over without a word.
+            if id.is_empty() || received.is_none_or(|t| t < since) {
                 continue;
             }
-            let e = events::m365::mail_event(&ember.name, m);
+            let e = match mailbox.source {
+                Source::SponsorInbox => events::m365::sponsor_mail_event(&ember.name, m, &ember.sponsor_display()),
+                Source::NaviMail | Source::NaviChat => events::m365::mail_event(&ember.name, m),
+            };
+            if invitation(m) {
+                log::info!("ember source: ember={} event={} decision=invitation", ember.name, e.id);
+                continue;
+            }
+            if let Some(decision) = distrust(ember, from) {
+                log::info!("ember source: ember={} event={} decision={decision}", ember.name, e.id);
+                continue;
+            }
             if e.data.ids.get("thread").is_none_or(|t| t.is_empty()) || e.validate().is_err() {
                 log::warn!("ember source: ember={} skipped a mail with no usable thread or time", ember.name);
                 continue;
             }
-            if !authenticated_internal(broker, token, id).await? {
+            if !authenticated_internal(broker, token, mailbox, id).await? {
                 log::warn!("ember source: ember={} event={} decision=untrusted-auth", ember.name, e.id);
                 continue;
             }
@@ -293,7 +397,7 @@ async fn poll_mail<S: LinkStore>(
             bail!("Graph's delta link points outside {base}");
         }
         place.mail_delta = Some(link.to_string());
-        broker.store().put_record(SOURCE, &ember.name, &serde_json::to_value(&*place)?).await?;
+        broker.store().put_record(SOURCE, key, &serde_json::to_value(&*place)?).await?;
         if next.is_none() {
             break;
         }
@@ -328,7 +432,12 @@ async fn poll_chats<S: LinkStore>(
         // The 1:1 chat with the sponsor (its two members: the ember, and the sponsor who wrote
         // last) is the ember's channel to them, never a request: approval is in Botabot.
         let sponsor_chat = chat["chatType"] == "oneOnOne" && sender == ember.sponsor_oid;
-        if fresh && message && !sponsor_chat && !sender.is_empty() && sender != ember.user_oid {
+        // The sponsor never wakes the ember, in any chat: they talk to it in Botabot.
+        let from_sponsor = !sender.is_empty() && sender == ember.sponsor_oid;
+        if fresh && message && from_sponsor {
+            log::info!("ember source: ember={} chat message={} decision=sponsor", ember.name, id.escape_default());
+        }
+        if fresh && message && !sponsor_chat && !from_sponsor && !sender.is_empty() && sender != ember.user_oid {
             // A chat message names its sender by oid only: their UPN, to check the domain.
             let path = format!("{base}users/{}", seg(sender));
             let upn = match graph_get(broker, token, &path, &[("$select", "userPrincipalName")]).await {
@@ -407,6 +516,7 @@ async fn wake<S: LinkStore>(State(b): State<Arc<Broker<S>>>, body: axum::body::B
 struct Wake<'a> {
     ember: &'a Ember,
     channel: Channel,
+    source: Source,
     thread: String,
 }
 
@@ -424,6 +534,12 @@ fn check<'a, S: LinkStore>(b: &'a Broker<S>, w: &WakeBody) -> Result<Wake<'a>, W
     if !ember.listens.iter().any(|l| l == key) {
         return Err(bad("the ember doesn't listen for this"));
     }
+    let source = match (e.data.source.as_deref(), channel) {
+        (None | Some(events::m365::SOURCE_NAVI), Channel::Mail) => Source::NaviMail,
+        (None | Some(events::m365::SOURCE_NAVI), Channel::Chat) => Source::NaviChat,
+        (Some(events::m365::SOURCE_SPONSOR_INBOX), Channel::Mail) => Source::SponsorInbox,
+        _ => return Err(bad("the event names no source the ember reads")),
+    };
     if e.subject.as_deref() != Some(ember.name.as_str()) || !e.id.starts_with(&format!("m365:{}:", ember.name)) {
         return Err(bad("the event is for another ember"));
     }
@@ -435,7 +551,7 @@ fn check<'a, S: LinkStore>(b: &'a Broker<S>, w: &WakeBody) -> Result<Wake<'a>, W
     if !trusted(ember, &id("sender_address")) {
         return Err(WakeError(StatusCode::FORBIDDEN, "the sender may not wake this ember".into(), "deny-sender"));
     }
-    Ok(Wake { ember, channel, thread })
+    Ok(Wake { ember, channel, source, thread })
 }
 
 fn store_failed(err: anyhow::Error) -> WakeError {
@@ -448,6 +564,28 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
     let (ember, e) = (checked.ember, &w.event);
     if b.store().get_record(WOKE, &e.id).await.map_err(store_failed)?.is_some() {
         return Ok((StatusCode::OK, json!({"decision": "duplicate"})));
+    }
+    let ids = |k: &str| e.data.ids.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    // One request per mail, in whichever mailboxes it reached: its copies wait on each other.
+    let imid = match checked.channel {
+        Channel::Mail => message_id(&ids("internet_message_id")),
+        Channel::Chat => None,
+    };
+    let copies = imid.as_ref().map(|m| b.ember_locks.get(&format!("message:{}:{m}", ember.name)));
+    let _copies_held = match &copies {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+    // A copy is the same Message-ID from the same sender: another sender's mail reusing the id
+    // makes its own request (and leaves the id's record to the first).
+    let mut first_copy = true;
+    if let Some(m) = &imid
+        && let Some(r) = b.message_request(&ember.name, m).await.map_err(store_failed)?
+    {
+        first_copy = r.id == e.id;
+        if r.id != e.id && r.sender_address == ids("sender_address").to_lowercase() {
+            return another_copy(b, &checked, e, r).await;
+        }
     }
     let token = b.ember_token(ember, &b.config().server_default_scope()).await.map_err(|err| {
         log::warn!("ember wake: ember={} token refused: {err:?}", ember.name);
@@ -473,7 +611,6 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
             new_session(b, ember, &token, &checked.thread).await?
         }
     };
-    let ids = |k: &str| e.data.ids.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
     let mut request = Request {
         id: e.id.clone(),
         ember: ember.name.clone(),
@@ -485,18 +622,14 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
         subject: e.data.title.clone().unwrap_or_default(),
         received: e.time.clone(),
         message_id: ids("message_id"),
-        // R3 adds the sponsor's Inbox: until then every request is the ember's own.
-        source: match checked.channel {
-            Channel::Mail => Source::NaviMail,
-            Channel::Chat => Source::NaviChat,
-        },
-        internet_message_id: match checked.channel {
-            Channel::Mail => Some(ids("internet_message_id")).filter(|m| !m.is_empty()),
-            Channel::Chat => None,
-        },
+        source: checked.source,
+        internet_message_id: imid.clone(),
     };
     // Written before the message, so the session's first tool call finds it.
     b.put_request(&request).await.map_err(store_failed)?;
+    if let Some(m) = imid.as_ref().filter(|_| first_copy) {
+        b.put_message_request(&ember.name, m, &request.id).await.map_err(store_failed)?;
+    }
     drop(held);
     let text = format!("New request {}. Call navi_read_request.", e.id);
     let send_failed = |session: &str, err: anyhow::Error| {
@@ -519,6 +652,45 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
     let session = request.session;
     b.store().put_record(WOKE, &e.id, &json!({ "session": session })).await.map_err(store_failed)?;
     Ok((StatusCode::ACCEPTED, json!({"decision": "woke", "session": session})))
+}
+
+/// The wake of a mail whose other copy already made request `r`: no second session, request or
+/// card. The sponsor's Inbox's copy takes `r` over (a reply to it threads in their mailbox); any
+/// other copy is dropped. Either way the event is recorded as delivered.
+async fn another_copy<S: LinkStore>(
+    b: &Broker<S>,
+    checked: &Wake<'_>,
+    e: &CloudEvent,
+    r: Request,
+) -> Result<(StatusCode, Value), WakeError> {
+    let ember = checked.ember;
+    let decision = if checked.source == Source::SponsorInbox && r.source != Source::SponsorInbox {
+        // The tools' lock on the request's thread: none of them is changing its card meanwhile.
+        let lock = b.ember_locks.get(&r.lock_key());
+        let held = lock.lock().await;
+        let mut moved = b.request(&r.id).await.map_err(store_failed)?.unwrap_or(r.clone());
+        moved.source = Source::SponsorInbox;
+        moved.message_id = e.data.ids.get("message_id").map(|v| v.trim().to_string()).unwrap_or_default();
+        moved.thread = checked.thread.clone();
+        b.put_request(&moved).await.map_err(store_failed)?;
+        // Later mail in the sponsor's thread goes on in the same session, unless it has one.
+        if b.thread_session(&ember.name, &moved.thread).await.map_err(store_failed)?.is_none() {
+            b.put_thread_session(&ember.name, &moved.thread, &moved.session).await.map_err(store_failed)?;
+        }
+        for mut card in b.cards().await.map_err(store_failed)? {
+            if card.ember == ember.name && card.request_id == moved.id && card.state == CardState::Open {
+                card.thread = moved.thread.clone();
+                b.put_card(&card).await.map_err(store_failed)?;
+            }
+        }
+        drop(held);
+        "copy-took-over"
+    } else {
+        "copy-dropped"
+    };
+    log::info!("ember wake: ember={} event={} request={} decision={decision}", ember.name, e.id, r.id);
+    b.store().put_record(WOKE, &e.id, &json!({ "session": r.session })).await.map_err(store_failed)?;
+    Ok((StatusCode::OK, json!({"decision": decision, "request": r.id})))
 }
 
 /// A new session for `ember`, made the thread's.
@@ -676,6 +848,7 @@ mod tests {
             user_oid: "oid".into(),
             address: "navi@insightfullens.com".into(),
             sponsor: "sam@insightfullens.com".into(),
+            sponsor_name: None,
             sponsor_oid: "sam".into(),
             listens: vec![],
             can: vec![],
@@ -690,6 +863,8 @@ mod tests {
         for a in [
             "navi@insightfullens.com",
             "NAVI@insightfullens.com",
+            "sam@insightfullens.com",
+            " Sam@InsightfulLens.com",
             "eve@evil.example",
             "jamie@insightfullens.com.evil.example",
             "jamie@sub.insightfullens.com",
@@ -700,5 +875,28 @@ mod tests {
         ] {
             assert!(!trusted(&n, a), "{a}");
         }
+        assert_eq!(distrust(&n, "Sam@insightfullens.com"), Some("sponsor"));
+        assert_eq!(distrust(&n, "navi@insightfullens.com"), Some("own"));
+        assert_eq!(distrust(&n, "eve@evil.example"), Some("untrusted-sender"));
+    }
+
+    #[test]
+    fn message_ids_are_trimmed_and_checked() {
+        assert_eq!(message_id(" <a@b> ").as_deref(), Some("<a@b>"));
+        for bad in ["", "  ", "<a\r\nBcc: x@y>", "<a\u{0}b>", "<a\u{85}b>"] {
+            assert_eq!(message_id(bad), None, "{bad:?}");
+        }
+        assert!(message_id(&"x".repeat(998)).is_some());
+        assert_eq!(message_id(&"x".repeat(999)), None);
+    }
+
+    #[test]
+    fn sponsor_is_named_by_the_registry_or_the_address() {
+        let mut n = navi();
+        assert_eq!(n.sponsor_display(), "sam");
+        n.sponsor_name = Some(" Sam ".into());
+        assert_eq!(n.sponsor_display(), "Sam");
+        n.sponsor_name = Some("".into());
+        assert_eq!(n.sponsor_display(), "sam");
     }
 }

@@ -37,6 +37,10 @@ pub struct EventData {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Which mailbox or chats an `m365` event was found in ([`crate::m365::SOURCE_NAVI`],
+    /// [`crate::m365::SOURCE_SPONSOR_INBOX`]); no other kind has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Why an event failed [`CloudEvent::validate`].
@@ -91,6 +95,25 @@ impl CloudEvent {
         }
         if self.data.title.as_ref().is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
             return bad("title is too long");
+        }
+        if let Some(source) = &self.data.source {
+            let m365 = self.id.split_once(':').is_some_and(|(k, _)| k == M365)
+                && self.r#type.starts_with(&format!("dev.botabot.{M365}."));
+            if !m365 {
+                return bad("only m365 events have a data.source");
+            }
+            match source.as_str() {
+                crate::m365::SOURCE_NAVI => {}
+                crate::m365::SOURCE_SPONSOR_INBOX => {
+                    if self.r#type != crate::m365::MAIL_RECEIVED {
+                        return bad("the sponsor's Inbox has only mail");
+                    }
+                    if !self.data.title.as_deref().is_some_and(crate::m365::is_inbox_title) {
+                        return bad("a sponsor_inbox event's title is `Mail in <name>'s Inbox`, never a subject");
+                    }
+                }
+                _ => return bad("data.source must be navi or sponsor_inbox"),
+            }
         }
         Ok(())
     }

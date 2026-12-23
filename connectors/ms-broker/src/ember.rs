@@ -47,6 +47,9 @@ pub struct Ember {
     /// The person the ember works for, by UPN (from the ConfigMap): shown, and the calendar and
     /// free/busy address of its tools. Who may answer for the ember is `sponsor_oid`, never this.
     pub sponsor: String,
+    /// The sponsor's display name, if the ConfigMap gives one (`sponsor_name`): shown, as in
+    /// "Mail in Sam's Inbox".
+    pub sponsor_name: Option<String>,
     /// The sponsor's Entra object id (from `EMBER_IDS`): the only one who may answer the ember's
     /// held calls.
     pub sponsor_oid: String,
@@ -54,6 +57,17 @@ pub struct Ember {
     pub listens: Vec<String>,
     /// What it may do (enforced elsewhere).
     pub can: Vec<String>,
+}
+
+impl Ember {
+    /// What the sponsor is called where they're named: their display name, or else their
+    /// address's local part.
+    pub fn sponsor_display(&self) -> String {
+        match self.sponsor_name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => self.sponsor.trim().split('@').next().unwrap_or("").to_string(),
+        }
+    }
 }
 
 /// The embers, by name.
@@ -68,6 +82,8 @@ struct Registry {
     name: String,
     address: String,
     sponsor: String,
+    #[serde(default)]
+    sponsor_name: Option<String>,
     #[serde(default)]
     listens: Vec<String>,
     #[serde(default)]
@@ -119,6 +135,7 @@ impl Embers {
                 user_oid: user_oid.to_string(),
                 address: reg.address,
                 sponsor: reg.sponsor,
+                sponsor_name: reg.sponsor_name,
                 sponsor_oid: sponsor_oid.to_string(),
                 listens: reg.listens,
                 can: reg.can,

@@ -3631,6 +3631,7 @@ use crate::testutil::{FakeGateway, FakeIngest};
 
 const DELTA: &str = "/v1.0/me/mailFolders/inbox/messages/delta";
 const CHATS: &str = "/v1.0/me/chats";
+const SPONSOR_DELTA: &str = "/v1.0/users/sam@insightfullens.com/mailFolders/inbox/messages/delta";
 
 /// Navi's lab with a fake event broker ingest and a fake kagent gateway (handing out
 /// `session-navi`, then `session-navi-2`, ...).
@@ -3652,7 +3653,10 @@ async fn source_lab_reg(reg: Value) -> SourceLab {
     .await;
     let wake = ember_source::ember_wake_router(n.lab.broker.clone());
     let wake_url = format!("{}/ember/wake", testutil::spawn(wake).await);
-    SourceLab { n, ingest, gateway, wake_url }
+    let l = SourceLab { n, ingest, gateway, wake_url };
+    // Sam's Inbox is quiet unless a test says otherwise.
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![], "s0"));
+    l
 }
 
 async fn source_lab() -> SourceLab {
@@ -3679,6 +3683,17 @@ impl SourceLab {
             {"name": "Received", "value": "from x"},
             {"name": "X-MS-Exchange-Organization-AuthAs", "value": auth_as}]});
         self.n.graph.answer("GET", &format!("/v1.0/me/messages/{id}"), 200, headers);
+    }
+
+    /// Exchange's header on mail `id` in Sam's Inbox.
+    fn sponsor_auth_as(&self, id: &str, auth_as: &str) {
+        let headers = json!({"internetMessageHeaders": [
+            {"name": "X-MS-Exchange-Organization-AuthAs", "value": auth_as}]});
+        self.n.graph.answer("GET", &format!("/v1.0/users/sam@insightfullens.com/messages/{id}"), 200, headers);
+    }
+
+    fn sponsor_page(&self, msgs: Vec<Value>, token: &str) -> Value {
+        json!({"value": msgs, "@odata.deltaLink": format!("{}{SPONSOR_DELTA}?$deltatoken={token}", self.n.graph_url)})
     }
 
     fn navi(&self) -> crate::Ember {
@@ -4099,9 +4114,9 @@ async fn source_skips_the_sponsors_chat() {
                 "from": {"user": {"id": SPONSOR_OID}}}},
         ]}),
     );
-    assert_eq!(l.poll().await, 1);
-    assert_eq!(l.ids(), ["m365:navi:701"], "the 1:1 posts nothing; the group chat still does");
-    // Sam mailing Navi still wakes it.
+    // Revision 2: Sam never wakes Navi, in the 1:1 or anywhere else (he talks to it in Botabot).
+    assert_eq!(l.poll().await, 0);
+    assert!(l.ids().is_empty(), "{:?}", l.ids());
     l.auth_as("m-sam", "Internal");
     l.n.graph.answer(
         "GET",
@@ -4109,7 +4124,7 @@ async fn source_skips_the_sponsors_chat() {
         200,
         l.delta_page(vec![mail_from("sam@insightfullens.com", "m-sam", "conv-s")], "t2"),
     );
-    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.poll().await, 0);
 }
 
 #[tokio::test]
@@ -4187,6 +4202,298 @@ async fn wake_after_a_settled_card_starts_a_fresh_session() {
     assert_eq!(l.gateway.creates().len(), 2);
     assert_eq!(l.gateway.sends()[2].body["params"]["message"]["contextId"], "session-navi-2");
     assert_eq!(l.n.lab.broker.thread_session("navi", "conv-1").await.unwrap().as_deref(), Some("session-navi-2"));
+}
+
+// ---- R3: the sponsor's Inbox as a second mail source ----
+
+const SAM_UPN: &str = "sam@insightfullens.com";
+
+#[tokio::test]
+async fn sponsor_inbox_delta_is_polled() {
+    let l = source_lab().await;
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "navi-1"));
+    l.sponsor_auth_as("s-1", "Internal");
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![mail_from(JAMIE_UPN, "s-1", "conv-s")], "sam-1"));
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:s-1"]);
+    let e = &l.ingest.events()[0];
+    assert_eq!(e["data"]["source"], "sponsor_inbox");
+    assert_eq!(e["data"]["ids"]["thread"], "conv-s");
+    // As Navi, with the same $select as Navi's own delta, and the headers from Sam's mailbox.
+    let tokens = l.n.navi_tokens();
+    let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
+    assert_eq!(calls.len(), 1);
+    assert!(tokens.contains(&calls[0].bearer));
+    assert!(
+        calls[0].query.contains("$select=id,from,subject,conversationId,receivedDateTime,internetMessageId"),
+        "{}",
+        calls[0].query
+    );
+    let asked = l.n.graph_calls("GET", "/v1.0/users/sam@insightfullens.com/messages/s-1");
+    assert!(asked[0].query.contains("$select=internetMessageHeaders"), "{}", asked[0].query);
+    assert!(l.n.graph_calls("GET", "/v1.0/me/messages/s-1").is_empty());
+    // Its own place, apart from Navi's.
+    let store = l.n.lab.broker.store();
+    let navi = store.get_record("source", "navi").await.unwrap().unwrap();
+    let sam = store.get_record("source", "navi:sponsor_inbox").await.unwrap().expect("the Inbox's record");
+    assert!(navi["mail_delta"].as_str().unwrap().ends_with("navi-1"), "{navi}");
+    assert_eq!(sam["mail_delta"], format!("{}{SPONSOR_DELTA}?$deltatoken=sam-1", l.n.graph_url));
+    assert!(sam["since"].is_string());
+    // Next poll goes on from its link; an expired one starts over once.
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![], "sam-2"));
+    assert_eq!(l.poll().await, 0);
+    let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
+    assert!(calls[1].query.contains("$deltatoken=sam-1"), "{}", calls[1].query);
+    l.n.graph.answer("GET", SPONSOR_DELTA, 410, json!({"error": {"code": "syncStateNotFound"}}));
+    assert!(ember_source::poll(&l.n.lab.broker, &l.navi()).await.is_err());
+    let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
+    assert_eq!(calls.len(), 4, "the link, then one fresh delta");
+    assert!(calls[3].query.contains("$select=") && !calls[3].query.contains("deltatoken"), "{}", calls[3].query);
+    let sam = store.get_record("source", "navi:sponsor_inbox").await.unwrap().unwrap();
+    assert!(sam["mail_delta"].is_null(), "{sam}");
+    let navi = store.get_record("source", "navi").await.unwrap().unwrap();
+    assert!(navi["mail_delta"].as_str().unwrap().ends_with("navi-1"), "Navi's place is its own: {navi}");
+}
+
+#[tokio::test]
+async fn sponsor_inbox_drops_outside_mail() {
+    testutil::log_lines();
+    let l = source_lab().await;
+    // Outside mail with a forged `Internal`, a guest, a spoofed tenant From (Exchange: Anonymous),
+    // one with no stamp, one with a forged `Internal` beside Exchange's stamp, and Jamie's.
+    for id in ["s-eve", "s-guest", "s-ok"] {
+        l.sponsor_auth_as(id, "Internal");
+    }
+    l.sponsor_auth_as("s-spoof", "Anonymous");
+    l.n.graph.answer(
+        "GET",
+        "/v1.0/users/sam@insightfullens.com/messages/s-forged",
+        200,
+        json!({"internetMessageHeaders": [
+            {"name": "X-MS-Exchange-Organization-AuthAs", "value": "Internal"},
+            {"name": "X-MS-Exchange-Organization-AuthAs", "value": "Anonymous"}]}),
+    );
+    l.n.graph.answer(
+        "GET",
+        "/v1.0/users/sam@insightfullens.com/messages/s-bare",
+        200,
+        json!({"internetMessageHeaders": [{"name": "Received", "value": "from x"}]}),
+    );
+    let page = l.sponsor_page(
+        vec![
+            mail_from("eve@evil.example", "s-eve", "conv-1"),
+            mail_from("eve_evil.example#EXT#@insightfullens.com", "s-guest", "conv-2"),
+            mail_from(JAMIE_UPN, "s-spoof", "conv-3"),
+            mail_from(JAMIE_UPN, "s-bare", "conv-4"),
+            mail_from(JAMIE_UPN, "s-forged", "conv-5"),
+            mail_from(JAMIE_UPN, "s-ok", "conv-6"),
+        ],
+        "sam-1",
+    );
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, page);
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "t1"));
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:s-ok"]);
+    let lines = testutil::log_lines();
+    for (id, decision) in [
+        ("s-eve", "untrusted-sender"),
+        ("s-guest", "untrusted-sender"),
+        ("s-spoof", "untrusted-auth"),
+        ("s-bare", "untrusted-auth"),
+        ("s-forged", "untrusted-auth"),
+    ] {
+        let want = format!("event=m365:navi:{id} decision={decision}");
+        assert!(lines.iter().any(|l| l.contains(&want)), "{want}: {lines:?}");
+    }
+    for line in lines.iter().filter(|l| l.contains("ember source")) {
+        assert!(!line.contains("evil.example") && !line.contains(JAMIE_UPN) && !line.contains("Lunch"), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn source_drops_the_sponsor_everywhere() {
+    let l = source_lab().await;
+    l.auth_as("n-sam", "Internal");
+    l.sponsor_auth_as("s-sam", "Internal");
+    l.n.graph.answer(
+        "GET",
+        DELTA,
+        200,
+        l.delta_page(vec![mail_from("Sam@InsightfulLens.com", "n-sam", "conv-1")], "t1"),
+    );
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![mail_from(SAM_UPN, "s-sam", "conv-2")], "s1"));
+    l.n.graph.answer("GET", &format!("/v1.0/users/{SPONSOR_OID}"), 200, json!({"userPrincipalName": SAM_UPN}));
+    l.n.graph.answer(
+        "GET",
+        CHATS,
+        200,
+        json!({"value": [
+            {"id": "chat-sam", "chatType": "oneOnOne", "lastMessagePreview": {"id": "800", "createdDateTime": recent(),
+                "from": {"user": {"id": SPONSOR_OID}}}},
+            {"id": "chat-group", "chatType": "group", "lastMessagePreview": {"id": "801", "createdDateTime": recent(),
+                "from": {"user": {"id": SPONSOR_OID}}}},
+        ]}),
+    );
+    assert_eq!(l.poll().await, 0);
+    assert!(l.ids().is_empty(), "{:?}", l.ids());
+    // Matched by oid in a chat: no lookup of Sam's UPN.
+    assert!(l.n.graph_calls("GET", &format!("/v1.0/users/{SPONSOR_OID}")).is_empty());
+    // Both chats are marked: not looked at again.
+    let store = l.n.lab.broker.store();
+    assert!(store.get_record("chat-mark", "navi:chat-group").await.unwrap().is_some());
+    // Nor does a wake with Sam as the sender go through.
+    let e = events::m365::mail_event("navi", &mail_from(SAM_UPN, "n-sam", "conv-1"));
+    assert_eq!(l.wake(json!({"ember": "navi", "event": e})).await.0, 403);
+    assert!(l.gateway.sends().is_empty());
+}
+
+#[tokio::test]
+async fn invitations_are_skipped() {
+    testutil::log_lines();
+    let l = source_lab().await;
+    let typed = |id: &str, t: &str| {
+        let mut m = mail_from(JAMIE_UPN, id, &format!("conv-{id}"));
+        m["@odata.type"] = json!(t);
+        m
+    };
+    for id in ["n-inv", "n-ok", "s-resp", "s-cancel", "s-inv"] {
+        l.auth_as(id, "Internal");
+        l.sponsor_auth_as(id, "Internal");
+    }
+    l.n.graph.answer(
+        "GET",
+        DELTA,
+        200,
+        l.delta_page(
+            vec![typed("n-inv", "#microsoft.graph.eventMessageRequest"), typed("n-ok", "#microsoft.graph.message")],
+            "t1",
+        ),
+    );
+    l.n.graph.answer(
+        "GET",
+        SPONSOR_DELTA,
+        200,
+        l.sponsor_page(
+            vec![
+                typed("s-resp", "#microsoft.graph.eventMessageResponse"),
+                typed("s-cancel", "#microsoft.graph.eventMessage"),
+                typed("s-inv", "#microsoft.graph.eventMessageRequest"),
+            ],
+            "s1",
+        ),
+    );
+    assert_eq!(l.poll().await, 1);
+    assert_eq!(l.ids(), ["m365:navi:n-ok"]);
+    let lines = testutil::log_lines();
+    for id in ["n-inv", "s-resp", "s-cancel", "s-inv"] {
+        let want = format!("event=m365:navi:{id} decision=invitation");
+        assert!(lines.iter().any(|l| l.contains(&want)), "{want}: {lines:?}");
+    }
+    let state = l.n.lab.broker.store().get_record("source", "navi:sponsor_inbox").await.unwrap().unwrap();
+    assert!(state["mail_delta"].as_str().unwrap().ends_with("s1"), "the place moves past them");
+}
+
+#[tokio::test]
+async fn one_request_for_both_copies() {
+    let l = source_lab().await;
+    let navi_copy = |id: &str, conv: &str, imid: &str| {
+        let mut m = mail_from(JAMIE_UPN, id, conv);
+        m["internetMessageId"] = json!(imid);
+        events::m365::mail_event("navi", &m)
+    };
+    let sam_copy = |id: &str, conv: &str, imid: &str| {
+        let mut m = mail_from(JAMIE_UPN, id, conv);
+        m["internetMessageId"] = json!(imid);
+        events::m365::sponsor_mail_event("navi", &m, "Sam")
+    };
+    let wake = |e: events::CloudEvent| l.wake(json!({"ember": "navi", "event": e}));
+    let broker = &l.n.lab.broker;
+
+    // Navi's copy first: it makes the request; Sam's copy takes it over.
+    assert_eq!(wake(navi_copy("n-1", "conv-n", "<lunch@insightfullens.com>")).await.0, 202);
+    let first = l.n.tool("navi", "navi_ask_sponsor", json!({"summary": "Lunch Thursday?"})).await.unwrap();
+    let (status, v) = wake(sam_copy("s-1", "conv-s", " <lunch@insightfullens.com> ")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(l.gateway.creates().len(), 1, "no second session");
+    assert_eq!(l.gateway.sends().len(), 1, "no second wake");
+    let requests = broker.store().records("request").await.unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let r = broker.request("m365:navi:n-1").await.unwrap().unwrap();
+    assert_eq!(r.source, Source::SponsorInbox);
+    assert_eq!((r.message_id.as_str(), r.thread.as_str()), ("s-1", "conv-s"));
+    assert_eq!(r.session, "session-navi");
+    assert_eq!(r.internet_message_id.as_deref(), Some("<lunch@insightfullens.com>"));
+    let cards = broker.cards().await.unwrap();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].id, first["card"].as_str().unwrap());
+    assert_eq!(cards[0].thread, "conv-s", "the card follows the request");
+    // The same copy again: a duplicate.
+    assert_eq!(wake(sam_copy("s-1", "conv-s", "<lunch@insightfullens.com>")).await.0, 200);
+    assert_eq!(broker.store().records("request").await.unwrap().len(), 1);
+
+    // Sam's copy first: it owns the request; Navi's later copy is dropped.
+    assert_eq!(wake(sam_copy("s-2", "conv-s2", "<walk@insightfullens.com>")).await.0, 202);
+    assert_eq!(wake(navi_copy("n-2", "conv-n2", "<walk@insightfullens.com>")).await.0, 200);
+    assert_eq!(l.gateway.creates().len(), 2);
+    assert_eq!(l.gateway.sends().len(), 2);
+    assert!(broker.request("m365:navi:n-2").await.unwrap().is_none());
+    let r = broker.request("m365:navi:s-2").await.unwrap().unwrap();
+    assert_eq!((r.source, r.message_id.as_str(), r.thread.as_str()), (Source::SponsorInbox, "s-2", "conv-s2"));
+    assert_eq!(r.subject, "Mail in Sam's Inbox");
+
+    // Another sender reusing the Message-ID is not a copy: its own request, and the first keeps it.
+    let mut pat = mail_from("pat@insightfullens.com", "s-5", "conv-s5");
+    pat["internetMessageId"] = json!("<walk@insightfullens.com>");
+    let pat = events::m365::sponsor_mail_event("navi", &pat, "Sam");
+    assert_eq!(wake(pat).await.0, 202);
+    assert_eq!(broker.request("m365:navi:s-2").await.unwrap().unwrap().message_id, "s-2");
+    assert!(broker.request("m365:navi:s-5").await.unwrap().is_some());
+    assert_eq!(wake(navi_copy("n-5", "conv-n5", "<walk@insightfullens.com>")).await.0, 200);
+
+    // A Message-ID that isn't one (a control character, or too long) is none: no merging on it.
+    let bad = "<x\r\ny@insightfullens.com>";
+    assert_eq!(wake(navi_copy("n-3", "conv-n3", bad)).await.0, 202);
+    assert_eq!(broker.request("m365:navi:n-3").await.unwrap().unwrap().internet_message_id, None);
+    assert_eq!(wake(sam_copy("s-3", "conv-s3", bad)).await.0, 202);
+    let long = format!("<{}@insightfullens.com>", "x".repeat(1000));
+    assert_eq!(wake(navi_copy("n-4", "conv-n4", &long)).await.0, 202);
+    assert_eq!(broker.request("m365:navi:n-4").await.unwrap().unwrap().internet_message_id, None);
+}
+
+#[tokio::test]
+async fn sponsor_inbox_event_has_no_subject() {
+    let mut reg = navi_json();
+    let l = source_lab().await;
+    let mut secret = mail_from(JAMIE_UPN, "s-1", "conv-s");
+    secret["subject"] = json!("Secret plans");
+    l.sponsor_auth_as("s-1", "Internal");
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![secret.clone()], "s1"));
+    let mut navi = mail_from(JAMIE_UPN, "n-1", "conv-n");
+    navi["subject"] = json!("Navi's own subject");
+    l.auth_as("n-1", "Internal");
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![navi], "t1"));
+    assert_eq!(l.poll().await, 2);
+    let events = l.ingest.events();
+    let sam = events.iter().find(|e| e["id"] == "m365:navi:s-1").unwrap();
+    // No display name in the registry: the address's local part.
+    assert_eq!(sam["data"]["title"], "Mail in sam's Inbox");
+    assert_eq!(sam["data"]["source"], "sponsor_inbox");
+    assert!(!sam.to_string().contains("Secret"), "{sam}");
+    let own = events.iter().find(|e| e["id"] == "m365:navi:n-1").unwrap();
+    assert_eq!(own["data"]["source"], "navi");
+    assert_eq!(own["data"]["title"], "Navi's own subject");
+
+    // With the sponsor's display name in the registry.
+    reg["sponsor_name"] = json!("Sam");
+    let l = source_lab_reg(reg).await;
+    l.sponsor_auth_as("s-1", "Internal");
+    l.n.graph.answer("GET", SPONSOR_DELTA, 200, l.sponsor_page(vec![secret], "s1"));
+    l.n.graph.answer("GET", DELTA, 200, l.delta_page(vec![], "t1"));
+    assert_eq!(l.poll().await, 1);
+    let e = &l.ingest.events()[0];
+    assert_eq!(e["data"]["title"], "Mail in Sam's Inbox");
+    assert!(!e.to_string().contains("Secret"), "{e}");
+    assert_eq!(e["subject"], "navi", "the CloudEvent subject is the ember, never the mail's");
 }
 
 // --- Task 8: the sponsor's cards: approve (via Botabot approvals), edit, decline ----------------

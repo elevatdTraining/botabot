@@ -10,8 +10,10 @@
 //! request, `{"request": <id>}`), `card` (by card id), and for the wake ([`crate::ember_source`]):
 //! `thread` (by `<ember>:<thread>`: its session, `{"session": <id>}`), `woke` (by event id: the
 //! wake's message went to the session), `source` (by ember: `{since, mail_delta}`, where the mail
-//! delta goes on from) and `chat-mark` (by `<ember>:<chat id>`: the last message seen,
-//! `{"message_id": <id>}`).
+//! delta goes on from; by `<ember>:sponsor_inbox`: the same for the sponsor's Inbox), `chat-mark`
+//! (by `<ember>:<chat id>`: the last message seen, `{"message_id": <id>}`) and `message` (by
+//! `<ember>:<internetMessageId>`: the request that message made, `{"request": <id>}`, so its copy
+//! in the other mailbox makes no second one).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +31,7 @@ pub(crate) const THREAD: &str = "thread";
 pub(crate) const WOKE: &str = "woke";
 pub(crate) const SOURCE: &str = "source";
 pub(crate) const CHAT_MARK: &str = "chat-mark";
+const MESSAGE: &str = "message";
 
 /// Where a request came from, and where its reply goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +229,17 @@ impl<S: LinkStore> Broker<S> {
         let cards: Vec<Card> =
             self.cards().await?.into_iter().filter(|c| c.ember == ember && c.thread == thread).collect();
         Ok(!cards.is_empty() && cards.iter().all(|c| c.state != CardState::Open))
+    }
+
+    /// The request the mail with RFC 5322 `Message-ID` `imid` made for `ember`, if it made one.
+    pub(crate) async fn message_request(&self, ember: &str, imid: &str) -> anyhow::Result<Option<Request>> {
+        let Some(v) = self.store().get_record(MESSAGE, &format!("{ember}:{imid}")).await? else { return Ok(None) };
+        let Some(id) = v["request"].as_str() else { return Ok(None) };
+        self.request(id).await
+    }
+
+    pub(crate) async fn put_message_request(&self, ember: &str, imid: &str, request: &str) -> anyhow::Result<()> {
+        self.store().put_record(MESSAGE, &format!("{ember}:{imid}"), &json!({ "request": request })).await
     }
 
     /// The kagent session working on `ember`'s `thread`, if one was made.

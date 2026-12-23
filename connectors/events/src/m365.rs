@@ -9,6 +9,9 @@
 //!   mail's `from` has no oid), `sender_address`, `message_id`, `internet_message_id` (mail only:
 //!   its RFC 5322 `Message-ID`, `""` when Graph gave none); `data.title`: the subject, cleaned.
 //!   Never the message's body or preview.
+//! - `data.source`: [`SOURCE_NAVI`] (the ember's own mailbox and chats) or [`SOURCE_SPONSOR_INBOX`]
+//!   (the sponsor's Inbox, shared with the ember). An event from the sponsor's Inbox carries no
+//!   subject: its `data.title` is exactly `Mail in <sponsor's name>'s Inbox`.
 //! - The actor is the sender.
 
 use serde_json::Value;
@@ -19,6 +22,32 @@ use crate::{CloudEvent, clean_title};
 pub const MAIL_RECEIVED: &str = "dev.botabot.m365.mail.received";
 pub const CHAT_MESSAGE: &str = "dev.botabot.m365.chat.message";
 const PREFIX: &str = "dev.botabot.m365.";
+/// `data.source` of what the ember found in its own mailbox or chats.
+pub const SOURCE_NAVI: &str = "navi";
+/// `data.source` of mail found in the sponsor's Inbox.
+pub const SOURCE_SPONSOR_INBOX: &str = "sponsor_inbox";
+const INBOX_TITLE_START: &str = "Mail in ";
+const INBOX_TITLE_END: &str = "'s Inbox";
+/// The most characters of the sponsor's name an Inbox title keeps.
+const MAX_NAME_CHARS: usize = 100;
+
+/// `Mail in <name>'s Inbox`: the title of mail from the sponsor's Inbox (`name` cleaned and cut).
+pub fn inbox_title(sponsor_name: &str) -> String {
+    let name: String = clean_title(sponsor_name).chars().take(MAX_NAME_CHARS).collect();
+    let name = match name.trim() {
+        "" => "the sponsor",
+        n => n,
+    };
+    format!("{INBOX_TITLE_START}{name}{INBOX_TITLE_END}")
+}
+
+/// Whether `title` is shaped like an [`inbox_title`].
+pub(crate) fn is_inbox_title(title: &str) -> bool {
+    title
+        .strip_prefix(INBOX_TITLE_START)
+        .and_then(|t| t.strip_suffix(INBOX_TITLE_END))
+        .is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= MAX_NAME_CHARS)
+}
 
 /// What an ember's `listens` calls an event type: `mail.received`, `chat.message`; `None` for any
 /// type that isn't a Microsoft 365 one.
@@ -62,6 +91,22 @@ fn put(e: &mut CloudEvent, k: &str, v: &str) {
 /// A message from the ember's Inbox delta (`id`, `from`, `subject`, `conversationId`,
 /// `receivedDateTime`, `internetMessageId`).
 pub fn mail_event(ember: &str, msg: &Value) -> CloudEvent {
+    let mut e = mail(ember, msg);
+    e.data.title = Some(clean_title(str_at(msg, "/subject")));
+    e.data.source = Some(SOURCE_NAVI.into());
+    e
+}
+
+/// A message from the sponsor's Inbox delta (as [`mail_event`]'s): no subject, only
+/// [`inbox_title`] of `sponsor_name`.
+pub fn sponsor_mail_event(ember: &str, msg: &Value, sponsor_name: &str) -> CloudEvent {
+    let mut e = mail(ember, msg);
+    e.data.title = Some(inbox_title(sponsor_name));
+    e.data.source = Some(SOURCE_SPONSOR_INBOX.into());
+    e
+}
+
+fn mail(ember: &str, msg: &Value) -> CloudEvent {
     let id = str_at(msg, "/id");
     let address = str_at(msg, "/from/emailAddress/address").to_lowercase();
     let mut e = event(ember, id, "mail", "received", str_at(msg, "/receivedDateTime"));
@@ -70,7 +115,6 @@ pub fn mail_event(ember: &str, msg: &Value) -> CloudEvent {
     put(&mut e, "sender_address", &address);
     put(&mut e, "message_id", id);
     put(&mut e, "internet_message_id", str_at(msg, "/internetMessageId"));
-    e.data.title = Some(clean_title(str_at(msg, "/subject")));
     e.botabotactorid = address.clone();
     e.botabotactorname = address;
     e
@@ -88,6 +132,7 @@ pub fn chat_event(ember: &str, chat: &Value, sender_address: &str) -> CloudEvent
     put(&mut e, "sender_address", &address);
     put(&mut e, "message_id", id);
     e.data.title = Some(clean_title(str_at(chat, "/topic")));
+    e.data.source = Some(SOURCE_NAVI.into());
     e.botabotactorid = oid.to_string();
     e.botabotactorname = address;
     e
@@ -145,6 +190,69 @@ mod tests {
         assert!(!serde_json::to_string(&e).unwrap().contains("secret"));
         assert_eq!(listens_key(&e.r#type), Some("chat.message"));
         assert_eq!(listens_key("dev.botabot.linear.issue.created"), None);
+    }
+
+    #[test]
+    fn navi_events_say_navi_and_keep_the_subject() {
+        let e = mail_event("navi", &mail());
+        assert_eq!(e.data.source.as_deref(), Some(SOURCE_NAVI));
+        assert_eq!(e.data.title.as_deref(), Some("Lunch?"));
+        let chat = json!({"id": "c", "lastMessagePreview": {"id": "1", "createdDateTime": "2026-12-23T10:00:00Z",
+            "from": {"user": {"id": "oid-jamie"}}}});
+        let c = chat_event("navi", &chat, "jamie@insightfullens.com");
+        assert_eq!(c.data.source.as_deref(), Some(SOURCE_NAVI));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn sponsor_inbox_event_has_no_subject() {
+        let e = sponsor_mail_event("navi", &mail(), "Sam");
+        e.validate().unwrap();
+        assert_eq!(e.id, "m365:navi:AAMkAGI2-THVSAAA_x=");
+        assert_eq!(e.r#type, MAIL_RECEIVED);
+        assert_eq!(e.data.source.as_deref(), Some(SOURCE_SPONSOR_INBOX));
+        assert_eq!(e.data.title.as_deref(), Some("Mail in Sam's Inbox"));
+        assert_eq!(e.data.ids["thread"], "conv-1");
+        assert_eq!(e.data.ids["sender_address"], "jamie@insightfullens.com");
+        assert_eq!(e.data.ids["internet_message_id"], "<lunch-1@insightfullens.com>");
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(!text.contains("Lunch") && !text.contains("secret"), "{text}");
+        assert_eq!(serde_json::to_value(&e).unwrap()["data"]["source"], "sponsor_inbox");
+        // A name that is too long or odd still makes a valid title.
+        let long = sponsor_mail_event("navi", &mail(), &format!("S\u{202E}am{}", "x".repeat(300)));
+        long.validate().unwrap();
+        assert!(long.data.title.as_deref().unwrap().ends_with("'s Inbox"));
+    }
+
+    #[test]
+    fn data_source_is_m365s_and_sponsor_inbox_has_no_subject() {
+        let mut e = sponsor_mail_event("navi", &mail(), "Sam");
+        e.data.title = Some("Lunch?".into());
+        assert!(e.validate().is_err(), "a sponsor_inbox event carries no subject");
+        e.data.title = None;
+        assert!(e.validate().is_err());
+        let mut e = mail_event("navi", &mail());
+        e.data.source = Some("elsewhere".into());
+        assert!(e.validate().is_err());
+        let mut chat = chat_event(
+            "navi",
+            &json!({"id": "c", "lastMessagePreview": {"id": "1", "createdDateTime": "2026-12-23T10:00:00Z"}}),
+            "jamie@insightfullens.com",
+        );
+        chat.data.source = Some(SOURCE_SPONSOR_INBOX.into());
+        chat.data.title = Some("Mail in Sam's Inbox".into());
+        assert!(chat.validate().is_err(), "the sponsor's Inbox has only mail");
+        // Not for any other kind.
+        let mut other =
+            CloudEvent::new("linear", "d-1", "linear://o".into(), "issue", "created", "2026-12-23T10:00:00Z".into());
+        other.data.source = Some(SOURCE_NAVI.into());
+        assert!(other.validate().is_err());
+        other.data.source = None;
+        other.validate().unwrap();
+        // An m365 event from before sources existed still validates.
+        let mut old = mail_event("navi", &mail());
+        old.data.source = None;
+        old.validate().unwrap();
     }
 
     #[test]

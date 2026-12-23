@@ -906,6 +906,7 @@ mod tests {
             user_oid: "u".into(),
             address: "navi@x".into(),
             sponsor: "sam@x".into(),
+            sponsor_name: None,
             sponsor_oid: "s".into(),
             listens: vec![],
             can: vec!["hold_tentative".into()],
