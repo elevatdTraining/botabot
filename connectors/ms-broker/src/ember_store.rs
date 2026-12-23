@@ -170,6 +170,13 @@ impl<S: LinkStore> Broker<S> {
         }))
     }
 
+    /// Whether `ember`'s `thread` has cards and none of them is Open: its work is settled.
+    pub(crate) async fn thread_settled(&self, ember: &str, thread: &str) -> anyhow::Result<bool> {
+        let cards: Vec<Card> =
+            self.cards().await?.into_iter().filter(|c| c.ember == ember && c.thread == thread).collect();
+        Ok(!cards.is_empty() && cards.iter().all(|c| c.state != CardState::Open))
+    }
+
     /// The kagent session working on `ember`'s `thread`, if one was made.
     pub(crate) async fn thread_session(&self, ember: &str, thread: &str) -> anyhow::Result<Option<String>> {
         let v = self.store().get_record(THREAD, &format!("{ember}:{thread}")).await?;

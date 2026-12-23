@@ -96,27 +96,30 @@ impl CloudEvent {
     }
 }
 
-/// The longest delivery part of an id (`<kind>:<delivery>`): room for `<ember>:<Graph id>`.
-pub(crate) const MAX_DELIVERY: usize = 192;
+/// The kind whose events come from ms-broker's Graph source ([`crate::m365`]): its ids are
+/// `m365:<ember>:<Graph id>`. Only it gets the wider id rules.
+const M365: &str = "m365";
 
-/// A kind: a lowercase letter, then lowercase letters and digits (`m365`).
-fn valid_kind(kind: &str) -> bool {
-    kind.starts_with(|c: char| c.is_ascii_lowercase())
-        && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-}
+/// The longest delivery part of an `m365` id: room for `<ember>:<Graph id>`.
+pub(crate) const MAX_DELIVERY: usize = 192;
 
 fn valid_id(id: &str) -> bool {
     let Some((kind, delivery)) = id.split_once(':') else { return false };
-    valid_kind(kind)
-        && (1..=MAX_DELIVERY).contains(&delivery.len())
-        && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'='))
+    if kind == M365 {
+        return (1..=MAX_DELIVERY).contains(&delivery.len())
+            && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'='));
+    }
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase())
+        && (1..=128).contains(&delivery.len())
+        && delivery.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn valid_type(t: &str) -> bool {
     let Some(rest) = t.strip_prefix("dev.botabot.") else { return false };
     let parts: Vec<&str> = rest.split('.').collect();
     parts.len() == 3
-        && valid_kind(parts[0])
+        && (parts[0] == M365 || parts[0].bytes().all(|b| b.is_ascii_lowercase()))
         && parts[1..].iter().all(|p| p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
         && parts.iter().all(|p| !p.is_empty())
 }
@@ -214,6 +217,12 @@ mod tests {
             with_id("m365:a/b"),
             with_id(&format!("m365:{}", "x".repeat(193))),
             with_type("dev.botabot.9x.mail.received"),
+            // The wider rules are m365's only.
+            with_id("linear:a:b"),
+            with_id("linear:a="),
+            with_id(&format!("linear:{}", "x".repeat(129))),
+            with_id("m366:a"),
+            with_type("dev.botabot.m366.mail.received"),
             with_type("linear.issue.created"),
             with_untrusted(false),
             with_title(&"x".repeat(201)),

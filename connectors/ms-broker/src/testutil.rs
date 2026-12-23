@@ -624,6 +624,8 @@ pub struct FakeGateway {
     pub sends: Mutex<Vec<A2aSend>>,
     /// The A2A endpoint answers this status instead (0: 200).
     pub send_status: std::sync::atomic::AtomicU16,
+    /// The next A2A send only answers this status (0: none).
+    pub fail_next: std::sync::atomic::AtomicU16,
 }
 
 impl FakeGateway {
@@ -679,7 +681,8 @@ pub async fn fake_gateway(ids: &[&str]) -> (String, Arc<FakeGateway>) {
                 bearer: bearer_of(&headers),
                 body: body.clone(),
             });
-            let status = f.send_status.load(Ordering::SeqCst);
+            let once = f.fail_next.swap(0, Ordering::SeqCst);
+            let status = if once != 0 { once } else { f.send_status.load(Ordering::SeqCst) };
             if status != 0 {
                 return (StatusCode::from_u16(status).unwrap(), String::new());
             }

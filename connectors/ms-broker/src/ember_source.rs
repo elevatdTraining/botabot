@@ -13,7 +13,10 @@
 //! address is in the ember's own domain (the tenant's: `@insightfullens.com` for Navi), isn't a
 //! guest (`#EXT#`), and isn't the ember itself, so an ember never wakes itself (its own replies,
 //! and its sponsor's approved mail sent as it). Anything from before the source first ran is
-//! skipped (the first delta sync returns the whole Inbox). The place (delta link, chat marks) moves
+//! skipped (the first delta sync returns the whole Inbox). Mail must also carry Exchange's
+//! `X-MS-Exchange-Organization-AuthAs: Internal` (a spoofed tenant `From` from outside doesn't), and
+//! the sponsor's 1:1 chat with the ember is never a request (it's the ember's channel to them). An
+//! expired delta link (410) starts the delta over; mail and chats each go on if the other fails. The place (delta link, chat marks) moves
 //! on only once its events are posted: a failed post is tried again on the next poll, and the
 //! ingest dedups on the event id.
 //!
@@ -25,6 +28,8 @@
 //! one (the `kagent` gateway's MCP `create_session` for `kagent/<ember>`, as the ember's agent user
 //! with a token for `api://<server>/.default`); the [`Request`]; and the A2A message `New request
 //! <event id>. Call navi_read_request.` into that session. 202; 200 for an event already delivered.
+//! A thread whose cards are all settled gets a fresh session, and so does one whose session kagent
+//! no longer has (the send's 404).
 //!
 //! Logs carry ember names, ids and states: never a token, a body, a preview or an address.
 
@@ -93,8 +98,25 @@ fn graph_base<S: LinkStore>(broker: &Broker<S>) -> String {
     format!("{}/v1.0/", broker.config().graph_base_url.trim_end_matches('/'))
 }
 
+/// Graph answered with an HTTP error: its status and error code (never its message).
+#[derive(Debug)]
+struct GraphRefused(u16, String);
+
+impl std::fmt::Display for GraphRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Graph refused: HTTP {} {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for GraphRefused {}
+
+/// The HTTP status of a Graph refusal, if `e` is one.
+fn graph_status(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<GraphRefused>().map(|r| r.0)
+}
+
 /// One Graph GET of `url` (a full URL under the Graph base, so a next or delta link can't point
-/// elsewhere) with the ember's token. Graph's error code, never its message, on a refusal.
+/// elsewhere) with the ember's token. A refusal is a [`GraphRefused`].
 async fn graph_get<S: LinkStore>(
     broker: &Broker<S>,
     token: &Secret,
@@ -116,7 +138,7 @@ async fn graph_get<S: LinkStore>(
     let v: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
     if status >= 400 {
         let code = v["error"]["code"].as_str().unwrap_or("").escape_default().to_string();
-        bail!("Graph refused: HTTP {status} {code}");
+        return Err(GraphRefused(status, code).into());
     }
     Ok(v)
 }
@@ -168,14 +190,37 @@ pub async fn poll<S: LinkStore>(broker: &Broker<S>, ember: &Ember) -> anyhow::Re
         }
     };
     let since = parse_time(&place.since).ok_or_else(|| anyhow!("the source's start time is unreadable"))?;
-    let mut posted = 0;
-    if listens("mail.received") {
-        posted += poll_mail(broker, ember, &token, &mut place, since).await?;
+    // Mail and chats each go on whatever the other does: both errors are reported.
+    let mail = match listens("mail.received") {
+        true => poll_mail(broker, ember, &token, &mut place, since).await,
+        false => Ok(0),
+    };
+    let chats = match listens("chat.message") {
+        true => poll_chats(broker, ember, &token, since).await,
+        false => Ok(0),
+    };
+    match (mail, chats) {
+        (Ok(m), Ok(c)) => Ok(m + c),
+        (Err(m), Ok(c)) => Err(m.context(format!("mail (chats posted {c})"))),
+        (Ok(m), Err(c)) => Err(c.context(format!("chats (mail posted {m})"))),
+        (Err(m), Err(c)) => Err(anyhow!("mail: {m:#}; chats: {c:#}")),
     }
-    if listens("chat.message") {
-        posted += poll_chats(broker, ember, &token, since).await?;
-    }
-    Ok(posted)
+}
+
+/// Whether Exchange authenticated the mail as from inside the organisation
+/// (`X-MS-Exchange-Organization-AuthAs: Internal`): a spoofed tenant `From` from outside isn't.
+/// `Ok(false)` when the message is gone.
+async fn authenticated_internal<S: LinkStore>(broker: &Broker<S>, token: &Secret, id: &str) -> anyhow::Result<bool> {
+    let url = format!("{}me/messages/{}", graph_base(broker), seg(id));
+    let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")]).await {
+        Ok(m) => m,
+        Err(e) if graph_status(&e) == Some(404) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(m["internetMessageHeaders"].as_array().map(Vec::as_slice).unwrap_or_default().iter().any(|h| {
+        h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("X-MS-Exchange-Organization-AuthAs"))
+            && h["value"].as_str().is_some_and(|v| v.trim().eq_ignore_ascii_case("Internal"))
+    }))
 }
 
 async fn poll_mail<S: LinkStore>(
@@ -188,10 +233,24 @@ async fn poll_mail<S: LinkStore>(
     let base = graph_base(broker);
     let first = format!("{}{}", base.trim_end_matches('/'), MAIL_DELTA);
     let mut posted = 0;
+    let mut resynced = false;
     for _ in 0..MAX_PAGES {
-        let page = match &place.mail_delta {
-            Some(link) => graph_get(broker, token, link, &[]).await?,
-            None => graph_get(broker, token, &first, &[("$select", MAIL_SELECT)]).await?,
+        let got = match &place.mail_delta {
+            Some(link) => graph_get(broker, token, link, &[]).await,
+            None => graph_get(broker, token, &first, &[("$select", MAIL_SELECT)]).await,
+        };
+        let page = match got {
+            Ok(p) => p,
+            // The stored link expired (syncStateNotFound, resyncRequired): start the delta over,
+            // keeping `since`; what comes again is deduped (the ingest, and the wake's `woke`).
+            Err(e) if graph_status(&e) == Some(410) && place.mail_delta.is_some() && !resynced => {
+                log::warn!("ember source: ember={} the mail delta link expired: starting over", ember.name);
+                place.mail_delta = None;
+                broker.store().put_record(SOURCE, &ember.name, &serde_json::to_value(&*place)?).await?;
+                resynced = true;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         for m in page["value"].as_array().map(Vec::as_slice).unwrap_or_default() {
             if m.get("@removed").is_some() {
@@ -206,6 +265,10 @@ async fn poll_mail<S: LinkStore>(
             let e = events::m365::mail_event(&ember.name, m);
             if e.data.ids.get("thread").is_none_or(|t| t.is_empty()) || e.validate().is_err() {
                 log::warn!("ember source: ember={} skipped a mail with no usable thread or time", ember.name);
+                continue;
+            }
+            if !authenticated_internal(broker, token, id).await? {
+                log::warn!("ember source: ember={} event={} decision=untrusted-auth", ember.name, e.id);
                 continue;
             }
             post_event(broker, &e).await?;
@@ -252,13 +315,27 @@ async fn poll_chats<S: LinkStore>(
         let fresh = last["createdDateTime"].as_str().and_then(parse_time).is_some_and(|t| t >= since);
         let sender = last.pointer("/from/user/id").and_then(Value::as_str).unwrap_or("");
         let message = last["messageType"].as_str().is_none_or(|t| t == "message") && last["isDeleted"] != true;
-        if fresh && message && !sender.is_empty() && sender != ember.user_oid {
+        // The 1:1 chat with the sponsor (its two members: the ember, and the sponsor who wrote
+        // last) is the ember's channel to them, never a request: approval is in Botabot.
+        let sponsor_chat = chat["chatType"] == "oneOnOne" && sender == ember.sponsor_oid;
+        if fresh && message && !sponsor_chat && !sender.is_empty() && sender != ember.user_oid {
             // A chat message names its sender by oid only: their UPN, to check the domain.
             let path = format!("{base}users/{}", seg(sender));
-            let user = graph_get(broker, token, &path, &[("$select", "userPrincipalName")]).await?;
-            let upn = user["userPrincipalName"].as_str().unwrap_or("");
-            if trusted(ember, upn) {
-                let e = events::m365::chat_event(&ember.name, chat, upn);
+            let upn = match graph_get(broker, token, &path, &[("$select", "userPrincipalName")]).await {
+                Ok(user) => user["userPrincipalName"].as_str().unwrap_or("").to_string(),
+                // Not a user the ember can see (an external, federated sender): untrusted.
+                Err(e) if matches!(graph_status(&e), Some(403 | 404)) => String::new(),
+                // Anything else: this chat waits for the next poll; the others go on.
+                Err(e) => {
+                    log::warn!(
+                        "ember source: ember={} chat sender lookup failed, retrying next poll: {e:#}",
+                        ember.name
+                    );
+                    continue;
+                }
+            };
+            if trusted(ember, &upn) {
+                let e = events::m365::chat_event(&ember.name, chat, &upn);
                 if e.validate().is_ok() {
                     post_event(broker, &e).await?;
                     posted += 1;
@@ -374,19 +451,20 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
     if b.store().get_record(WOKE, &e.id).await.map_err(store_failed)?.is_some() {
         return Ok((StatusCode::OK, json!({"decision": "duplicate"})));
     }
+    // The thread's session, unless its work is settled (it has cards and none is Open): then a
+    // fresh one, so a long-lived thread (a 1:1 chat) doesn't pile every request into one session.
+    let settled = b.thread_settled(&ember.name, &checked.thread).await.map_err(store_failed)?;
     let session = match b.thread_session(&ember.name, &checked.thread).await.map_err(store_failed)? {
-        Some(s) => s,
-        None => {
-            let s = create_session(b, ember, &token).await.map_err(|err| {
-                log::warn!("ember wake: ember={} create_session failed: {err:#}", ember.name);
-                WakeError(StatusCode::BAD_GATEWAY, "kagent made no session".into(), "error-kagent")
-            })?;
-            b.put_thread_session(&ember.name, &checked.thread, &s).await.map_err(store_failed)?;
-            s
+        Some(s) if !settled => s,
+        old => {
+            if old.is_some() {
+                log::info!("ember wake: ember={} the thread's card is settled: a new session", ember.name);
+            }
+            new_session(b, ember, &token, &checked.thread).await?
         }
     };
     let ids = |k: &str| e.data.ids.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
-    let request = Request {
+    let mut request = Request {
         id: e.id.clone(),
         ember: ember.name.clone(),
         session: session.clone(),
@@ -402,13 +480,54 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
     b.put_request(&request).await.map_err(store_failed)?;
     drop(held);
     let text = format!("New request {}. Call navi_read_request.", e.id);
-    send(b, ember, &token, &session, &text).await.map_err(|err| {
+    let send_failed = |session: &str, err: anyhow::Error| {
         log::warn!("ember wake: ember={} session={session} send failed: {err:#}", ember.name);
         WakeError(StatusCode::BAD_GATEWAY, "kagent took no message".into(), "error-kagent")
-    })?;
+    };
+    match send(b, ember, &token, &request.session, &text).await {
+        Ok(()) => {}
+        // kagent no longer has the session (deleted): a new one takes the thread, once.
+        Err(err) if err.downcast_ref::<SendRefused>().is_some_and(|r| r.0 == 404) => {
+            log::info!("ember wake: ember={} session={} is gone: a new session", ember.name, request.session);
+            let held = lock.lock().await;
+            request.session = new_session(b, ember, &token, &checked.thread).await?;
+            b.put_request(&request).await.map_err(store_failed)?;
+            drop(held);
+            send(b, ember, &token, &request.session, &text).await.map_err(|err| send_failed(&request.session, err))?;
+        }
+        Err(err) => return Err(send_failed(&request.session, err)),
+    }
+    let session = request.session;
     b.store().put_record(WOKE, &e.id, &json!({ "session": session })).await.map_err(store_failed)?;
     Ok((StatusCode::ACCEPTED, json!({"decision": "woke", "session": session})))
 }
+
+/// A new session for `ember`, made the thread's.
+async fn new_session<S: LinkStore>(
+    b: &Broker<S>,
+    ember: &Ember,
+    token: &Secret,
+    thread: &str,
+) -> Result<String, WakeError> {
+    let s = create_session(b, ember, token).await.map_err(|err| {
+        log::warn!("ember wake: ember={} create_session failed: {err:#}", ember.name);
+        WakeError(StatusCode::BAD_GATEWAY, "kagent made no session".into(), "error-kagent")
+    })?;
+    b.put_thread_session(&ember.name, thread, &s).await.map_err(store_failed)?;
+    Ok(s)
+}
+
+/// The kagent gateway refused an A2A send with this HTTP status.
+#[derive(Debug)]
+struct SendRefused(u16);
+
+impl std::fmt::Display for SendRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the kagent gateway answered {}", self.0)
+    }
+}
+
+impl std::error::Error for SendRefused {}
 
 fn random_id() -> String {
     let mut buf = [0u8; 16];
@@ -486,7 +605,7 @@ async fn send<S: LinkStore>(
         .map_err(|e| anyhow!("the kagent gateway is unreachable: {}", e.without_url()))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        bail!("the kagent gateway answered {status}");
+        return Err(SendRefused(status).into());
     }
     let (name, session) = (ember.name.clone(), session.to_string());
     tokio::spawn(async move {
