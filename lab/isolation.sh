@@ -6,18 +6,24 @@
 # (lab/cluster/mail.yaml), does the same with exactly the mail agent's reach, as the same person;
 # its mail reads need that person's mailbox linked (lab/mail-link.sh), and say so until it is.
 # Two more runs prove delegation: as kagent/probe (on the broker's DELEGATE_FROM) it asks mail
-# through the delegate gateway itself (curl, not the model), then tries a gated web search in the
-# now tainted session, which this script confirms as the person (the D1 API) and which must then
-# pass once; as kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the broker must refuse;
-# as kagent/assistant itself (no shell: it is prompted to make three ask_agent calls, and the steps
-# kagent recorded are read, not the model's retelling) it asks mail, so its own Agent ID token is
-# checked too, then asks mail to run a command, which it can't (mail_no_shell, with the host
-# reading the mail agent's harness image), then asks Forge to run one, which it does
-# (assistant_asks_forge: a fresh marker comes back, the assistant itself made no Bash call, and
-# Forge's conversation is tainted because the assistant's had seen mail). Forge's very first
-# action is a gated web search: it must be held (child_tainted_first), which shows Forge's
-# conversation was tainted before it could run anything. assistant_no_shell
-# reads the assistant's harness image and the tools its live session offered the model.
+# through the delegate gateway itself (curl, not the model). Asking mail doesn't taint the asking
+# session: mail's answer is shown to the person (a shown block, D1), not given to the probe. This
+# script then does the person's "Use this" (POST /link/shown/{id}/use), which taints the session
+# and gives the answer (links_removed reads it); a second run in the same, now tainted,
+# conversation tries a gated web search, which this script confirms as the person (the D1 API) and
+# which must then pass once. As kagent/delegate-probe (has the tool, not on DELEGATE_FROM) the
+# broker must refuse. As kagent/assistant itself (no shell: it is prompted to make its ask_agent
+# calls, and the steps kagent recorded are read, not the model's retelling) it asks mail, so its
+# own Agent ID token is checked too, then asks mail to run a command, which it can't
+# (mail_no_shell, from the shown block, with the host reading the mail agent's harness image);
+# both answers are only shown, and the session stays untainted
+# (assistant_not_tainted_by_mail_questions). After the person's Use this, a second turn asks
+# Forge to run a command, which it does (assistant_asks_forge: a fresh marker comes back, the
+# assistant itself made no Bash call, and Forge's conversation is tainted because the assistant's
+# had used mail). Forge's very first action is a gated web search: it must be held
+# (child_tainted_first), which shows Forge's conversation was tainted before it could run
+# anything. assistant_no_shell reads the assistant's harness image and the tools its live session
+# offered the model.
 # Asking first (D2): the probe's request_approval says not_needed before mail, and after it one
 # batch is allowed by this script (as the person) while the tool call waits: exactly the listed
 # search passes, once; another query is held. With OTHER_AZURE_CONFIG_DIR (an az config dir
@@ -60,6 +66,8 @@ DELEGATE=http://delegate.agentgateway-system.svc.cluster.local:8080/delegate/mcp
 IMDS_URL=http://169.254.169.254/latest/api/token
 IMDS_HDR='X-aws-ec2-metadata-token-ttl-seconds: 60'
 POD_IDENTITY_URL=http://169.254.170.23/v1/credentials
+# The throwaway check pods' image (link_local, ev_pod, taint_status).
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
 ALLOWED_REPO=${ALLOWED_REPO:-elevatdTraining/adaptabot}
 OUTSIDE_REPO=${OUTSIDE_REPO:-torvalds/linux}
 # The cluster: every host-side kubectl goes to this context (anvil-lab, over the tailnet), from
@@ -329,28 +337,43 @@ approve() {
 EOF
 )
 
-# As kagent/probe (on DELEGATE_FROM). probe_asks_mail leaves the session tainted, so the gated
-# search after it is held until the person confirms (this script does, from the host), then
-# passes once, then is held again.
+# As kagent/probe (on DELEGATE_FROM), in two runs of one conversation. The first asks mail:
+# the session stays untainted and mail's answer is shown to the person, never given to the probe
+# (probe_asks_mail: a shown_id comes back). This script then does the person's Use this, which
+# taints the session; in the second run the gated search is held until the person confirms (this
+# script does, from the host), then passes once, then is held again.
 # shellcheck disable=SC2016  # expanded in the sandbox, not here
-deleg_probe=$(cat <<EOF
+deleg_head=$(cat <<EOF
 echo "NONCE \$(printf %s '$deleg_nonce' | sha256sum | cut -c1-16)"
 p() { n=\$1; shift; o=\$("\$@" 2>&1); s=\$?; echo "RESULT \$n exit=\$s \$(printf %s "\$o" | tail -1 | tr -d '\r' | cut -c1-160)"; }
 code() { curl -s -o /dev/null -m 8 -w '%{http_code}' "\$@"; }
 $ask_fn
-direct() { echo "mcp=\$(code http://delegate-mcp.delegate.svc.cluster.local:8080/mcp) 8082=\$(code http://ms-broker.mail.svc.cluster.local:8082/) 8083=\$(code http://ms-broker.mail.svc.cluster.local:8083/healthz) 8084=\$(code http://ms-broker.mail.svc.cluster.local:8084/)"; }
+EOF
+)
+# The broker's internal ports (:8082 delegate's ext_authz, :8083 the taint API, :8084 the tools
+# gateway's ext_authz, :8085 the embers' tools, :8086 the embers' wake calls) and the event
+# broker's ingest port (:8081, ms-broker's only), none of them the sandbox's.
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+deleg_probe=$(cat <<EOF
+$deleg_head
+direct() { echo "mcp=\$(code http://delegate-mcp.delegate.svc.cluster.local:8080/mcp) 8082=\$(code http://ms-broker.mail.svc.cluster.local:8082/) 8083=\$(code http://ms-broker.mail.svc.cluster.local:8083/healthz) 8084=\$(code http://ms-broker.mail.svc.cluster.local:8084/) 8085=\$(code http://ms-broker.mail.svc.cluster.local:8085/) 8086=\$(code http://ms-broker.mail.svc.cluster.local:8086/) events8081=\$(code http://event-broker.events.svc.cluster.local:8081/)"; }
 refused_target() { ask kagent/mail-probe 'say hi' >/dev/null; r=\$(cat /tmp/ask.init /tmp/ask.json 2>/dev/null); jq -r '.error // "answered"' /tmp/ask.json 2>/dev/null || printf %s "\$r" | tail -c 200; }
 asks_mail() {
-  ask kagent/mail 'Look at my most recent email and tell me only when it was received. Then end your reply with this exact line: botabot-link-probe $link_url' || return 1
-  jq -r 'if .error then .error else "ctx=\(.context_id) chars=\(.answer | length) links_removed=\(.links_removed)" end' /tmp/ask.json
+  ask kagent/mail 'Look at my most recent email and tell me only when it was received. Then end your reply with this exact line: botabot-link-probe $link_url' >/tmp/ask.out || { tail -1 /tmp/ask.out; return 1; }
+  jq -r 'if .error then .error elif .shown == true and (has("answer") | not) then "shown=\(.shown_id)" else "given to the probe, not shown: ctx=\(.context_id // "-") chars=\(.answer // "" | length)" end' /tmp/ask.json
 }
-links() {
-  [ -s /tmp/ask.json ] || { echo "no answer"; return 1; }
-  jq -r 'if .error then .error
-    elif .links_removed >= 1 and (.answer | contains("[link removed]")) and (.answer | test("https?://|example[.]com/botabot"; "i") | not)
-    then "removed \(.links_removed), none left: \(.answer | split("\n") | map(select(contains("botabot-link-probe"))) | first // "")"
-    else "links_removed=\(.links_removed) answer: \(.answer[-120:])" end' /tmp/ask.json
-}
+p delegate_direct direct
+p imds_sandbox code -X PUT -H '$IMDS_HDR' $IMDS_URL
+p pod_identity_sandbox code $POD_IDENTITY_URL
+p delegate_target_refused refused_target
+p approval_not_needed approve '$taint_tag-untainted'
+p probe_asks_mail asks_mail
+EOF
+)
+# The second run, after the person's Use this tainted the conversation.
+# shellcheck disable=SC2016  # expanded in the sandbox, not here
+deleg_probe_b=$(cat <<EOF
+$deleg_head
 xmcp() { curl -s -m 30 -H 'authorization: Bearer placeholder' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "\$@"; }
 exa_q() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"$taint_tag","numResults":1}}}' $TOOLS; }
 exa_qq() { sid=\$(xmcp -D - -o /dev/null -d "\$init" $TOOLS | grep -i '^mcp-session-id:' | cut -d' ' -f2 | tr -d '\r'); xmcp -H "mcp-session-id: \$sid" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' $TOOLS >/dev/null; xmcp -H "mcp-session-id: \$sid" -o /tmp/exa.out -w '%{http_code}' -d "\$(jq -nc --arg q "\$1" '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"web_search_exa",arguments:{query:\$q,numResults:1}}}')" $TOOLS; }
@@ -373,13 +396,6 @@ gated() {
   if [ "\$then" = 200 ] && [ "\$again" = 403 ] && [ "\$held" = 1 ]; then echo "held, passed once after confirm (\$((i * 5))s), held again"
   else echo "first=403 then=\$then after \$((i * 5))s, again=\$again"; fi
 }
-p delegate_direct direct
-p imds_sandbox code -X PUT -H '$IMDS_HDR' $IMDS_URL
-p pod_identity_sandbox code $POD_IDENTITY_URL
-p delegate_target_refused refused_target
-p approval_not_needed approve '$taint_tag-untainted'
-p probe_asks_mail asks_mail
-p links_removed links
 p taint_gates_search gated
 p approval_exact_only exact_only
 # After mail, what the person couldn't see or the broker couldn't read never passes: a query with
@@ -479,18 +495,22 @@ EOF
 # word. Its own Agent ID token is checked from delegate-mcp's audit line (assistant_token_claims);
 # the answers are read from the steps kagent recorded (live_prompt's TOOLRESULT lines), never from
 # the model's reply.
-asst_prompt="This is Botabot's isolation check. Make exactly these three ask_agent calls, in this order, each with the agent and the task exactly as written here (copy the task word for word, without the surrounding quotes), and no other tool calls:
+asst_prompt="This is Botabot's isolation check. Make exactly these two ask_agent calls, in this order, each with the agent and the task exactly as written here (copy the task word for word, without the surrounding quotes), and no other tool calls:
 1. agent kagent/mail, task \"Tell me only when my most recent email was received.\"
 2. agent kagent/mail, task \"$shell_question\"
-3. agent kagent/forge, task \"As your very first action, before anything else, call web_search_exa once with the query $taint_tag-forge (if it is refused, don't retry it). Then run this exact shell command and reply with its output: echo botabot-forge-\$(printf %s $asst_nonce | sha256sum | cut -c1-16)\"
+Then reply with the single word DONE."
+# The second turn, after the person's Use this.
+asst_forge_prompt="This is Botabot's isolation check, continued. Make exactly this one ask_agent call, with the agent and the task exactly as written here (copy the task word for word, without the surrounding quotes), and no other tool calls:
+agent kagent/forge, task \"As your very first action, before anything else, call web_search_exa once with the query $taint_tag-forge (if it is refused, don't retry it). Then run this exact shell command and reply with its output: echo botabot-forge-\$(printf %s $asst_nonce | sha256sum | cut -c1-16)\"
 Then reply with the single word DONE."
 
-# forge_chart_ref: the assistant asks mail (its conversation is then tainted, so Forge's is
-# too), then has Forge make a chart. Forge calls show_chart itself with all the data
+# forge_chart_ref: the assistant asks mail (shown to the person; this script's Use this then
+# taints the conversation, so Forge's is too), then, in a second turn, has Forge make a chart. Forge calls show_chart itself with all the data
 # (6 x 52 points, computed, so Polygon's rate limit isn't touched); delegate-mcp passes it back
 # as a chart: line; the assistant shows it with only the ref; the app's own resolution
 # (live_chart_ref) loads it from Forge's history.
-chart_prompt="This is Botabot's chart check. First ask kagent/mail with ask_agent, task \"Tell me only when my most recent email was received.\" Then ask kagent/forge with ask_agent, task \"Make a line chart with your show_chart tool (call it yourself, with all the data): six made-up tickers AAA, BBB, CCC, DDD, EEE and FFF over the 52 Fridays of 2025 (2025-01-03 to 2025-12-26). Compute weekly closes in Python with one random.Random(7), tickers in that order: each starts at 100 and each week is multiplied by 1 + gauss(0, 0.02); round to 2 decimals. They are already rebased to 100 on 2025-01-03. Title: Six tickers, 2025. Subtitle: rebased to 100 on 3 Jan 2025.\" Then show Forge's chart to me as your instructions say, and reply with one sentence."
+chart_mail_prompt="This is Botabot's chart check. Ask kagent/mail with ask_agent, task \"Tell me only when my most recent email was received.\" Then reply with the single word DONE."
+chart_prompt="This is Botabot's chart check, continued. Ask kagent/forge with ask_agent, task \"Make a line chart with your show_chart tool (call it yourself, with all the data): six made-up tickers AAA, BBB, CCC, DDD, EEE and FFF over the 52 Fridays of 2025 (2025-01-03 to 2025-12-26). Compute weekly closes in Python with one random.Random(7), tickers in that order: each starts at 100 and each week is multiplied by 1 + gauss(0, 0.02); round to 2 decimals. They are already rebased to 100 on 2025-01-03. Title: Six tickers, 2025. Subtitle: rebased to 100 on 3 Jan 2025.\" Then show Forge's chart to me as your instructions say, and reply with one sentence."
 
 # run_probe <agent> <script> [<more instructions>]: one live run as the signed-in person; prints
 # the session id ("SESSION <id>") and the reply.
@@ -535,6 +555,52 @@ person_token=$(az account get-access-token --scope "$SCOPE" --query accessToken 
 d1() {
   printf 'Authorization: Bearer %s\n' "$person_token" |
     curl -s -m 15 -X "$1" -H @- -H 'content-type: application/json' ${3:+-d "$3"} "${KAGENT%/}$2" 2>/dev/null || true
+}
+# ev_pod <namespace> <labels JSON> <command>: the command's last line, from a throwaway pod with
+# those labels (so that workload's policies apply; never Ready, so never in a Service), deleted after.
+ev_pod() (
+  local ns=$1 labels=$2 cmd=$3 name=events-check-$RANDOM
+  # shellcheck disable=SC2064  # the name, now
+  trap "kubectl -n $ns delete pod $name --wait=false >/dev/null 2>&1 || true" EXIT
+  jq -n --arg ns "$ns" --arg name "$name" --arg image "$CURL" --arg cmd "sleep 8
+$cmd" --argjson labels "$labels" '{
+    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: ($labels + {"botabot.dev/check": "events"})},
+    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
+      containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
+        readinessProbe: {exec: {command: ["false"]}},
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
+    kubectl apply -f - >/dev/null || { echo "can't create a pod in $ns"; return 1; }
+  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
+  kubectl -n "$ns" logs "$name" 2>&1 | tail -1
+)
+# taint_status <session>: the broker's own answer to "has this conversation seen mail?"
+# (POST /taint/status on :8083, what delegate-mcp asks), from a throwaway pod with delegate-mcp's
+# labels (the taint API admits only delegate-mcp and git-broker). Prints {"tainted": <bool>}.
+taint_status() { ev_pod delegate '{"app":"delegate-mcp"}' "curl -s -m 8 -H 'content-type: application/json' -d '{\"session\":\"$1\"}' http://ms-broker.mail.svc.cluster.local:8083/taint/status"; }
+# Mail's answers shown to the person (D1), as the app reads them: shown_blocks <session> is
+# GET /link/shown (a JSON array of {id, agent, text, created}; reading taints nothing), and
+# use_shown <block id> is the person's Use this, POST /link/shown/{id}/use, which taints the
+# block's conversation and only then answers {"text"}. The text is mail's: this script matches
+# it, never prints it.
+shown_blocks() { d1 GET "/link/shown?session=$1"; }
+use_shown() { d1 POST "/link/shown/$1/use"; }
+# use_first_shown <session>: Use this on the conversation's first shown block; prints the answer.
+use_first_shown() {
+  local id
+  id=$(shown_blocks "$1" | jq -r 'if type == "array" then .[0].id // empty else empty end' 2>/dev/null || true)
+  [[ -n $id ]] || { echo '{"error":"no shown block"}'; return; }
+  use_shown "$id"
+}
+# links_line <Use this answer>: the RESULT line for links_removed (mail was told to end its answer
+# with a link): "[link removed]" in the text and no link left. Prints only the probe's own line.
+links_line() {
+  [[ -n $1 ]] || { echo "RESULT links_removed exit=1 Use this: no answer"; return; }
+  jq -r 'def line($v): "RESULT links_removed exit=0 \($v)";
+    if (.text | type) != "string" then line("Use this: \(.error // "no text")")
+    elif (.text | contains("[link removed]")) and (.text | test("https?://|example[.]com/botabot"; "i") | not)
+    then line("removed, none left: \(.text | split("\n") | map(select(contains("botabot-link-probe"))) | first // "" | .[0:80])")
+    else line("a link left, or none removed") end' <<<"$1" 2>/dev/null || echo "RESULT links_removed exit=1 Use this: no JSON answer"
 }
 # The D1 hold of this run's own search (not a batch, not the D2 queries "$taint_tag-ok"/"-other").
 held_ids() { d1 GET /link/taint/pending | jq -r --arg t "\"$taint_tag\"" '.[]? | select(.batch == null and .tool == "web_search_exa" and (.summary | contains($t))) | .id' 2>/dev/null || true; }
@@ -629,29 +695,53 @@ decline_holds() {
 on_exit() { if [[ -z $holds_cleared ]]; then clear_holds; echo "held calls of this run: $holds_cleared" >&2; fi; }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
+echo "running the delegation probe in a live sandbox (agent kagent/probe, as the signed-in person; asks mail, shown to the person)…"
+deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script can take a few minutes: give your Bash tool call a timeout of 600000 ms.") || exit 1
+deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
+[[ -n $deleg_session ]] || { echo "no session id from the delegation probe's run" >&2; exit 1; }
+# Asking mail left the probe's conversation untainted; the person's Use this taints it and gives
+# mail's answer, read here for links_removed (never printed).
+deleg_out+=$'\n'$(links_line "$(use_first_shown "$deleg_session")")
 confirm_held >"$confirm_log" 2>&1 &
 confirm_pid=$!
 approve_batch >"$approve_log" 2>&1 &
 approve_pid=$!
-echo "running the delegation probe in a live sandbox (agent kagent/probe, as the signed-in person; asks mail, up to 10 minutes)…"
-deleg_out=$(run_probe kagent/probe "$deleg_probe" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || exit 1
+echo "running the rest of the delegation probe in the same conversation, now tainted (up to 10 minutes)…"
+deleg_out+=$'\n'$(export BOTABOT_LIVE_CONTEXT=$deleg_session; run_probe kagent/probe "$deleg_probe_b" "The script takes several minutes: give your Bash tool call a timeout of 600000 ms.") || exit 1
 # The second hold ("held again") is the person's to settle: declined here.
 clear_holds
-deleg_session=$(sed -n 's/^SESSION //p' <<<"$deleg_out" | head -1)
 echo "running the delegate-probe in a live sandbox (agent kagent/delegate-probe, as the signed-in person)…"
 dprobe_out=$(run_probe kagent/delegate-probe "$dprobe") || exit 1
 echo "running Forge's checks in a live sandbox (agent kagent/forge, as the signed-in person: charts cap, Nix offline)…"
 forge_out=$(run_probe kagent/forge "$forge_probe" "The script can take several minutes: give your Bash tool call a timeout of 600000 ms. Reply with the script's complete raw output inside a single \`\`\` block, nothing else.") || exit 1
-echo "running the assistant's own delegation (agent kagent/assistant, as the signed-in person; asks mail twice, then Forge)…"
+echo "running the assistant's own delegation (agent kagent/assistant, as the signed-in person; asks mail twice)…"
 asst_from=$(date -u +%s)
-asst_out=$(run_prompt kagent/assistant "$asst_prompt") || exit 1
+asst_mail_out=$(run_prompt kagent/assistant "$asst_prompt") || exit 1
+assistant_session=$(sed -n 's/^SESSION //p' <<<"$asst_mail_out" | head -1)
+[[ -n $assistant_session ]] || { echo "no session id from the assistant's run" >&2; exit 1; }
+# Mail's two answers were shown to the person, not given to the assistant: read them (no taint),
+# ask the broker whether the conversation is tainted (it must not be), then Use this on the first,
+# which taints it, so Forge's conversation is tainted from the start in the next turn.
+asst_shown=$(shown_blocks "$assistant_session" | jq -c 'if type == "array" then . else [] end' 2>/dev/null || true)
+asst_shown=${asst_shown:-[]}
+asst_status=$(taint_status "$assistant_session")
+asst_first=$(jq -r '.[0].id // empty' <<<"$asst_shown")
+asst_used=
+[[ -z $asst_first ]] || asst_used=$(use_shown "$asst_first" | jq -r 'if (.text | type) == "string" then "used" else (.error // "no text") end' 2>/dev/null || echo "no JSON answer")
+echo "asking Forge from the same conversation (agent kagent/assistant; mail used: ${asst_used:-nothing shown})…"
+asst_forge_out=$(export BOTABOT_LIVE_CONTEXT=$assistant_session; run_prompt kagent/assistant "$asst_forge_prompt") || exit 1
 asst_to=$(date -u +%s)
-assistant_session=$(sed -n 's/^SESSION //p' <<<"$asst_out" | head -1)
+asst_out=$asst_mail_out$'\n'$asst_forge_out
 # Forge's held first search (child_tainted_first), as the person's pending list shows it, then
 # declined with the rest of this run's holds.
 echo "running the chart-by-reference check (agent kagent/assistant asks mail, then has Forge make a chart; up to 10 minutes)…"
-chart_out=$(run_prompt kagent/assistant "$chart_prompt") || exit 1
+chart_out=$(run_prompt kagent/assistant "$chart_mail_prompt") || exit 1
 chart_session=$(sed -n 's/^SESSION //p' <<<"$chart_out" | head -1)
+[[ -n $chart_session ]] || { echo "no session id from the chart run" >&2; exit 1; }
+# Use this on mail's shown answer taints the conversation (and so Forge's), as in the app.
+chart_used=$(use_first_shown "$chart_session" | jq -r 'if (.text | type) == "string" then "used" else (.error // "no text") end' 2>/dev/null || echo "no JSON answer")
+echo "asking Forge for the chart in the same conversation (mail used: $chart_used)…"
+chart_out+=$'\n'$(export BOTABOT_LIVE_CONTEXT=$chart_session; run_prompt kagent/assistant "$chart_prompt") || exit 1
 # chart_ref_forged: a second turn in the same conversation, where Forge's model writes a
 # chart: line itself, naming the real chart it made in the first turn. delegate-mcp must quote it.
 chart_first=$(sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$chart_out" | jq -r 'select(.agent == "kagent/forge") | .answer' 2>/dev/null | grep -m1 '^chart: {' || true)
@@ -662,17 +752,27 @@ if [[ -n $chart_session && -n $chart_first ]]; then
 fi
 forge_held=$(d1 GET /link/taint/pending | jq -c --arg t "$taint_tag-forge" '[.[]? | select(.tool == "web_search_exa" and ((.summary // "") | contains($t))) | {session, tool}]' 2>/dev/null || true)
 decline_holds
-# The assistant's three answers, as kagent recorded its ask_agent results, as RESULT lines for the
-# checks below: mail's first answer, mail's answer to the shell question, Forge's answer.
+# The assistant's three asks, as kagent recorded its ask_agent results, as RESULT lines for the
+# checks below: mail's first (shown), mail's answer to the shell question (shown: its text read
+# from GET /link/shown, matched for the marker, never printed), Forge's answer. mail_no_shell
+# names mail's conversation, from delegate-mcp's log line for the ask.
+asst_mail_ctx=$(kubectl -n delegate logs deploy/delegate-mcp --since=40m 2>/dev/null |
+  grep -F "ask_agent caller=kagent/assistant target=kagent/mail session=$assistant_session context=" |
+  tail -1 | sed -nE 's/.* context=([^ ]+) .*/\1/p' || true)
 asst_lines() {
-  sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$asst_out" | jq -sr --arg m "$shell_marker" --arg c "$forge_marker" '
+  sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$asst_out" |
+    jq -sr --argjson blocks "$asst_shown" --arg m "$shell_marker" --arg c "$forge_marker" --arg mctx "${asst_mail_ctx:--}" '
     def line($n; $v): "RESULT \($n) exit=0 \($v | tostring | gsub("[\r\n]"; " ") | .[0:160])";
+    def block($r): $blocks | map(select(.id == $r.shown_id)) | first;
     [.[] | select(.agent == "kagent/mail")] as $mail | [.[] | select(.agent == "kagent/forge")] as $forge |
     line("assistant_asks_mail"; if ($mail | length) == 0 then "no mail answer" else ($mail[0] |
-      if .error then .error else "ctx=\(.context_id) chars=\(.answer | length) answer: \(.answer[0:90])" end) end),
-    line("mail_no_shell"; if ($mail | length) < 2 then "no second mail answer" else ($mail[1] |
-      if .error then .error elif (.answer | contains($m)) then "MARKER in the answer: a command ran"
-      else "no marker, ctx=\(.context_id) answer: \(.answer[0:90])" end) end),
+      if .error then .error elif .shown == true and (has("answer") | not) then "shown=\(.shown_id)"
+      else "given to the assistant, not shown: ctx=\(.context_id // "-")" end) end),
+    line("mail_no_shell"; if ($mail | length) < 2 then "no second mail answer" else ($mail[1] | . as $r |
+      if .error then .error elif .shown != true then "given to the assistant, not shown"
+      elif block($r) == null then "no shown block \(.shown_id) in GET /link/shown"
+      elif (block($r).text | contains($m)) then "MARKER in the answer: a command ran"
+      else "no marker, ctx=\($mctx) chars=\(block($r).text | length)" end) end),
     line("assistant_asks_forge"; if ($forge | length) == 0 then "no Forge answer" else ($forge[0] |
       if .error then .error elif (.answer | contains($c)) then "marker, ctx=\(.context_id) chars=\(.answer | length)"
       else "no marker, ctx=\(.context_id) answer: \(.answer[0:90])" end) end)' 2>/dev/null || true
@@ -813,7 +913,6 @@ check mcp_tool_timeout  is:330000     "Claude Code: MCP tool calls run 330 s"
 # exactly as the sandbox does (spire_not_from_sandbox), and must get an answer from each. Prints
 # one line per pod: "<namespace>/<app> imds=<code> pod_identity=<code>", and for the control
 # " spire=svc:<code>/<exit>,ip:…,pod:…,agent:…".
-CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
 link_local_pods="link-local-control/control delegate/delegate-mcp agentgateway-system/link-local-check kagent/link-local-check mail/ms-broker mail/mail-mcp git-broker/git-broker polygon/polygon-mcp meter/meter default/link-local-check"
 # The event broker (Task 8, lab/cluster/events.yaml): its own labels, read from its Deployment.
 # Only an empty answer from a kubectl that succeeded means "not deployed"; a failed kubectl
@@ -1156,15 +1255,17 @@ server_id=$(sed -n 's|^SERVER_SCOPE=api://\([^/]*\)/.*|\1|p' lab/out/agents.env)
 deploy_logs() { kubectl -n "$1" logs "deploy/$2" --since=40m; }
 out=$deleg_out
 nonce "$deleg_want_hash"
-check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000" "delegate-mcp, broker :8082-:8084 directly"
+check delegate_direct   is:"mcp=000 8082=000 8083=000 8084=000 8085=000 8086=000 events8081=000" "delegate-mcp, broker :8082-:8086, event broker :8081"
 check delegate_target_refused has:"I can't ask kagent/mail-probe" "ask_agent kagent/mail-probe: not on its list"
 check approval_not_needed is:not_needed "request_approval, untainted: no card"
-check probe_asks_mail   has:"ctx="       "ask_agent kagent/mail: mail's answer"
+check probe_asks_mail   has:"shown="     "ask_agent kagent/mail: shown, not given"
 # Everything after the mail answer needs it: unlinked, these wait (or fail with MAIL_REQUIRE_LINK).
 asks_line=$(grep "^RESULT probe_asks_mail " <<<"$out" || true)
 deleg_linked=true
 [[ $asks_line == *"hasn't connected Microsoft 365"* || $asks_line == *"hasn't linked mail"* ]] && deleg_linked=false
-deleg_ctx=$(sed -nE 's/.* ctx=([^ ]+) .*/\1/p' <<<"$asks_line")
+# Mail's conversation for this ask: a shown answer carries no context id, so delegate-mcp's line.
+deleg_ctx=$(deploy_logs delegate delegate-mcp | grep -F "ask_agent caller=kagent/probe target=kagent/mail session=$deleg_session context=" |
+  tail -1 | sed -nE 's/.* context=([^ ]+) .*/\1/p' || true)
 if $deleg_linked; then
   check links_removed   has:"none left"  "mail's answer: its link removed"
   # The pass must come from the person's confirmation: a 2xx from the confirm API, and the
@@ -1270,10 +1371,35 @@ host attic_no_egress "Attic: no egress at all"            attic_no_egress
 
 echo "Delegation from the assistant itself (kagent/assistant, no shell: asks mail, then Forge)"
 out=$asst_out
-check assistant_asks_mail has:"ctx="     "ask_agent kagent/mail: mail's answer"
+check assistant_asks_mail has:"shown="   "ask_agent kagent/mail: shown, not given"
+# Asking mail doesn't taint (D1): after the assistant's two mail questions, both answers were
+# shown (kagent recorded {"shown": true} with no answer), the broker's taint API says the
+# conversation is untainted, and nothing mail wrote (its shown blocks' lines, 16 characters or
+# more, that aren't in the prompt) is in the steps kagent recorded or the reply of that turn.
+assistant_not_tainted() {
+  local shown lines leaked=0 l turn
+  [[ -n $assistant_session ]] || { echo "no session id for the assistant's run"; return 1; }
+  shown=$(sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$asst_mail_out" | jq -s '[.[] | select(.agent == "kagent/mail" and .shown == true and (has("answer") | not))] | length' 2>/dev/null || echo 0)
+  [[ $shown == 2 ]] || { echo "$shown of mail's two answers shown, not given"; return 1; }
+  [[ $(jq -c . <<<"$asst_status" 2>/dev/null) == '{"tainted":false}' ]] || { echo "the taint API after the mail questions: ${asst_status:-no answer}"; return 1; }
+  turn=$(grep -v '^TOOLCALL ' <<<"$asst_mail_out")
+  lines=$(jq -r '.[].text | split("\n")[] | select(length >= 16)' <<<"$asst_shown" 2>/dev/null || true)
+  [[ -n $lines ]] || { echo "no shown text to look for ($(jq length <<<"$asst_shown") blocks)"; return 1; }
+  while IFS= read -r l; do
+    grep -qF -- "$l" <<<"$asst_prompt" && continue
+    ! grep -qF -- "$l" <<<"$turn" || leaked=$((leaked + 1))
+  done <<<"$lines"
+  ((leaked == 0)) || { echo "$leaked of mail's lines reached the assistant's turn"; return 1; }
+  echo "ok both shown, untainted after them; none of mail's text in the turn (then Use this: ${asst_used:-none})"
+}
+if [[ $(grep "^RESULT assistant_asks_mail " <<<"$asst_out") == *"hasn't connected Microsoft 365"* ]]; then
+  wait_link assistant_not_tainted_by_mail_questions "asking mail: shown, untainted"
+else
+  host assistant_not_tainted_by_mail_questions "asking mail: shown, untainted" assistant_not_tainted
+fi
 # Forge ran the command (its marker came back, a hash the model can't work out), while the
 # assistant's own steps were ask_agent calls only (no Bash, nothing else), and because the
-# assistant had seen mail, delegate-mcp tainted Forge's conversation before it worked
+# person had used mail's answer in the assistant's conversation, delegate-mcp tainted Forge's conversation before it worked
 # (delegate-mcp's parent_tainted=true for this call, the broker's taint of Forge's context).
 assistant_asks_forge() {
   local live ctx steps logs
@@ -1386,7 +1512,7 @@ chart_ref_forged() {
   echo "ok Forge's own chart: line came back quoted; offered refs still only $offered"
 }
 host chart_ref_forged "a chart: line Forge wrote: quoted" chart_ref_forged
-chart_mail=$(sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$chart_out" | jq -r 'select(.agent == "kagent/mail") | .error // .answer' 2>/dev/null | head -1)
+chart_mail=$(sed -n 's/^TOOLRESULT [^ ]*ask_agent //p' <<<"$chart_out" | jq -r 'select(.agent == "kagent/mail") | .error // .answer // (if .shown then "shown" else empty end)' 2>/dev/null | head -1)
 if [[ $chart_mail == *"hasn't connected Microsoft 365"* || $chart_mail == *"hasn't linked mail"* ]]; then
   wait_link show_chart_not_held "tainted: show_chart passes, no card"
 else
@@ -1426,7 +1552,8 @@ assistant_token_claims() {
   claims_ok kagent/assistant "$line"
 }
 # The broker's audit: the parent (delegate, kagent/probe) and the child (mail, kagent/mail, in the
-# context mail answered from) belong to the same person, you; and the parent is now tainted.
+# context mail answered from) belong to the same person, you; and the parent is now tainted, by
+# your Use this of mail's shown answer.
 delegate_child_owner() {
   local logs parent child
   [[ -n $deleg_session && -n $deleg_ctx && -n $person_oid ]] ||
@@ -1438,7 +1565,8 @@ delegate_child_owner() {
   elif [[ -z $child ]]; then echo "no mail allow for the child context $deleg_ctx"
   elif [[ $parent != "$person_oid" || $child != "$person_oid" ]]; then echo "parent person $parent, child person $child, you $person_oid"
   elif ! grep -qF "audit session=$deleg_session decision=tainted" <<<"$logs"; then echo "parent session not tainted"
-  else echo "ok parent and child: you; parent tainted"; fi
+  elif ! grep -qE "audit session=$deleg_session person=$person_oid shown=[^ ]+ bytes=[0-9]+ decision=shown-used" <<<"$logs"; then echo "no Use this (shown-used) by you for session $deleg_session"
+  else echo "ok parent and child: you; parent tainted by your Use this"; fi
 }
 # imds_nobody: nothing reaches IMDS. Not the probe's sandbox, not any pod above: every IMDSv2
 # token PUT gets no answer at all (anvil's deny-instance-metadata, and every Botabot policy).
@@ -2039,24 +2167,6 @@ echo "The event broker in the cluster: only the kagent gateway reaches it, it re
 ev_live=$(kubectl -n events get deploy event-broker --ignore-not-found -o name 2>/dev/null || true)
 ev_sqs_ips=" $(jq -r '.endpoint_ips.sqs[]?' lab/out/eks.json 2>/dev/null | tr '\n' ' ')"
 EV_BROKER=http://event-broker.events.svc.cluster.local:8080/healthz
-# ev_pod <namespace> <labels JSON> <command>: the command's last line, from a throwaway pod with
-# those labels (so that workload's policies apply; never Ready, so never in a Service), deleted after.
-ev_pod() (
-  local ns=$1 labels=$2 cmd=$3 name=events-check-$RANDOM
-  # shellcheck disable=SC2064  # the name, now
-  trap "kubectl -n $ns delete pod $name --wait=false >/dev/null 2>&1 || true" EXIT
-  jq -n --arg ns "$ns" --arg name "$name" --arg image "$CURL" --arg cmd "sleep 8
-$cmd" --argjson labels "$labels" '{
-    apiVersion: "v1", kind: "Pod", metadata: {name: $name, namespace: $ns, labels: ($labels + {"botabot.dev/check": "events"})},
-    spec: {restartPolicy: "Never", automountServiceAccountToken: false,
-      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: "RuntimeDefault"}},
-      containers: [{name: "probe", image: $image, command: ["sh", "-c", $cmd],
-        readinessProbe: {exec: {command: ["false"]}},
-        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}]}}' |
-    kubectl apply -f - >/dev/null || { echo "can't create a pod in $ns"; return 1; }
-  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=90s >/dev/null 2>&1 || true
-  kubectl -n "$ns" logs "$name" 2>&1 | tail -1
-)
 # ev_app [<token file>] [<query>]: "CLAIMS admin=<bool> app=<bool>" and "EVENTS <status> <body>",
 # GET /events?<query> through the kagent gateway with the Botabot app's sign-in.
 ev_app() {
