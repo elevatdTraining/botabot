@@ -4,7 +4,11 @@
 //!
 //! - `GET /link/ember/cards`: the caller's Open cards, each `{id, ember, summary, channel,
 //!   draft_text, hold: {start, end} | null, state}`.
-//! - `POST /link/ember/cards/{id}/approve {text?}`: `text` (Edit) replaces the draft first.
+//!   `draft_hash` is the lowercase sha256 hex of `draft_text` (of `""` when null).
+//! - `POST /link/ember/cards/{id}/approve {seen, text?}`: `seen` is the card's `draft_hash` as
+//!   listed, required: if the ember rewrote the draft since, it's 409 `the draft changed since you
+//!   looked` and nothing is sent. `text` (Edit) replaces the draft first. A mail card whose text
+//!   was never recorded can only be approved with an edit.
 //!   - **Mail:** the ember has no `Mail.Send`. "Botabot approvals" (`APPROVALS_APP_ID`, its only
 //!     grant `Mail.Send.Shared`) gets a token on the sponsor's behalf, from the sponsor's own
 //!     Microsoft 365 link (none: 403, the unlinked message), and sends the ember's draft from the
@@ -18,9 +22,14 @@
 //! - `POST /link/ember/cards/{id}/decline`: the hold and the mail draft are deleted with the
 //!   ember's token (already gone is fine).
 //!
+//! A mail draft that's no longer a draft (Graph: 404, or `isDraft` false), read before the send
+//! or after a send's 404, was sent by an earlier approve whose answer was lost: the card is
+//! recorded Approved and the answer says `already_sent: true`.
+//!
 //! Once only: each runs under the lock of the card's thread (the one the ember's tools take), and
 //! only on an Open card. The Graph call comes first; only when it succeeds is the new state saved.
-//! A failure leaves the card Open (502) to try again; a settled card is 409. A card with no draft
+//! A failure leaves the card Open (502) to try again; a settled card is 409. The locked part runs
+//! in its own task, so a caller hanging up mid-way can't leave a sent card unrecorded. A card with no draft
 //! yet is 409 `nothing to send yet`.
 //!
 //! One audit line per request (ember, card, sponsor, decision); never a token, the draft's text
@@ -34,6 +43,7 @@ use axum::response::{IntoResponse, Response};
 use connector_core::Secret;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::authz::{AGENT_REFUSED, Denied, EXPIRED, NOT_SET_UP, UNLINKED, approvals_token_for};
 use crate::ember_store::{Card, CardState, Channel, Draft, Request};
@@ -43,6 +53,8 @@ use crate::{Broker, Ember, LinkStore, error_json};
 pub const NO_CARD: &str = "no such card";
 pub const NOTHING_TO_SEND: &str = "nothing to send yet";
 pub const RECIPIENTS_CHANGED: &str = "the draft's recipients changed";
+pub const DRAFT_CHANGED: &str = "the draft changed since you looked";
+pub const EDIT_FIRST: &str = "open the draft and edit it before approving";
 
 fn audit(ember: &str, card: &str, sponsor: &str, decision: &str) {
     let card: String = card.chars().take(64).collect();
@@ -60,19 +72,31 @@ fn fail(status: StatusCode, msg: &str, decision: &'static str) -> Answer {
     Answer { status, msg: msg.to_string(), decision }
 }
 
+/// The draft's text as the sponsor is shown it (`None`: none, or a mail draft whose text was
+/// never recorded).
+fn draft_text(card: &Card) -> Option<&str> {
+    match &card.draft {
+        Some(Draft::Mail { text, .. }) if !text.is_empty() => Some(text),
+        Some(Draft::Chat { text }) => Some(text),
+        _ => None,
+    }
+}
+
+/// `draft_hash`: lowercase sha256 hex of the draft's text as shown (of `""` when there is none).
+/// Approve must send it back as `seen`: what the sponsor approves is what they were shown.
+pub fn draft_hash(card: &Card) -> String {
+    hex::encode(Sha256::digest(draft_text(card).unwrap_or("").as_bytes()))
+}
+
 /// What the app shows of a card.
 fn view(card: &Card, channel: Option<Channel>) -> Value {
-    let draft_text = match &card.draft {
-        Some(Draft::Mail { text, .. }) if !text.is_empty() => json!(text),
-        Some(Draft::Chat { text }) => json!(text),
-        _ => Value::Null,
-    };
     json!({
         "id": card.id,
         "ember": card.ember,
         "summary": card.summary,
         "channel": channel,
-        "draft_text": draft_text,
+        "draft_text": draft_text(card),
+        "draft_hash": draft_hash(card),
         "hold": card.hold.as_ref().map(|h| json!({"start": h.start, "end": h.end})),
         "state": card.state,
     })
@@ -104,22 +128,23 @@ pub(crate) async fn list<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers:
     axum::Json(out).into_response()
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveBody {
+    /// The `draft_hash` of the card as the sponsor was shown it.
+    seen: String,
     #[serde(default)]
     text: Option<String>,
 }
 
-/// The edit, trimmed: not empty, at most [`BODY_CHARS`]. No body (or `{}`) is no edit.
-fn edit(body: &[u8]) -> Result<Option<String>, Answer> {
-    let parsed = if body.iter().all(u8::is_ascii_whitespace) {
-        ApproveBody::default()
-    } else {
-        serde_json::from_slice::<ApproveBody>(body)
-            .map_err(|_| fail(StatusCode::BAD_REQUEST, "expected {} or {\"text\": \"...\"}", "deny-invalid"))?
-    };
-    let Some(text) = parsed.text else { return Ok(None) };
+/// The approve's body: `seen`, and the edit (trimmed: not empty, at most [`BODY_CHARS`]).
+fn approve_body(body: &[u8]) -> Result<(String, Option<String>), Answer> {
+    let parsed = serde_json::from_slice::<ApproveBody>(body).map_err(|_| {
+        let msg = "expected {\"seen\": \"<the card's draft_hash>\"} or {\"seen\": \"...\", \"text\": \"...\"}";
+        fail(StatusCode::BAD_REQUEST, msg, "deny-invalid")
+    })?;
+    let seen = parsed.seen.trim().to_ascii_lowercase();
+    let Some(text) = parsed.text else { return Ok((seen, None)) };
     let text = text.trim();
     if text.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "the reply is empty", "deny-invalid"));
@@ -131,7 +156,7 @@ fn edit(body: &[u8]) -> Result<Option<String>, Answer> {
             "deny-invalid",
         ));
     }
-    Ok(Some(text.to_string()))
+    Ok((seen, Some(text.to_string())))
 }
 
 /// A card's request and ember, once the card is found to be the caller's.
@@ -160,6 +185,11 @@ async fn target<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Result<Targ
     let Some(ember) = b.config().embers.get(&card.ember).cloned() else {
         return Err(fail(StatusCode::BAD_GATEWAY, "this card's ember isn't registered with the broker", "error-ember"));
     };
+    // The ember's sponsor changed since the card was made: nobody settles it.
+    if ember.sponsor_oid != card.sponsor_oid {
+        let msg = "this card's ember has another sponsor now";
+        return Err(fail(StatusCode::CONFLICT, msg, "deny-sponsor-changed"));
+    }
     Ok(Target { request, ember })
 }
 
@@ -281,20 +311,56 @@ pub(crate) async fn approve<S: LinkStore>(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    finish(&who.oid, &id, "approved", approve_inner(&b, &who.oid, &id, &body).await)
+    // In its own task: a caller who hangs up after the send can't stop the card being recorded.
+    let (b2, oid, id2) = (b.clone(), who.oid.clone(), id.clone());
+    let settled = tokio::spawn(async move { approve_inner(&b2, &oid, &id2, &body).await }).await;
+    finish(&who.oid, &id, "approved", settled.unwrap_or_else(|e| Err(task_failed(e))))
+}
+
+fn task_failed(e: tokio::task::JoinError) -> (String, Answer) {
+    log::error!("ember cards: the task failed: {e}");
+    ("-".to_string(), fail(StatusCode::BAD_GATEWAY, "the broker failed: try again", "error-task"))
+}
+
+/// Whether Graph's answer for the draft (`None`: 404) says it's no longer a draft: it was sent.
+fn sent_already(draft: Option<&Value>) -> bool {
+    draft.is_none_or(|d| d["isDraft"] == false)
+}
+
+/// The draft (`None`: Graph has no such message).
+async fn read_draft<S: LinkStore>(b: &Broker<S>, token: &Secret, path: &str) -> Result<Option<Value>, Answer> {
+    let url = format!("{}/v1.0{path}", b.config().graph_base_url.trim_end_matches('/'));
+    let select = [("$select", "isDraft,toRecipients,ccRecipients,bccRecipients")];
+    match graph_call(b, token, reqwest::Method::GET, &url, &select, None).await {
+        Ok(v) => Ok(Some(v)),
+        Err(GraphFail { status: Some(404), .. }) => Ok(None),
+        Err(e) => Err(graph_failed(e)),
+    }
 }
 
 async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, body: &[u8]) -> Settled {
     let none = |a: Answer| ("-".to_string(), a);
-    let text = edit(body).map_err(none)?;
+    let (seen, text) = approve_body(body).map_err(none)?;
     let t = target(b, oid, id).await.map_err(none)?;
     let name = t.ember.name.clone();
     let at = |a: Answer| (name.clone(), a);
     let lock = b.ember_locks.get(&t.request.lock_key());
     let _held = lock.lock().await;
     let mut card = open_now(b, id).await.map_err(at)?;
+    if card.draft.is_none() {
+        return Err(at(fail(StatusCode::CONFLICT, NOTHING_TO_SEND, "deny-no-draft")));
+    }
+    if text.is_none() && draft_text(&card).is_none() {
+        // A mail draft whose text was never recorded: the sponsor hasn't seen what it says.
+        return Err(at(fail(StatusCode::CONFLICT, EDIT_FIRST, "deny-unseen-draft")));
+    }
+    // What the sponsor saw, even when editing: the ember may have rewritten it since.
+    if seen != draft_hash(&card) {
+        return Err(at(fail(StatusCode::CONFLICT, DRAFT_CHANGED, "deny-draft-changed")));
+    }
+    let mut already_sent = false;
     match (t.request.channel, card.draft.clone()) {
-        (_, None) => return Err(at(fail(StatusCode::CONFLICT, NOTHING_TO_SEND, "deny-no-draft"))),
+        (_, None) => unreachable!("checked above"),
         (Channel::Mail, Some(Draft::Mail { message_id, text: drafted })) => {
             // The sponsor's own link first: unlinked, nothing is touched.
             let approvals = approvals_token_for(b, oid).await.map_err(|d| at(denied(d)))?;
@@ -314,13 +380,27 @@ async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, bo
                 save(b, &card, "the draft was edited").await.map_err(at)?;
                 text_now = text;
             }
-            let select = [("$select", "toRecipients,ccRecipients,bccRecipients")];
-            let draft = graph(b, &token, reqwest::Method::GET, &draft_path, &select, None).await.map_err(at)?;
-            if !only_to(&draft, &t.request.sender_address) {
+            let draft = read_draft(b, &token, &draft_path).await.map_err(at)?;
+            if sent_already(draft.as_ref()) {
+                // An earlier approve sent it and couldn't record it: record it now.
+                already_sent = true;
+            } else if !draft.as_ref().is_some_and(|d| only_to(d, &t.request.sender_address)) {
                 return Err(at(fail(StatusCode::CONFLICT, RECIPIENTS_CHANGED, "deny-recipients-changed")));
+            } else {
+                let send = format!("/users/{}/messages/{}/send", seg(&t.ember.address), seg(&message_id));
+                let url = format!("{}/v1.0{send}", b.config().graph_base_url.trim_end_matches('/'));
+                match graph_call(b, &approvals, reqwest::Method::POST, &url, &[], None).await {
+                    Ok(_) => {}
+                    // Gone: sent by an approve whose answer was lost, if Graph says it's no draft.
+                    Err(e @ GraphFail { status: Some(404), .. }) => {
+                        if !sent_already(read_draft(b, &token, &draft_path).await.map_err(at)?.as_ref()) {
+                            return Err(at(graph_failed(e)));
+                        }
+                        already_sent = true;
+                    }
+                    Err(e) => return Err(at(graph_failed(e))),
+                }
             }
-            let send = format!("/users/{}/messages/{}/send", seg(&t.ember.address), seg(&message_id));
-            graph(b, &approvals, reqwest::Method::POST, &send, &[], None).await.map_err(at)?;
             card.draft = Some(Draft::Mail { message_id, text: text_now });
         }
         (Channel::Chat, Some(Draft::Chat { text: drafted })) => {
@@ -338,7 +418,11 @@ async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, bo
     }
     card.state = CardState::Approved;
     save(b, &card, "the reply was sent").await.map_err(at)?;
-    Ok((name, view(&card, Some(t.request.channel))))
+    let mut v = view(&card, Some(t.request.channel));
+    if already_sent {
+        v["already_sent"] = json!(true);
+    }
+    Ok((name, v))
 }
 
 pub(crate) async fn decline<S: LinkStore>(
@@ -350,7 +434,9 @@ pub(crate) async fn decline<S: LinkStore>(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    finish(&who.oid, &id, "declined", decline_inner(&b, &who.oid, &id).await)
+    let (b2, oid, id2) = (b.clone(), who.oid.clone(), id.clone());
+    let settled = tokio::spawn(async move { decline_inner(&b2, &oid, &id2).await }).await;
+    finish(&who.oid, &id, "declined", settled.unwrap_or_else(|e| Err(task_failed(e))))
 }
 
 async fn decline_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Settled {

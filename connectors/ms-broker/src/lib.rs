@@ -268,6 +268,13 @@ impl Config {
         if !plain_id(&approvals_app_id) {
             bail!("APPROVALS_APP_ID must be an appId");
         }
+        if !approvals_app_id.is_empty()
+            && (approvals_app_id == agent_ids.blueprint
+                || agent_ids.map.values().any(|a| *a == approvals_app_id)
+                || embers.iter().any(|e| e.identity == approvals_app_id))
+        {
+            bail!("APPROVALS_APP_ID must be its own agent identity, not the blueprint, an agent's or an ember's");
+        }
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,

@@ -1483,6 +1483,10 @@ fn embers_registry_reads_ids_and_configmap() {
         ("PERSON_CLIENTS", Some(clients)),
     ]));
     assert!(e.is_err(), "approvals accepted as a person's client");
+    // ...nor the blueprint, an agent's identity or an ember's.
+    for taken in ["0b1c-bp", "aa-1", NAVI_ID] {
+        assert!(with(Some(taken)).is_err(), "APPROVALS_APP_ID={taken} accepted");
+    }
     let c = with(Some(" aa-7 ")).unwrap();
     assert_eq!(c.approvals_app_id, "aa-7");
     let navi = c.embers.get("navi").unwrap();
@@ -4216,8 +4220,18 @@ impl NaviLab {
         send(link_router(self.lab.broker.clone()), method, path, token.as_deref(), body).await
     }
 
+    /// An approve as `oid`; with no `seen` in `body`, the card's `draft_hash` as it is now (as if
+    /// the sponsor had just listed it).
     async fn approve(&self, oid: &str, card: &str, body: Option<Value>) -> Reply {
-        self.person_call(Some(oid), "POST", &format!("/link/ember/cards/{card}/approve"), body).await
+        let mut body = body.unwrap_or_else(|| json!({}));
+        if body.get("seen").is_none() {
+            let seen = match self.lab.broker.card(card).await.unwrap() {
+                Some(c) => crate::ember_cards::draft_hash(&c),
+                None => hex::encode(Sha256::digest(b"")),
+            };
+            body["seen"] = json!(seen);
+        }
+        self.person_call(Some(oid), "POST", &format!("/link/ember/cards/{card}/approve"), Some(body)).await
     }
 
     async fn decline(&self, oid: &str, card: &str) -> Reply {
@@ -4253,6 +4267,7 @@ async fn only_sponsor_sees_cards() {
         json!([{
             "id": "card-1", "ember": "navi", "summary": "Jamie wants lunch Thursday; held 12-1.", "channel": "mail",
             "draft_text": "Thursday 12:00 works.",
+            "draft_hash": hex::encode(Sha256::digest(b"Thursday 12:00 works.")),
             "hold": {"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z"}, "state": "open",
         }])
     );
@@ -4518,4 +4533,145 @@ async fn edit_then_approve_sends_edited_text() {
         assert_eq!(e.approve(SPONSOR_OID, "card-1", Some(body)).await.status, StatusCode::BAD_REQUEST);
     }
     assert!(e.graph.calls().is_empty());
+}
+
+#[tokio::test]
+async fn approve_pins_what_the_sponsor_saw() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let listed = n.person_call(Some(SPONSOR_OID), "GET", "/link/ember/cards", None).await.json();
+    let seen = listed[0]["draft_hash"].as_str().unwrap().to_string();
+    // Jamie writes again; Navi wakes and rewrites the draft before Sam clicks Approve.
+    n.tool("navi", "navi_draft_reply", json!({"text": "Friday instead, and cc pat."})).await.unwrap();
+    for body in [json!({"seen": seen}), json!({"seen": seen, "text": "Thursday 12:00 works."})] {
+        let r = n.approve(SPONSOR_OID, "card-1", Some(body)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+        assert_eq!(r.json()["error"], "the draft changed since you looked");
+    }
+    assert!(n.sends().is_empty());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    // `seen` is required.
+    for body in ["{}", r#"{"text": "x"}"#, ""] {
+        let r = send(
+            link_router(n.lab.broker.clone()),
+            "POST",
+            "/link/ember/cards/card-1/approve",
+            Some(&botabot(SPONSOR_OID)),
+            body.into(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
+    }
+    // Listed again, Sam sees the new text, and approves that.
+    let listed = n.person_call(Some(SPONSOR_OID), "GET", "/link/ember/cards", None).await.json();
+    assert_eq!(listed[0]["draft_text"], "Friday instead, and cc pat.");
+    let seen = listed[0]["draft_hash"].clone();
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", Some(json!({"seen": seen}))).await.status, StatusCode::OK);
+    assert_eq!(n.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn approve_of_an_unrecorded_mail_text_needs_an_edit() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let card = n.stored("card-1").await;
+    let blank = Card { draft: Some(Draft::Mail { message_id: "draft-1".into(), text: String::new() }), ..card };
+    n.lab.broker.put_card(&blank).await.unwrap();
+    let listed = n.person_call(Some(SPONSOR_OID), "GET", "/link/ember/cards", None).await.json();
+    assert_eq!(listed[0]["draft_text"], Value::Null);
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (StatusCode::CONFLICT, json!("open the draft and edit it before approving"))
+    );
+    assert!(n.graph.calls().is_empty());
+    let r = n.approve(SPONSOR_OID, "card-1", Some(json!({"seen": listed[0]["draft_hash"], "text": "Thursday?"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(n.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn card_of_an_ember_with_a_new_sponsor_is_refused() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let card = n.stored("card-1").await;
+    n.lab.broker.put_card(&Card { sponsor_oid: JAMIE_OID.into(), ..card }).await.unwrap();
+    n.lab.linked(JAMIE_OID).await;
+    assert_eq!(n.approve(JAMIE_OID, "card-1", None).await.status, StatusCode::CONFLICT);
+    assert_eq!(n.decline(JAMIE_OID, "card-1").await.status, StatusCode::CONFLICT);
+    assert!(n.graph.calls().is_empty());
+}
+
+#[tokio::test]
+async fn approve_survives_a_caller_hanging_up() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.delay("POST", NAVI_SEND, Duration::from_millis(400));
+    // The app gives up while the send is in flight.
+    let gave_up = tokio::time::timeout(Duration::from_millis(150), n.approve(SPONSOR_OID, "card-1", None)).await;
+    assert!(gave_up.is_err(), "answered before the send finished");
+    for _ in 0..40 {
+        if n.stored("card-1").await.state == CardState::Approved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(n.stored("card-1").await.state, CardState::Approved);
+    assert_eq!(n.sends().len(), 1);
+    // A decline that's dropped still finishes too.
+    let d = navi_lab().await.with_card(Channel::Mail).await;
+    d.graph.delay("DELETE", DRAFT_1, Duration::from_millis(400));
+    assert!(tokio::time::timeout(Duration::from_millis(150), d.decline(SPONSOR_OID, "card-1")).await.is_err());
+    for _ in 0..40 {
+        if d.stored("card-1").await.state == CardState::Declined {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(d.stored("card-1").await.state, CardState::Declined);
+}
+
+#[tokio::test]
+async fn approve_records_a_send_whose_answer_was_lost() {
+    let ok = json!({"isDraft": true, "toRecipients": [{"emailAddress": {"address": JAMIE_UPN}}]});
+    let gone = json!({"error": {"code": "ErrorItemNotFound"}});
+    // The send 404s, and the draft is gone: it was sent. Approved, `already_sent`.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer_once("GET", DRAFT_1, 200, ok.clone());
+    n.graph.answer_once("GET", DRAFT_1, 404, gone.clone());
+    n.graph.answer("POST", NAVI_SEND, 404, gone.clone());
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!((r.json()["already_sent"].clone(), r.json()["state"].clone()), (json!(true), json!("approved")));
+    assert_eq!(n.sends().len(), 1);
+    assert_eq!(n.stored("card-1").await.state, CardState::Approved);
+    // ...or Graph still has it but not as a draft.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer_once("GET", DRAFT_1, 200, ok.clone());
+    n.graph.answer_once("GET", DRAFT_1, 200, json!({"isDraft": false}));
+    n.graph.answer("POST", NAVI_SEND, 404, gone.clone());
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!((r.status, r.json()["already_sent"].clone()), (StatusCode::OK, json!(true)));
+    // A retry after a lost answer: the read before the send finds it gone. Nothing is sent again.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer("GET", DRAFT_1, 404, gone.clone());
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!((r.status, r.json()["already_sent"].clone()), (StatusCode::OK, json!(true)), "{}", r.body);
+    assert!(n.sends().is_empty());
+    assert_eq!(n.stored("card-1").await.state, CardState::Approved);
+    // The send 404s but it's still a draft: a failure, and the card stays Open.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer("GET", DRAFT_1, 200, ok.clone());
+    n.graph.answer("POST", NAVI_SEND, 404, gone);
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    // A normal approve says nothing of it.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!((r.status, r.json().get("already_sent").cloned()), (StatusCode::OK, None));
 }

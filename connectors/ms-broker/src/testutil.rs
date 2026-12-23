@@ -497,6 +497,9 @@ pub struct GraphCall {
     pub bearer: String,
 }
 
+/// Answers used once each, in order.
+pub type Queue = std::collections::VecDeque<(u16, Value)>;
+
 /// A fake Microsoft Graph: records every request and answers from [`FakeGraph::answers`] by
 /// `(method, path)`; otherwise a POST gets 201 `{"id": "<path's last segment>-<n>"}` (for
 /// `createReply`, `draft-<n>`), a PATCH 200 `{}`, a GET 200 `{"value": []}`.
@@ -505,12 +508,25 @@ pub struct FakeGraph {
     pub calls: Mutex<Vec<GraphCall>>,
     /// (method, path) -> (status, body).
     pub answers: Mutex<HashMap<(String, String), (u16, Value)>>,
+    /// (method, path) -> answers used once each, in order, before `answers`.
+    pub queued: Mutex<HashMap<(String, String), Queue>>,
+    /// (method, path) -> how long to wait before answering.
+    pub delays: Mutex<HashMap<(String, String), std::time::Duration>>,
     n: AtomicUsize,
 }
 
 impl FakeGraph {
     pub fn answer(&self, method: &str, path: &str, status: u16, body: Value) {
         self.answers.lock().unwrap().insert((method.into(), path.into()), (status, body));
+    }
+
+    /// `(status, body)` for the next `method path` only (then the next queued, then [`answer`]).
+    pub fn answer_once(&self, method: &str, path: &str, status: u16, body: Value) {
+        self.queued.lock().unwrap().entry((method.into(), path.into())).or_default().push_back((status, body));
+    }
+
+    pub fn delay(&self, method: &str, path: &str, d: std::time::Duration) {
+        self.delays.lock().unwrap().insert((method.into(), path.into()), d);
     }
 
     pub fn calls(&self) -> Vec<GraphCall> {
@@ -544,7 +560,13 @@ pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
                     body,
                     bearer,
                 });
-                let answer = fake.answers.lock().unwrap().get(&(method.to_string(), path.clone())).cloned();
+                let key = (method.to_string(), path.clone());
+                let delay = fake.delays.lock().unwrap().get(&key).copied();
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                let once = fake.queued.lock().unwrap().get_mut(&key).and_then(|q| q.pop_front());
+                let answer = once.or_else(|| fake.answers.lock().unwrap().get(&key).cloned());
                 let (status, body) = match answer {
                     Some(a) => a,
                     None => {
