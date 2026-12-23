@@ -118,6 +118,14 @@ class EmberTest(unittest.TestCase):
             self.assertNotIn("brief", json.loads(c["data"]["ember.json"]))
             self.assertEqual(json.loads(c["data"]["ember.json"])["sponsor_name"], "Sam")
 
+    def test_ember_files_are_the_ones_with_front_matter(self):
+        files = ember.ember_files(here)
+        self.assertIn("navi.md", files)
+        self.assertNotIn("m365-setup.md", files)
+        self.assertNotIn("preamble.md", files)
+        for f in files:
+            ember.parse(here / f)
+
 
 if __name__ == "__main__":
     unittest.main()

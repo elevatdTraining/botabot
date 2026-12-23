@@ -54,6 +54,14 @@ def _value(raw):
     return re.split(r"\s+#", raw, maxsplit=1)[0].strip()
 
 
+def ember_files(directory=here):
+    """The ember files in a directory: every *.md that starts with a `---` line, but the shared
+    preamble (other notes there, such as m365-setup.md, are not embers). lab/tofu/embers.tf
+    selects with the same rule."""
+    return sorted(p.name for p in pathlib.Path(directory).glob("*.md")
+                  if p.name != "preamble.md" and p.read_text().startswith("---\n"))
+
+
 def parse(path):
     text = pathlib.Path(path).read_text()
     m = re.match(r"---\n(.*?)\n---[ \t]*\n?(.*)\Z", text, re.S)

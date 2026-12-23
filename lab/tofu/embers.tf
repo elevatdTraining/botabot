@@ -23,9 +23,14 @@ variable "ember_license_sku" {
 }
 
 locals {
-  # Every lab/embers/*.md but the shared preamble. Front matter is plain YAML between the
-  # first two `---` lines: {name, sponsor, kind, listens, can}.
-  ember_files = [for f in fileset("${path.module}/../embers", "*.md") : f if f != "preamble.md"]
+  # Every lab/embers/*.md that starts with a `---` line (front matter), but the shared
+  # preamble; other .md files there (m365-setup.md) are notes, not embers. Same rule as
+  # ember.py's ember_files. Front matter is plain YAML between the first two `---` lines:
+  # {name, sponsor, kind, listens, can}.
+  ember_files = [
+    for f in fileset("${path.module}/../embers", "*.md") : f
+    if f != "preamble.md" && startswith(file("${path.module}/../embers/${f}"), "---\n")
+  ]
   embers = {
     for f in local.ember_files :
     lower(yamldecode(split("---", file("${path.module}/../embers/${f}"))[1]).name) =>
