@@ -157,10 +157,14 @@ impl<S: LinkStore> Broker<S> {
         if let Some(t) = Held::fresh(&held) {
             return Ok(t);
         }
-        let t1 = self.t1(&self.agents, &format!("ember/{name}"), identity).await?;
+        let t1 = self.t1_coded(&self.agents, &format!("ember/{name}"), identity).await.map_err(|(e, n)| {
+            let e = with_number(e, n);
+            log::warn!("ember T1 refused: ember={name}: {e:?}");
+            e
+        })?;
         let t2 = self.t2(ember, &t1).await?;
         let reply = self
-            .token_post(&[
+            .token_post_coded(&[
                 ("grant_type", USER_FIC_GRANT),
                 ("client_id", identity),
                 ("client_assertion_type", JWT_BEARER_ASSERTION),
@@ -172,13 +176,14 @@ impl<S: LinkStore> Broker<S> {
             .await;
         let reply = match reply {
             Ok(r) => r,
-            Err(e) => {
-                log::warn!("ember token refused: ember={name} user={oid} scope={scope}: {e:?}");
+            Err((e, number)) => {
                 if matches!(&e, TokenError::Grant(_)) {
                     // Entra no longer takes the T2: fetch a new one next time.
                     *self.ember_tokens.t2.get(identity.to_string()).lock().await = None;
                 }
-                return Err(self.ember_refusal(identity, e).await);
+                let e = with_number(self.ember_refusal(identity, e).await, number);
+                log::warn!("ember token refused: ember={name} user={oid} scope={scope}: {e:?}");
+                return Err(e);
             }
         };
         log::info!("ember token issued: ember={name} user={oid} scope={scope}");
@@ -196,7 +201,7 @@ impl<S: LinkStore> Broker<S> {
             return Ok(t);
         }
         let reply = self
-            .token_post(&[
+            .token_post_coded(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", identity),
                 ("client_assertion_type", JWT_BEARER_ASSERTION),
@@ -206,9 +211,10 @@ impl<S: LinkStore> Broker<S> {
             .await;
         let reply = match reply {
             Ok(r) => r,
-            Err(e) => {
+            Err((e, number)) => {
+                let e = with_number(self.ember_refusal(identity, e).await, number);
                 log::warn!("ember T2 refused: ember={}: {e:?}", ember.name);
-                return Err(self.ember_refusal(identity, e).await);
+                return Err(e);
             }
         };
         let token = reply.access_token.clone();
@@ -232,6 +238,20 @@ impl<S: LinkStore> Broker<S> {
     }
 }
 
+/// `e`'s code with Entra's AADSTS number after it (`invalid_grant (AADSTS700211)`): which of
+/// the chain's many `invalid_grant`s it was. Only the number, never the description.
+fn with_number(e: TokenError, number: Option<u64>) -> TokenError {
+    let Some(n) = number else { return e };
+    let add = |code: String| if code.contains("AADSTS") { code } else { format!("{code} (AADSTS{n})") };
+    match e {
+        TokenError::Grant(c) => TokenError::Grant(add(c)),
+        TokenError::Consent(c) => TokenError::Consent(add(c)),
+        TokenError::NotSetUp(c) => TokenError::NotSetUp(add(c)),
+        TokenError::Refused(c) => TokenError::Refused(add(c)),
+        TokenError::Unreachable(c) => TokenError::Unreachable(c),
+    }
+}
+
 /// `ms-broker ember-check <name> [scope]`: signs in as the ember's agent user and describes the
 /// token, `upn=… oid=… scp=… aud=…`, from its claims (decoded, not verified: Entra just issued
 /// it). Never the token itself.
@@ -247,6 +267,14 @@ pub async fn check<S: LinkStore>(broker: &Broker<S>, name: &str, scope: Option<&
         .and_then(|p| URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok())
         .and_then(|p| serde_json::from_slice(&p).ok())
         .ok_or_else(|| TokenError::Refused("the token is not a JWT".into()))?;
+    // Entra signed in someone, but not the agent user EMBER_IDS names: say so, don't describe it.
+    let oid = claims["oid"].as_str().unwrap_or("-");
+    if oid != ember.user_oid {
+        return Err(TokenError::NotSetUp(format!(
+            "the token is for oid {oid}, not {name}'s agent user {} (EMBER_IDS)",
+            ember.user_oid
+        )));
+    }
     let claim = |k: &str| match &claims[k] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => "-".into(),

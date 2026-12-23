@@ -218,14 +218,24 @@ impl<S: LinkStore> Broker<S> {
 
     /// T1 for the agent identity `identity`: the blueprint's token, pointed at that identity.
     pub(crate) async fn t1(&self, agents: &Agents, agent: &str, identity: &str) -> Result<Secret, TokenError> {
+        self.t1_coded(agents, agent, identity).await.map_err(|(e, _)| e)
+    }
+
+    /// [`Broker::t1`], with a refusal's AADSTS number ([`Broker::token_post_coded`]).
+    pub(crate) async fn t1_coded(
+        &self,
+        agents: &Agents,
+        agent: &str,
+        identity: &str,
+    ) -> Result<Secret, (TokenError, Option<u64>)> {
         let slot = agents.t1.get(identity.to_string());
         let mut held = slot.lock().await;
         if let Some(t) = Held::fresh(&held) {
             return Ok(t);
         }
-        let assertion = agents.credential.assertion().await?;
+        let assertion = agents.credential.assertion().await.map_err(|e| (e, None))?;
         let reply: TokenReply = self
-            .token_post(&[
+            .token_post_coded(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", &agents.ids.blueprint),
                 ("client_assertion_type", JWT_BEARER_ASSERTION),
@@ -234,13 +244,14 @@ impl<S: LinkStore> Broker<S> {
                 ("fmi_path", identity),
             ])
             .await
-            .map_err(|e| {
+            .map_err(|(e, number)| {
                 log::warn!("agent T1 refused: agent={agent}: {e:?}");
                 // A failed T1 is the broker's setup, never the person's grant.
-                match e {
+                let e = match e {
                     TokenError::Grant(code) | TokenError::Consent(code) => TokenError::Refused(code),
                     other => other,
-                }
+                };
+                (e, number)
             })?;
         let token = reply.access_token.clone();
         *held = Some(Held::new(reply.access_token, reply.expires_in));

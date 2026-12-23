@@ -406,6 +406,15 @@ impl<S: LinkStore> Broker<S> {
 
     /// Posts `body` as it stands to the tenant's token endpoint, and reads the reply.
     pub(crate) async fn token_post(&self, body: &[(&str, &str)]) -> Result<TokenReply, TokenError> {
+        self.token_post_coded(body).await.map_err(|(e, _)| e)
+    }
+
+    /// [`Broker::token_post`], with a refusal's first AADSTS number (`error_codes`) beside the
+    /// error: a number, safe to show, unlike the description.
+    pub(crate) async fn token_post_coded(
+        &self,
+        body: &[(&str, &str)],
+    ) -> Result<TokenReply, (TokenError, Option<u64>)> {
         let c = &self.config;
         let resp = self
             .http
@@ -414,11 +423,11 @@ impl<S: LinkStore> Broker<S> {
             .send()
             .await
             // without_url: the URL carries nothing secret, but keep the text short.
-            .map_err(|e| TokenError::Unreachable(e.without_url().to_string()))?;
+            .map_err(|e| (TokenError::Unreachable(e.without_url().to_string()), None))?;
         let status = resp.status().as_u16();
-        let data = identity::read_capped(resp, 1 << 20).await.map_err(TokenError::Unreachable)?;
+        let data = identity::read_capped(resp, 1 << 20).await.map_err(|e| (TokenError::Unreachable(e), None))?;
         if status >= 500 {
-            return Err(TokenError::Unreachable(format!("Entra returned {status}")));
+            return Err((TokenError::Unreachable(format!("Entra returned {status}")), None));
         }
         #[derive(Deserialize)]
         struct Raw {
@@ -434,17 +443,19 @@ impl<S: LinkStore> Broker<S> {
             error_codes: Vec<serde_json::Value>,
         }
         let raw: Raw = serde_json::from_slice(&data)
-            .map_err(|_| TokenError::Unreachable(format!("Entra returned {status} with no JSON")))?;
+            .map_err(|_| (TokenError::Unreachable(format!("Entra returned {status} with no JSON")), None))?;
         if status != 200 || !raw.error.is_empty() || raw.access_token.is_empty() {
             let code = if raw.error.is_empty() { format!("HTTP {status}") } else { raw.error };
             // AADSTS65001: nobody consented for this client to this scope.
             let no_consent = raw.error_codes.iter().any(|c| c.as_u64() == Some(65001));
+            let number = raw.error_codes.iter().find_map(|c| c.as_u64());
             // Only the error code, never its description (it can quote what was sent).
-            return Err(match code.as_str() {
+            let e = match code.as_str() {
                 _ if no_consent => TokenError::Consent(format!("{code} (AADSTS65001)")),
                 "invalid_grant" | "interaction_required" | "consent_required" => TokenError::Grant(code),
                 _ => TokenError::Refused(code),
-            });
+            };
+            return Err((e, number));
         }
         Ok(TokenReply {
             access_token: Secret::new(raw.access_token),

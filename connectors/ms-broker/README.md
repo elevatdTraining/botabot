@@ -43,7 +43,13 @@ against the tenant.
   (`mail-link-*`) are never read: people link again.
 - `src/link.rs`: the link routes and the confirmation routes. `src/authz.rs`: ext_authz for both
   purposes. `src/lib.rs`: settings, `Purpose`, the token endpoint client, the per-person token
-  slots. `src/main.rs`: the five listeners.
+  slots. `src/main.rs`: the five listeners, and `ember-check`.
+- `src/ember.rs`: the embers (agents with an agent user of their own, like Navi,
+  `navi@insightfullens.com`) and their sign-in, with no stored secret: T1 (as above), then T2 (the
+  agent identity's own `client_credentials`, T1 as its assertion, for
+  `api://AzureADTokenExchange/.default`), then `user_fic` (T1 as the client's assertion, T2 as
+  `user_federated_identity_credential`, `username=<the agent user's UPN>`). T1 and T2 are cached
+  per agent identity, the agent user's token per (ember, scope).
 
 ## Purposes
 
@@ -121,6 +127,8 @@ together: the broker refuses to start with any of them missing or blank.
 | `MAIL_AGENTS` | the `mail` purpose's callers; default `kagent/mail,kagent/mail-probe`. The actor token's audience is shared with other services, so this keeps a mail token from any agent with a way to send data out |
 | `DELEGATE_FROM` | the `delegate` purpose's callers; default `kagent/assistant,kagent/probe` |
 | `CHARTS_FROM` | the agents that may call a tool on the tools gateway's charts route (ext_authz asked on `/charts`, `lab/cluster/charts.yaml`): `show_chart`; default `kagent/assistant,kagent/forge` (the lab also sets it, `lab/cluster/mail.yaml`; the code default takes effect at the next ms-broker build). Never held after mail (not outbound) |
+| `EMBER_IDS` | `<name>=<agent identity appId>:<agent user oid>`, comma-separated (`lab/out/embers.env`): the embers. Optional; blank is none |
+| `EMBERS_DIR` | where the embers' ConfigMaps (`ember.py render`, key `ember.json`) are mounted as `<name>.json`; default `/etc/embers`. Every ember in `EMBER_IDS` must have one, or the broker won't start |
 | `STORE_NAMESPACE` | where links live; default the pod's own namespace |
 | `TOKEN_BASE_URL` | test override for `https://login.microsoftonline.com` (may be `http`) |
 | `LINK_ADDR`, `AUTHZ_ADDR`, `DELEGATE_AUTHZ_ADDR`, `TAINT_ADDR`, `TOOLS_AUTHZ_ADDR` | default `0.0.0.0:8080`, `:8081`, `:8082`, `:8083`, `:8084` |
@@ -131,6 +139,16 @@ Gone with Agent ID: `MAIL_TENANT_ID`, `MAIL_CLIENT_ID`, `MAIL_CLIENT_SECRET`, `M
 
 The pod needs a Role with `secrets: get, create, update, delete` in its namespace, and the
 projected `kagent-invocation` token, as `lab/cluster/git-broker.yaml` has.
+
+## Checking an ember's sign-in
+
+    kubectl --context anvil-lab -n mail exec deploy/ms-broker -- /ms-broker ember-check navi [scope]
+
+starts no listener: it signs in as the ember's agent user (scope default
+`https://graph.microsoft.com/.default`) and prints `upn=… oid=… scp=… aud=…` from the token's
+claims, never the token. It fails if the token's `oid` isn't the agent user `EMBER_IDS` names. On a
+refusal it exits 1 with Entra's error code and AADSTS number, e.g. `invalid_grant (AADSTS700211)`
+(never the description).
 
 ## Test
 

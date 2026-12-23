@@ -1137,7 +1137,9 @@ fn embers_dir(files: &[(&str, Value)]) -> std::path::PathBuf {
 async fn ember_lab() -> Lab {
     let dir = embers_dir(&[("navi", navi_json())]);
     let embers = Embers::load(&format!("navi={NAVI_ID}:{NAVI_OID}"), &dir).unwrap();
-    lab_custom(Duration::from_secs(600), |c| c.embers = embers).await
+    let lab = lab_custom(Duration::from_secs(600), |c| c.embers = embers).await;
+    lab.entra.agent_users.lock().unwrap().insert(NAVI_UPN.into(), NAVI_OID.into());
+    lab
 }
 
 impl Lab {
@@ -1251,15 +1253,42 @@ async fn ember_refusals_map_like_agent_token() {
     // Entra stops taking the T1 (invalid_client at step 2 or 3): it's fetched again next time.
     lab.entra.t1s.lock().unwrap().clear();
     let r = lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await;
-    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_client"), "{r:?}");
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_client (AADSTS700024)"), "{r:?}");
     lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await.unwrap();
     let t1_requests = lab.entra.requests.lock().unwrap().iter().filter(|f| f.get("fmi_path").is_some()).count();
     assert_eq!(t1_requests, 2, "a new T1 after invalid_client");
     // Entra stops taking the T2: a step-3 invalid_grant drops it, and is never "link again".
     lab.entra.t2s.lock().unwrap().clear();
     let r = lab.ember("navi", "https://graph.microsoft.com/Mail.Send").await;
-    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_grant"), "{r:?}");
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c.starts_with("invalid_grant")), "{r:?}");
     lab.ember("navi", "https://graph.microsoft.com/Mail.Send").await.unwrap();
+}
+
+#[tokio::test]
+async fn ember_refusal_names_the_aadsts_number() {
+    testutil::log_lines();
+    let lab = ember_lab().await;
+    lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    // The stub refuses an unknown T2 with `error_codes: [700211]`.
+    lab.entra.t2s.lock().unwrap().clear();
+    let r = crate::ember::check(&lab.broker, "navi", Some("https://graph.microsoft.com/Mail.Send")).await;
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_grant (AADSTS700211)"), "{r:?}");
+    let lines = testutil::log_lines();
+    let logged: Vec<&String> = lines.iter().filter(|l| l.contains("ember token refused: ember=navi")).collect();
+    assert!(logged.iter().any(|l| l.contains("AADSTS700211")), "{logged:?}");
+    assert!(lines.iter().all(|l| !l.contains("AADSTS700211: no")), "never the description");
+}
+
+#[tokio::test]
+async fn ember_check_refuses_another_users_token() {
+    let lab = ember_lab().await;
+    lab.entra.agent_users.lock().unwrap().insert(NAVI_UPN.into(), "someone-else".into());
+    let r = crate::ember::check(&lab.broker, "navi", None).await;
+    let Err(TokenError::NotSetUp(msg)) = &r else { panic!("{r:?}") };
+    assert!(msg.contains("someone-else") && msg.contains(NAVI_OID), "{msg}");
+    for s in lab.entra.secrets.lock().unwrap().iter() {
+        assert!(!msg.contains(s.as_str()));
+    }
 }
 
 #[tokio::test]
@@ -1268,7 +1297,7 @@ async fn ember_check_prints_only_the_claims() {
     let line = crate::ember::check(&lab.broker, "navi", None).await.unwrap();
     assert_eq!(
         line,
-        format!("upn={NAVI_UPN} oid=oid-{NAVI_UPN} scp=Calendars.ReadWrite Mail.Send aud=https://graph.microsoft.com")
+        format!("upn={NAVI_UPN} oid={NAVI_OID} scp=Calendars.ReadWrite Mail.Send aud=https://graph.microsoft.com")
     );
     assert_eq!(lab.entra.requests.lock().unwrap()[2]["scope"], GRAPH_DEFAULT, "the default scope");
     for s in lab.entra.secrets.lock().unwrap().iter() {

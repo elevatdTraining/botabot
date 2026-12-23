@@ -233,6 +233,8 @@ pub struct FakeEntra {
     pub t2s: Mutex<HashMap<String, String>>,
     /// An agent user's token (`user_fic`) -> (agent identity, username, scope).
     pub fics: Mutex<HashMap<String, (String, String, String)>>,
+    /// Agent user UPN -> its oid, as the token says (`oid-<upn>` when not here).
+    pub agent_users: Mutex<HashMap<String, String>>,
     /// Agent identities with no delegated permission grant: their OBO fails with AADSTS65001.
     pub no_consent: Mutex<HashSet<String>>,
     /// code -> who signs in, the link's PKCE challenge, the audience of the token it redeems for.
@@ -450,8 +452,9 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
                 return bad("invalid_grant", 65001);
             }
             let n = fake.n.fetch_add(1, Ordering::SeqCst);
+            let oid = fake.agent_users.lock().unwrap().get(user).cloned().unwrap_or_else(|| format!("oid-{user}"));
             let t = jwt(json!({
-                "aud": "https://graph.microsoft.com", "upn": user, "oid": format!("oid-{user}"),
+                "aud": "https://graph.microsoft.com", "upn": user, "oid": oid,
                 "scp": "Calendars.ReadWrite Mail.Send", "azp": agent, "n": n,
             }));
             fake.secrets.lock().unwrap().push(t.clone());
