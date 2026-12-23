@@ -12,7 +12,7 @@
 # (blueprint's SPIRE credential → agent identity → user_fic), so no secret exists anywhere.
 #
 # And one identity that is not an ember: "Botabot approvals" (botabot-lab-approvals), the only
-# thing that sends an ember's approved mail, as the sponsor (Mail.Send, plus Teams messages to the sponsor).
+# thing that sends an ember's approved mail, as the sponsor (Mail.Send, and Teams replies from the sponsor: ChatMessage.Send, Chat.Create).
 #
 # The agent identities and agent users are made by agentid.sh (see agents.tf for why).
 
