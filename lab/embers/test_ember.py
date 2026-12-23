@@ -29,7 +29,14 @@ class EmberTest(unittest.TestCase):
         e = ember.parse(NAVI)
         self.assertEqual(e["address"], "navi@insightfullens.com")
         self.assertEqual(e["can"], ["read_freebusy", "hold_tentative", "draft_reply", "message_sponsor"])
-        self.assertEqual(sorted(e), ["address", "brief", "can", "kind", "listens", "name", "sponsor"])
+        self.assertEqual(sorted(e), ["address", "brief", "can", "kind", "listens", "name", "sponsor", "sponsor_name"])
+        self.assertEqual(e["sponsor_name"], "Sam")
+
+    def test_sponsor_name_is_optional_and_checked(self):
+        self.assertNotIn("sponsor_name", ember.parse(write(GOOD)))
+        for bad in ['""', "[a, b]", "x" * 101, '"Sam\tX"']:
+            with self.assertRaises(ember.EmberError, msg=bad):
+                ember.parse(write(GOOD.replace("kind:", f"sponsor_name: {bad}\nkind:")))
 
     def test_can_outside_menu_fails(self):
         with self.assertRaisesRegex(ember.EmberError, "send_mail"):
@@ -80,6 +87,7 @@ class EmberTest(unittest.TestCase):
             self.assertEqual(c["metadata"]["name"], "ember-navi")
             self.assertEqual(c["metadata"]["labels"], {"botabot.dev/ember": "true"})
             self.assertNotIn("brief", json.loads(c["data"]["ember.json"]))
+            self.assertEqual(json.loads(c["data"]["ember.json"])["sponsor_name"], "Sam")
 
 
 if __name__ == "__main__":

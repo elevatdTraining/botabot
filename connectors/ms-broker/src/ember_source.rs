@@ -69,6 +69,8 @@ pub const EMBER_NAMESPACE: &str = "kagent";
 const MAIL_DELTA: &str = "mailFolders/inbox/messages/delta";
 /// The sponsor's Inbox's `source` record: `<ember>:` and this.
 const SPONSOR_INBOX: &str = "sponsor_inbox";
+/// Asked of every mail delta page: a large Inbox's first sync catches up in fewer pages.
+const DELTA_PAGE_SIZE: &str = "odata.maxpagesize=100";
 /// The longest RFC 5322 line, and so the longest `Message-ID` taken.
 const MAX_MESSAGE_ID: usize = 998;
 const MAIL_SELECT: &str = "id,from,subject,conversationId,receivedDateTime,internetMessageId";
@@ -184,6 +186,7 @@ async fn graph_get<S: LinkStore>(
     token: &Secret,
     url: &str,
     query: &[(&str, &str)],
+    prefer: Option<&str>,
 ) -> anyhow::Result<Value> {
     let base = graph_base(broker);
     if !url.starts_with(&base) {
@@ -193,6 +196,9 @@ async fn graph_get<S: LinkStore>(
     let mut req = broker.http.get(url).header(reqwest::header::AUTHORIZATION, auth);
     if !query.is_empty() {
         req = req.query(query);
+    }
+    if let Some(p) = prefer {
+        req = req.header("Prefer", p);
     }
     let resp = req.send().await.map_err(|e| anyhow!("Graph unreachable: {}", e.without_url()))?;
     let status = resp.status().as_u16();
@@ -300,7 +306,7 @@ async fn authenticated_internal<S: LinkStore>(
     id: &str,
 ) -> anyhow::Result<bool> {
     let url = format!("{}{}/messages/{}", graph_base(broker), mailbox.root, seg(id));
-    let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")]).await {
+    let m = match graph_get(broker, token, &url, &[("$select", "internetMessageHeaders")], None).await {
         Ok(m) => m,
         Err(e) if graph_status(&e) == Some(404) => return Ok(false),
         Err(e) => return Err(e),
@@ -335,8 +341,8 @@ async fn poll_mail<S: LinkStore>(
     let mut resynced = false;
     for _ in 0..MAX_PAGES {
         let got = match &place.mail_delta {
-            Some(link) => graph_get(broker, token, link, &[]).await,
-            None => graph_get(broker, token, &first, &[("$select", MAIL_SELECT)]).await,
+            Some(link) => graph_get(broker, token, link, &[], Some(DELTA_PAGE_SIZE)).await,
+            None => graph_get(broker, token, &first, &[("$select", MAIL_SELECT)], Some(DELTA_PAGE_SIZE)).await,
         };
         let page = match got {
             Ok(p) => p,
@@ -413,7 +419,7 @@ async fn poll_chats<S: LinkStore>(
 ) -> anyhow::Result<usize> {
     let base = graph_base(broker);
     let q = [("$expand", "lastMessagePreview"), ("$orderby", "lastMessagePreview/createdDateTime desc")];
-    let page = graph_get(broker, token, &format!("{base}me/chats"), &q).await?;
+    let page = graph_get(broker, token, &format!("{base}me/chats"), &q, None).await?;
     let mut posted = 0;
     for chat in page["value"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let (chat_id, last) = (chat["id"].as_str().unwrap_or(""), &chat["lastMessagePreview"]);
@@ -440,7 +446,7 @@ async fn poll_chats<S: LinkStore>(
         if fresh && message && !sponsor_chat && !from_sponsor && !sender.is_empty() && sender != ember.user_oid {
             // A chat message names its sender by oid only: their UPN, to check the domain.
             let path = format!("{base}users/{}", seg(sender));
-            let upn = match graph_get(broker, token, &path, &[("$select", "userPrincipalName")]).await {
+            let upn = match graph_get(broker, token, &path, &[("$select", "userPrincipalName")], None).await {
                 Ok(user) => user["userPrincipalName"].as_str().unwrap_or("").to_string(),
                 // Not a user the ember can see (an external, federated sender): untrusted.
                 Err(e) if matches!(graph_status(&e), Some(403 | 404)) => String::new(),
@@ -587,6 +593,12 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
             return another_copy(b, &checked, e, r).await;
         }
     }
+    // Mail from the sponsor's Inbox has no subject in its event: the request gets the real one
+    // (ms-broker's store only), or the wake fails and the event broker tries again.
+    let subject = match checked.source {
+        Source::SponsorInbox => sponsor_subject(b, ember, &ids("message_id")).await?,
+        Source::NaviMail | Source::NaviChat => e.data.title.clone().unwrap_or_default(),
+    };
     let token = b.ember_token(ember, &b.config().server_default_scope()).await.map_err(|err| {
         log::warn!("ember wake: ember={} token refused: {err:?}", ember.name);
         WakeError(StatusCode::BAD_GATEWAY, "the ember couldn't sign in".into(), "error-token")
@@ -619,7 +631,7 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
         channel: checked.channel,
         sender_oid: ids("sender_oid"),
         sender_address: ids("sender_address").to_lowercase(),
-        subject: e.data.title.clone().unwrap_or_default(),
+        subject,
         received: e.time.clone(),
         message_id: ids("message_id"),
         source: checked.source,
@@ -652,6 +664,20 @@ async fn wake_inner<S: LinkStore>(b: &Broker<S>, w: &WakeBody) -> Result<(Status
     let session = request.session;
     b.store().put_record(WOKE, &e.id, &json!({ "session": session })).await.map_err(store_failed)?;
     Ok((StatusCode::ACCEPTED, json!({"decision": "woke", "session": session})))
+}
+
+/// The subject of mail `id` in the sponsor's Inbox, read as the ember (cleaned as an event title).
+async fn sponsor_subject<S: LinkStore>(b: &Broker<S>, ember: &Ember, id: &str) -> Result<String, WakeError> {
+    let token = b.ember_token(ember, GRAPH_SCOPE).await.map_err(|err| {
+        log::warn!("ember wake: ember={} Graph token refused: {err:?}", ember.name);
+        WakeError(StatusCode::BAD_GATEWAY, "the ember couldn't sign in".into(), "error-token")
+    })?;
+    let url = format!("{}{}/messages/{}", graph_base(b), Mailbox::sponsor_inbox(ember).root, seg(id));
+    let m = graph_get(b, &token, &url, &[("$select", "subject")], None).await.map_err(|err| {
+        log::warn!("ember wake: ember={} the mail's subject couldn't be read: {err:#}", ember.name);
+        WakeError(StatusCode::BAD_GATEWAY, "Graph gave no subject".into(), "error-graph")
+    })?;
+    Ok(events::clean_title(m["subject"].as_str().unwrap_or("")))
 }
 
 /// The wake of a mail whose other copy already made request `r`: no second session, request or

@@ -11,6 +11,8 @@ import json, pathlib, re, sys
 here = pathlib.Path(__file__).parent
 TENANT = "insightfullens.com"
 KEYS = {"name", "sponsor", "kind", "listens", "can"}
+OPTIONAL = {"sponsor_name"}  # the sponsor's display name ("Mail in Sam's Inbox"); else ms-broker uses the address
+MAX_SPONSOR_NAME = 100
 LISTENS = {"mail.received", "chat.message"}
 # Per kind, the fixed permission menu: a file can only narrow it.
 MENUS = {"calendar": ["read_freebusy", "hold_tentative", "draft_reply", "message_sponsor"]}
@@ -61,7 +63,7 @@ def parse(path):
         key = key.strip()
         if not sep or not re.fullmatch(r"[a-z_]+", key):
             raise EmberError(f"cannot read front matter line: {line}")
-        if key not in KEYS:
+        if key not in KEYS | OPTIONAL:
             raise EmberError(f"unknown key: {key}")
         if key in fields:
             raise EmberError(f"duplicate key: {key}")
@@ -86,8 +88,15 @@ def parse(path):
     for c in fields["can"]:
         if c not in MENUS[kind]:
             raise EmberError(f"can: {c} is not on the {kind} menu ({', '.join(MENUS[kind])})")
-    return {"name": name, "address": f"{name.lower()}@{TENANT}", "sponsor": sponsor, "kind": kind,
-            "listens": fields["listens"], "can": fields["can"], "brief": brief.strip()}
+    e = {"name": name, "address": f"{name.lower()}@{TENANT}", "sponsor": sponsor, "kind": kind,
+         "listens": fields["listens"], "can": fields["can"], "brief": brief.strip()}
+    if "sponsor_name" in fields:
+        sn = fields["sponsor_name"]
+        if (not isinstance(sn, str) or not sn.strip() or len(sn) > MAX_SPONSOR_NAME
+                or any(not c.isprintable() for c in sn)):
+            raise EmberError(f"sponsor_name must be a short line of text: {sn!r}")
+        e["sponsor_name"] = sn.strip()
+    return e
 
 
 def render(path):

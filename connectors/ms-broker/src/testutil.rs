@@ -495,6 +495,8 @@ pub struct GraphCall {
     pub body: Value,
     /// The bearer token it carried.
     pub bearer: String,
+    /// Its `Prefer` header (`""` when none).
+    pub prefer: String,
 }
 
 /// Answers used once each, in order.
@@ -551,6 +553,7 @@ pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
                     .and_then(|v| v.strip_prefix("Bearer "))
                     .unwrap_or("")
                     .to_string();
+                let prefer = headers.get("prefer").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 let path = uri.path().to_string();
                 let query = uri.query().unwrap_or("").replace('+', " ");
                 let query = percent_encoding::percent_decode_str(&query).decode_utf8_lossy().into_owned();
@@ -561,6 +564,7 @@ pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
                     query,
                     body,
                     bearer,
+                    prefer,
                 });
                 let key = (method.to_string(), path.clone());
                 let delay = fake.delays.lock().unwrap().get(&key).copied();

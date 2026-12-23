@@ -4224,6 +4224,9 @@ async fn sponsor_inbox_delta_is_polled() {
     let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
     assert_eq!(calls.len(), 1);
     assert!(tokens.contains(&calls[0].bearer));
+    // Both mailboxes ask for big pages, so a large Inbox's first sync catches up sooner.
+    assert_eq!(calls[0].prefer, "odata.maxpagesize=100");
+    assert_eq!(l.n.graph_calls("GET", DELTA)[0].prefer, "odata.maxpagesize=100");
     assert!(
         calls[0].query.contains("$select=id,from,subject,conversationId,receivedDateTime,internetMessageId"),
         "{}",
@@ -4244,6 +4247,7 @@ async fn sponsor_inbox_delta_is_polled() {
     assert_eq!(l.poll().await, 0);
     let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
     assert!(calls[1].query.contains("$deltatoken=sam-1"), "{}", calls[1].query);
+    assert_eq!(calls[1].prefer, "odata.maxpagesize=100", "on the delta link too");
     l.n.graph.answer("GET", SPONSOR_DELTA, 410, json!({"error": {"code": "syncStateNotFound"}}));
     assert!(ember_source::poll(&l.n.lab.broker, &l.navi()).await.is_err());
     let calls = l.n.graph_calls("GET", SPONSOR_DELTA);
@@ -4423,6 +4427,7 @@ async fn one_request_for_both_copies() {
     assert_eq!((r.message_id.as_str(), r.thread.as_str()), ("s-1", "conv-s"));
     assert_eq!(r.session, "session-navi");
     assert_eq!(r.internet_message_id.as_deref(), Some("<lunch@insightfullens.com>"));
+    assert_eq!(r.subject, "Lunch?", "a takeover keeps the real subject");
     let cards = broker.cards().await.unwrap();
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0].id, first["card"].as_str().unwrap());
@@ -4439,7 +4444,7 @@ async fn one_request_for_both_copies() {
     assert!(broker.request("m365:navi:n-2").await.unwrap().is_none());
     let r = broker.request("m365:navi:s-2").await.unwrap().unwrap();
     assert_eq!((r.source, r.message_id.as_str(), r.thread.as_str()), (Source::SponsorInbox, "s-2", "conv-s2"));
-    assert_eq!(r.subject, "Mail in Sam's Inbox");
+    assert_ne!(r.subject, "Mail in Sam's Inbox", "never the placeholder");
 
     // Another sender reusing the Message-ID is not a copy: its own request, and the first keeps it.
     let mut pat = mail_from("pat@insightfullens.com", "s-5", "conv-s5");
@@ -4494,6 +4499,37 @@ async fn sponsor_inbox_event_has_no_subject() {
     assert_eq!(e["data"]["title"], "Mail in Sam's Inbox");
     assert!(!e.to_string().contains("Secret"), "{e}");
     assert_eq!(e["subject"], "navi", "the CloudEvent subject is the ember, never the mail's");
+}
+
+#[tokio::test]
+async fn sponsor_inbox_request_has_the_real_subject() {
+    let l = source_lab().await;
+    const SAM_MSG: &str = "/v1.0/users/sam@insightfullens.com/messages/s-1";
+    let e = events::m365::sponsor_mail_event("navi", &mail_from(JAMIE_UPN, "s-1", "conv-s"), "Sam");
+    assert!(!serde_json::to_string(&e).unwrap().contains("Lunch"), "the event has no subject");
+    // Graph can't say: the wake fails (the event broker tries again), and stores no placeholder.
+    l.n.graph.answer("GET", SAM_MSG, 503, json!({"error": {"code": "serviceUnavailable"}}));
+    assert_eq!(l.wake(json!({"ember": "navi", "event": e.clone()})).await.0, 502);
+    assert!(l.n.lab.broker.request("m365:navi:s-1").await.unwrap().is_none());
+    assert!(l.gateway.creates().is_empty() && l.gateway.sends().is_empty());
+    // Graph answers: the request has the mail's subject, read as Navi from Sam's mailbox.
+    l.n.graph.answer(
+        "GET",
+        SAM_MSG,
+        200,
+        json!({"id": "s-1", "subject": "Lunch?\u{202E}", "body": {"contentType": "text", "content": "Thursday?"}}),
+    );
+    assert_eq!(l.wake(json!({"ember": "navi", "event": e})).await.0, 202);
+    let r = l.n.lab.broker.request("m365:navi:s-1").await.unwrap().unwrap();
+    assert_eq!((r.source, r.subject.as_str()), (Source::SponsorInbox, "Lunch?"));
+    let asked = l.n.graph_calls("GET", SAM_MSG);
+    assert!(asked[1].query.contains("$select=subject"), "{}", asked[1].query);
+    assert!(l.n.navi_tokens().contains(&asked[1].bearer));
+    let v = l.n.tool("navi", "navi_read_request", json!({})).await.unwrap();
+    assert_eq!(v["subject"], "Lunch?");
+    assert_eq!(v["body"], "Thursday?");
+    // The event the ingest would hold still has none.
+    assert!(l.ingest.events().iter().all(|e| !e.to_string().contains("Lunch")));
 }
 
 // --- Task 8: the sponsor's cards: approve (via Botabot approvals), edit, decline ----------------
