@@ -153,7 +153,11 @@ scheduling assistant), described by one file, `lab/embers/navi.md`.
   kagent route's `/link/` prefix (`/link/ember/cards`, `…/{id}/approve|decline|dismiss`,
   `/link/ember/mine`, `/link/shown`, `/link/shown/{id}/use`; ms-broker `:8080`). delegate-mcp
   posts a mail answer for the person to `POST /shown` on the taint API (`:8083`), which it could
-  already reach.
+  already reach. Approve carries a second token in `X-Botabot-Approval-Token`: the person's own
+  token for the blueprint (`api://<blueprint>/access_as_user`, `approval_scope` in auth.json),
+  acquired for that click; "Botabot approvals" exchanges it, never the bearer (whose audience is
+  the server API, which an agent identity refuses). The kagent route's `/link/` rule has no header
+  filter, so it reaches the broker as sent.
 
 `python3 lab/cluster/egress.py --check` asserts the three ports' callers (read from the ingress
 policies in `lab/cluster/*.yaml`) and that the event broker reaches nothing else in the cluster but
@@ -268,7 +272,9 @@ Sandboxes never reach the controller itself: trusted-proxy mode would believe an
 sent. They get `kagent-runtime.yaml`'s gateway instead, and the NetworkPolicy above admits
 Substrate except its egress path (apply `kagent-runtime.yaml` before switching the helm values).
 
-Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`.
+Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`, and, to
+approve an ember's cards, `"approval_scope": "api://<blueprint appId>/access_as_user"` (lab/tofu
+writes it into `lab/out/botabot-auth.json`).
 
 The kagent route also forwards `/api/kagent.api.v1.ScheduledRunService/`, so Botabot's Schedules page
 can reach kagent's scheduled runs (gRPC-Web over HTTP/1.1) with the same sign-in. Each schedule

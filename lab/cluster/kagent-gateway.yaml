@@ -59,7 +59,8 @@ spec:
     # /link/m365/unlink, /link/taint/pending, /link/taint/confirm, /link/taint/summary (below), and
     # the embers' person routes (Navi's cards for the sponsor and the pinned assistant's mail
     # answers): /link/ember/cards, /link/ember/cards/{id}/approve|decline|dismiss,
-    # /link/ember/mine, /link/shown, /link/shown/{id}/use, all under the /link/ prefix. The
+    # /link/ember/mine, /link/shown, /link/shown/{id}/use, all under the /link/ prefix (no header
+    # filter: approve's X-Botabot-Approval-Token must reach the broker as sent). The
     # old /mail/* paths stay as aliases for older app builds. Nothing else of the broker is
     # published: only its :8080 listener is a backend here (the embers' tools, :8085, are the
     # tools gateway's, embers.yaml; wake, :8086, is the event broker's alone).

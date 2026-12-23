@@ -349,6 +349,20 @@ resource "azuread_application" "botabot" {
       }
     }
   }
+
+  # The Agent ID blueprint's access_as_user (agents.tf): the app's approval token, sent with each
+  # approve of an ember's card; "Botabot approvals" (an agent identity) takes only an assertion
+  # issued to the blueprint for its on-behalf-of exchange.
+  required_resource_access {
+    resource_app_id = local.blueprint_app_id
+    resource_access {
+      id   = random_uuid.blueprint_scope.result
+      type = "Scope"
+    }
+  }
+
+  # The blueprint's scope must exist before an app may require it.
+  depends_on = [msgraph_update_resource.blueprint_api]
 }
 
 resource "azuread_service_principal" "botabot" {
@@ -367,6 +381,14 @@ resource "azuread_service_principal_delegated_permission_grant" "botabot_server"
   service_principal_object_id          = azuread_service_principal.botabot.object_id
   resource_service_principal_object_id = azuread_service_principal.server.object_id
   claim_values                         = ["access_as_user"]
+}
+
+# The approval token (api://<blueprint>/access_as_user), as the link client's grant (link.tf).
+resource "azuread_service_principal_delegated_permission_grant" "botabot_blueprint" {
+  service_principal_object_id          = azuread_service_principal.botabot.object_id
+  resource_service_principal_object_id = data.msgraph_resource.blueprint_principal.output.id
+  claim_values                         = ["access_as_user"]
+  depends_on                           = [msgraph_update_resource.blueprint_api]
 }
 
 resource "azuread_service_principal_delegated_permission_grant" "botabot_agent" {
@@ -422,6 +444,8 @@ resource "local_file" "botabot_auth" {
     agent_scopes = {
       for k, a in local.agent_outputs : a.agent => a.scope
     }
+    # The approval token's scope (src/auth.rs approval_scope): approving an ember's card.
+    approval_scope = "api://${local.blueprint_app_id}/access_as_user"
   })
 }
 
