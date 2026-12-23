@@ -15,6 +15,8 @@
 //!   `:8084` for the tools gateway's ext_authz, and the person's confirmations on `:8080`.
 //! - **Embers' tools** (`:8085`, [`ember_tools`]): the MCP server an ember's session calls, with
 //!   the ember's own Graph token kept here; its records in [`ember_store`].
+//! - **The sponsor's cards** ([`ember_cards`], on `:8080`): approve (mail through "Botabot
+//!   approvals", on the sponsor's behalf; chat as the ember), edit, decline.
 //! - **Waking embers** ([`ember_source`]): every minute, as each ember, its new mail and chat
 //!   messages go to the event broker's `/ingest`; the event broker calls back on `:8086`
 //!   (`POST /ember/wake`), which starts or continues the thread's kagent session as the ember.
@@ -25,6 +27,7 @@
 pub mod agentid;
 pub mod authz;
 pub mod ember;
+pub mod ember_cards;
 pub mod ember_source;
 pub mod ember_store;
 pub mod ember_tools;
@@ -139,6 +142,10 @@ pub struct Config {
     pub ingest_url: String,
     /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
     pub embers: Embers,
+    /// "Botabot approvals" (`APPROVALS_APP_ID`, required with `EMBER_IDS`): the agent identity
+    /// whose only grant is `Mail.Send.Shared`. It sends an ember's approved mail, on behalf of the
+    /// sponsor who approved it ([`ember_cards`]). Blank when there are no embers.
+    pub approvals_app_id: String,
 }
 
 /// Microsoft Graph.
@@ -206,6 +213,7 @@ impl Config {
     /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `INGEST_URL` (default
     /// [`DEFAULT_INGEST_URL`]), `EMBER_IDS` with
     /// `EMBERS_DIR` (default [`ember::DEFAULT_EMBERS_DIR`]; see [`Embers::load`]) and
+    /// `APPROVALS_APP_ID` (required with `EMBER_IDS`), and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`) and
     /// `GRAPH_BASE_URL` (a test override; default `https://graph.microsoft.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
@@ -253,6 +261,13 @@ impl Config {
                 Embers::load(&ids, std::path::Path::new(&dir))?
             }
         };
+        let approvals_app_id = optional("APPROVALS_APP_ID").unwrap_or_default();
+        if embers.iter().next().is_some() && approvals_app_id.is_empty() {
+            bail!("APPROVALS_APP_ID is not set: embers need it (their approved mail is sent through it)");
+        }
+        if !plain_id(&approvals_app_id) {
+            bail!("APPROVALS_APP_ID must be an appId");
+        }
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,
@@ -285,6 +300,7 @@ impl Config {
                     **c == agent_ids.blueprint
                         || agent_ids.map.values().any(|a| a == *c)
                         || embers.iter().any(|e| e.identity == **c)
+                        || **c == approvals_app_id
                 }) {
                     bail!(
                         "PERSON_CLIENTS names {c}, an agent identity or the blueprint: agents never act as the person"
@@ -297,6 +313,7 @@ impl Config {
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
             ingest_url: url_setting("INGEST_URL", DEFAULT_INGEST_URL)?,
             embers,
+            approvals_app_id,
         })
     }
 

@@ -98,6 +98,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         kagent_gateway_url: "http://127.0.0.1:9".into(),
         ingest_url: "http://127.0.0.1:9/ingest".into(),
         embers: Embers::default(),
+        approvals_app_id: String::new(),
     }
 }
 
@@ -1463,7 +1464,27 @@ async fn ember_check_prints_only_the_claims() {
 fn embers_registry_reads_ids_and_configmap() {
     let dir = embers_dir(&[("navi", navi_json())]);
     let ids = format!(" {} ,", navi_ids());
-    let c = Config::from_lookup(env(&[("EMBER_IDS", Some(&ids)), ("EMBERS_DIR", dir.to_str())])).unwrap();
+    let with = |approvals: Option<&str>| {
+        Config::from_lookup(env(&[
+            ("EMBER_IDS", Some(&ids)),
+            ("EMBERS_DIR", dir.to_str()),
+            ("APPROVALS_APP_ID", approvals),
+        ]))
+    };
+    // Embers need Botabot approvals; it's never a person's client, and it's an appId.
+    let e = with(None).unwrap_err().to_string();
+    assert!(e.contains("APPROVALS_APP_ID"), "{e}");
+    assert!(with(Some("ap/../x")).is_err());
+    let clients = "dd-4,aa-7";
+    let e = Config::from_lookup(env(&[
+        ("EMBER_IDS", Some(&ids)),
+        ("EMBERS_DIR", dir.to_str()),
+        ("APPROVALS_APP_ID", Some("aa-7")),
+        ("PERSON_CLIENTS", Some(clients)),
+    ]));
+    assert!(e.is_err(), "approvals accepted as a person's client");
+    let c = with(Some(" aa-7 ")).unwrap();
+    assert_eq!(c.approvals_app_id, "aa-7");
     let navi = c.embers.get("navi").unwrap();
     assert_eq!((navi.name.as_str(), navi.identity.as_str(), navi.user_oid.as_str()), ("navi", NAVI_ID, NAVI_OID));
     assert_eq!((navi.address.as_str(), navi.sponsor.as_str()), (NAVI_UPN, "sam@insightfullens.com"));
@@ -3068,6 +3089,7 @@ async fn navi_lab_reg(reg: Value, change: impl FnOnce(&mut Config)) -> NaviLab {
     let lab = lab_custom(Duration::from_secs(600), |c| {
         c.embers = embers;
         c.graph_base_url = base;
+        c.approvals_app_id = APPROVALS_ID.into();
         change(c);
     })
     .await;
@@ -3378,6 +3400,8 @@ async fn hold_goes_on_sponsor_calendar_tentative() {
     // The hold is on the request's open card.
     let card = n.card().await;
     assert_eq!(card.hold_event_id.as_deref(), Some("events-0"));
+    let times = card.hold.clone().map(|h| (h.start, h.end));
+    assert_eq!(times, Some(("2026-12-24T12:00:00Z".into(), "2026-12-24T13:00:00Z".into())));
     assert_eq!((card.state, card.summary.as_str(), card.ember.as_str()), (CardState::Open, "", "navi"));
     assert_eq!(card.sponsor_oid, SPONSOR_OID);
     assert_eq!(v["held"], true);
@@ -3409,7 +3433,8 @@ async fn draft_reply_creates_draft_not_send() {
     assert_eq!(patched.len(), 1, "{:?}", n.graph.calls());
     assert_eq!(patched[0].body["body"], json!({"contentType": "text", "content": "Thursday 12:00 works.⟨U+202E⟩"}));
     assert_eq!(patched[0].body["toRecipients"], json!([{"emailAddress": {"address": JAMIE_UPN}}]));
-    assert_eq!(n.card().await.draft, Some(Draft::Mail { message_id: "draft-0".into() }));
+    let text = "Thursday 12:00 works.⟨U+202E⟩".to_string();
+    assert_eq!(n.card().await.draft, Some(Draft::Mail { message_id: "draft-0".into(), text }));
     // A second draft rewrites the same draft.
     n.tool("navi", "navi_draft_reply", json!({"text": "Thursday 12:30?"})).await.unwrap();
     assert_eq!(n.graph_calls("POST", "/v1.0/me/messages/msg-1/createReply").len(), 1);
@@ -3505,7 +3530,11 @@ async fn cards_survive_a_restart() {
         request_id: "req-1".into(),
         summary: "Lunch Thursday".into(),
         hold_event_id: Some("evt-1".into()),
-        draft: Some(Draft::Mail { message_id: "draft-1".into() }),
+        hold: Some(crate::ember_store::HoldTimes {
+            start: "2026-12-24T12:00:00Z".into(),
+            end: "2026-12-24T13:00:00Z".into(),
+        }),
+        draft: Some(Draft::Mail { message_id: "draft-1".into(), text: "Thursday works.".into() }),
         state: CardState::Open,
         asked: true,
         thread: "conv-1".into(),
@@ -4130,4 +4159,363 @@ async fn wake_after_a_settled_card_starts_a_fresh_session() {
     assert_eq!(l.gateway.creates().len(), 2);
     assert_eq!(l.gateway.sends()[2].body["params"]["message"]["contextId"], "session-navi-2");
     assert_eq!(l.n.lab.broker.thread_session("navi", "conv-1").await.unwrap().as_deref(), Some("session-navi-2"));
+}
+
+// --- Task 8: the sponsor's cards: approve (via Botabot approvals), edit, decline ----------------
+
+const APPROVALS_ID: &str = "55555555-aaaa-4bbb-8ccc-000000000005";
+const SEND_SHARED: &str = "https://graph.microsoft.com/Mail.Send.Shared";
+const NAVI_SEND: &str = "/v1.0/users/navi@insightfullens.com/messages/draft-1/send";
+const DRAFT_1: &str = "/v1.0/me/messages/draft-1";
+const HOLD_1: &str = "/v1.0/users/sam@insightfullens.com/calendar/events/evt-1";
+
+impl NaviLab {
+    /// Jamie's request (`req-1`, in `conv-1`) on `channel`, and its Open card `card-1`: a hold
+    /// (`evt-1`), Navi's draft and a summary. A mail draft (`draft-1`) is addressed to Jamie alone.
+    async fn with_card(self, channel: Channel) -> NaviLab {
+        let n = self.with_request(channel).await;
+        let draft = match channel {
+            Channel::Mail => Draft::Mail { message_id: "draft-1".into(), text: "Thursday 12:00 works.".into() },
+            Channel::Chat => Draft::Chat { text: "Thursday 12:00 works.".into() },
+        };
+        n.put_card("card-1", "req-1", Some(draft)).await;
+        n.graph.answer(
+            "GET",
+            DRAFT_1,
+            200,
+            json!({"id": "draft-1", "toRecipients": [{"emailAddress": {"name": "Jamie", "address": "Jamie@insightfullens.com"}}],
+                "ccRecipients": [], "bccRecipients": []}),
+        );
+        n
+    }
+
+    async fn put_card(&self, id: &str, request: &str, draft: Option<Draft>) {
+        let card = Card {
+            id: id.into(),
+            ember: "navi".into(),
+            sponsor_oid: SPONSOR_OID.into(),
+            request_id: request.into(),
+            summary: "Jamie wants lunch Thursday; held 12-1.".into(),
+            hold_event_id: Some("evt-1".into()),
+            hold: Some(crate::ember_store::HoldTimes {
+                start: "2026-12-24T12:00:00Z".into(),
+                end: "2026-12-24T13:00:00Z".into(),
+            }),
+            draft,
+            state: CardState::Open,
+            asked: true,
+            thread: "conv-1".into(),
+        };
+        self.lab.broker.put_card(&card).await.unwrap();
+    }
+
+    /// A call on the person routes (`:8080`) with `oid`'s Botabot sign-in (none: no token).
+    async fn person_call(&self, oid: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Reply {
+        let token = oid.map(botabot);
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        send(link_router(self.lab.broker.clone()), method, path, token.as_deref(), body).await
+    }
+
+    async fn approve(&self, oid: &str, card: &str, body: Option<Value>) -> Reply {
+        self.person_call(Some(oid), "POST", &format!("/link/ember/cards/{card}/approve"), body).await
+    }
+
+    async fn decline(&self, oid: &str, card: &str) -> Reply {
+        self.person_call(Some(oid), "POST", &format!("/link/ember/cards/{card}/decline"), None).await
+    }
+
+    async fn stored(&self, id: &str) -> Card {
+        self.lab.broker.card(id).await.unwrap().expect("the card")
+    }
+
+    /// Every token Entra issued Navi's agent user, for any scope.
+    fn all_navi_tokens(&self) -> HashSet<String> {
+        let fics = self.lab.entra.fics.lock().unwrap();
+        fics.iter().filter(|(_, (_, user, _))| user == NAVI_UPN).map(|(t, _)| t.clone()).collect()
+    }
+
+    fn sends(&self) -> Vec<testutil::GraphCall> {
+        self.graph.calls().into_iter().filter(|c| c.path.ends_with("/send")).collect()
+    }
+}
+
+#[tokio::test]
+async fn only_sponsor_sees_cards() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    // A settled card isn't listed.
+    n.put_card("card-0", "req-0", None).await;
+    let settled = Card { state: CardState::Declined, ..n.stored("card-0").await };
+    n.lab.broker.put_card(&settled).await.unwrap();
+    let r = n.person_call(Some(SPONSOR_OID), "GET", "/link/ember/cards", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!([{
+            "id": "card-1", "ember": "navi", "summary": "Jamie wants lunch Thursday; held 12-1.", "channel": "mail",
+            "draft_text": "Thursday 12:00 works.",
+            "hold": {"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z"}, "state": "open",
+        }])
+    );
+    // Jamie (or anyone but the sponsor) sees none, and can't settle Sam's.
+    let r = n.person_call(Some(JAMIE_OID), "GET", "/link/ember/cards", None).await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!([])));
+    assert_eq!(n.approve(JAMIE_OID, "card-1", None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(n.decline(JAMIE_OID, "card-1").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(n.approve(SPONSOR_OID, "card-404", None).await.status, StatusCode::NOT_FOUND);
+    // No sign-in, or an agent's token for Sam: refused as the other person routes are.
+    let r = n.person_call(None, "GET", "/link/ember/cards", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let agents = signed_in_with(SPONSOR_OID, json!({"azp": NAVI_ID}));
+    for path in ["/link/ember/cards/card-1/approve", "/link/ember/cards/card-1/decline"] {
+        let r = send(link_router(n.lab.broker.clone()), "POST", path, Some(&agents), String::new()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let approvals = signed_in_with(SPONSOR_OID, json!({"azp": APPROVALS_ID}));
+    let r = send(link_router(n.lab.broker.clone()), "GET", "/link/ember/cards", Some(&approvals), String::new()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(n.graph.calls().is_empty(), "{:?}", n.graph.calls());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+}
+
+#[tokio::test]
+async fn approve_mail_uses_approvals_identity() {
+    testutil::log_lines();
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["state"], "approved");
+    // T1 for Botabot approvals, then the OBO: its own client id, Sam's token as the assertion.
+    let forms = n.lab.entra.requests.lock().unwrap().clone();
+    assert!(forms.iter().any(|f| f.get("fmi_path").map(String::as_str) == Some(APPROVALS_ID)));
+    let obo: Vec<_> = forms
+        .iter()
+        .filter(|f| f.get("grant_type").map(String::as_str) == Some("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+        .collect();
+    assert_eq!(obo.len(), 1, "{forms:?}");
+    assert_eq!(obo[0]["client_id"], APPROVALS_ID);
+    assert_eq!(obo[0]["scope"], SEND_SHARED);
+    let users = n.lab.entra.users.lock().unwrap().clone();
+    assert_eq!(users.get(&obo[0]["assertion"]).map(String::as_str), Some(SPONSOR_OID), "not Sam's token");
+    // One /send, on Navi's mailbox, with that token; the recipients were checked first.
+    let sends = n.sends();
+    assert_eq!(sends.len(), 1, "{:?}", n.graph.calls());
+    assert_eq!((sends[0].method.as_str(), sends[0].path.as_str()), ("POST", NAVI_SEND));
+    let issued = n.lab.entra.obo(&sends[0].bearer);
+    assert_eq!(issued, Some((APPROVALS_ID.into(), SPONSOR_OID.into(), SEND_SHARED.into())));
+    let calls = n.graph.calls();
+    let checked = calls.iter().position(|c| c.method == "GET" && c.path == DRAFT_1).expect("the draft read back");
+    assert!(checked < calls.iter().position(|c| c.path == NAVI_SEND).unwrap());
+    assert!(n.all_navi_tokens().contains(&calls[checked].bearer));
+    // The hold is left as it is: still tentative, for Sam to accept in Outlook.
+    assert!(!calls.iter().any(|c| c.path.contains("/calendar/")), "{calls:?}");
+    let card = n.stored("card-1").await;
+    assert_eq!(card.state, CardState::Approved);
+    assert!(n.lab.broker.pending_cards(SPONSOR_OID).await.unwrap().is_empty());
+    // One audit line for the decision; no token or text in the log.
+    let lines = testutil::log_lines();
+    let audit = format!("audit ember=navi card=card-1 sponsor={SPONSOR_OID} decision=approved");
+    assert!(lines.iter().any(|l| l.contains(&audit)), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Thursday 12:00 works")), "draft text in the log");
+    let secrets = n.lab.entra.secrets.lock().unwrap().clone();
+    for s in &secrets {
+        assert!(!lines.iter().any(|l| l.contains(s.as_str())), "a token reached the log");
+        assert!(!r.body.contains(s.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn approve_mail_needs_sponsors_link() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let r = n.approve(SPONSOR_OID, "card-1", Some(json!({"text": "Edited."}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], UNLINKED);
+    // Nothing touched: no edit, no send; the card stays Open.
+    assert!(n.graph.calls().is_empty(), "{:?}", n.graph.calls());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+}
+
+#[tokio::test]
+async fn approve_refuses_a_draft_whose_recipients_changed() {
+    for (to, cc) in [
+        (json!([{"emailAddress": {"address": "pat@insightfullens.com"}}]), json!([])),
+        (
+            json!([{"emailAddress": {"address": JAMIE_UPN}}, {"emailAddress": {"address": "pat@insightfullens.com"}}]),
+            json!([]),
+        ),
+        (json!([{"emailAddress": {"address": JAMIE_UPN}}]), json!([{"emailAddress": {"address": "out@example.com"}}])),
+        (json!([]), json!([])),
+    ] {
+        let n = navi_lab().await.with_card(Channel::Mail).await;
+        n.lab.linked(SPONSOR_OID).await;
+        n.graph.answer("GET", DRAFT_1, 200, json!({"id": "draft-1", "toRecipients": to, "ccRecipients": cc}));
+        let r = n.approve(SPONSOR_OID, "card-1", None).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+        assert_eq!(r.json()["error"], "the draft's recipients changed");
+        assert!(n.sends().is_empty());
+        assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    }
+    // bcc counts too.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer(
+        "GET",
+        DRAFT_1,
+        200,
+        json!({"toRecipients": [{"emailAddress": {"address": JAMIE_UPN}}], "bccRecipients": [{"emailAddress": {"address": "x@y"}}]}),
+    );
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::CONFLICT);
+    assert!(n.sends().is_empty());
+}
+
+#[tokio::test]
+async fn approve_without_a_draft_is_409() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    n.put_card("card-1", "req-1", None).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!((r.status, r.json()["error"].clone()), (StatusCode::CONFLICT, json!("nothing to send yet")));
+    assert!(n.graph.calls().is_empty());
+}
+
+#[tokio::test]
+async fn approve_chat_posts_with_navis_token() {
+    let n = navi_lab().await.with_card(Channel::Chat).await;
+    // No link needed: the chat reply is Navi's own, gated by this approval.
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let posted = n.graph_calls("POST", "/v1.0/chats/conv-1/messages");
+    assert_eq!(posted.len(), 1, "{:?}", n.graph.calls());
+    assert_eq!(posted[0].body["body"], json!({"contentType": "text", "content": "Thursday 12:00 works."}));
+    assert!(n.navi_tokens().contains(&posted[0].bearer));
+    assert_eq!(n.graph.calls().len(), 1, "{:?}", n.graph.calls());
+    assert_eq!(n.stored("card-1").await.state, CardState::Approved);
+}
+
+#[tokio::test]
+async fn navi_token_never_sends_mail() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", Some(json!({"text": "12:30?"}))).await.status, StatusCode::OK);
+    let c = navi_lab().await.with_card(Channel::Chat).await;
+    assert_eq!(c.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::OK);
+    for lab in [&n, &c] {
+        let navi = lab.all_navi_tokens();
+        for s in lab.sends() {
+            assert!(!navi.contains(&s.bearer), "Navi's token sent mail: {}", s.path);
+        }
+    }
+    assert_eq!(n.sends().len(), 1);
+    assert!(c.sends().is_empty());
+    // Navi's token did the rest of the mail approve (the edit and the read-back).
+    let navi = n.all_navi_tokens();
+    for call in n.graph.calls().iter().filter(|c| !c.path.ends_with("/send")) {
+        assert!(navi.contains(&call.bearer), "{} {}", call.method, call.path);
+    }
+}
+
+#[tokio::test]
+async fn approve_is_once_only() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let (a, b) = tokio::join!(n.approve(SPONSOR_OID, "card-1", None), n.approve(SPONSOR_OID, "card-1", None));
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT], "{} / {}", a.body, b.body);
+    assert_eq!(n.sends().len(), 1);
+    // Again, later: 409; and declining an approved card too.
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::CONFLICT);
+    assert_eq!(n.decline(SPONSOR_OID, "card-1").await.status, StatusCode::CONFLICT);
+    assert_eq!(n.sends().len(), 1);
+    assert_eq!(n.stored("card-1").await.state, CardState::Approved);
+    // Approve after decline: 409, nothing sent.
+    let d = navi_lab().await.with_card(Channel::Mail).await;
+    d.lab.linked(SPONSOR_OID).await;
+    assert_eq!(d.decline(SPONSOR_OID, "card-1").await.status, StatusCode::OK);
+    assert_eq!(d.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::CONFLICT);
+    assert!(d.sends().is_empty());
+    assert_eq!(d.stored("card-1").await.state, CardState::Declined);
+}
+
+#[tokio::test]
+async fn failed_send_leaves_the_card_open() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    n.graph.answer("POST", NAVI_SEND, 503, json!({"error": {"code": "ServiceUnavailable", "message": "Thursday"}}));
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    assert!(!r.body.contains("Thursday"), "{}", r.body);
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    // Graph is back: the approve goes through.
+    n.graph.answer("POST", NAVI_SEND, 202, Value::Null);
+    assert_eq!(n.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::OK);
+    assert_eq!(n.sends().len(), 2);
+}
+
+#[tokio::test]
+async fn decline_removes_hold_and_draft() {
+    testutil::log_lines();
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    let r = n.decline(SPONSOR_OID, "card-1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["state"], "declined");
+    let held = n.graph_calls("DELETE", HOLD_1);
+    let drafted = n.graph_calls("DELETE", DRAFT_1);
+    assert_eq!((held.len(), drafted.len()), (1, 1), "{:?}", n.graph.calls());
+    assert!(n.navi_tokens().contains(&held[0].bearer) && n.navi_tokens().contains(&drafted[0].bearer));
+    assert!(n.sends().is_empty());
+    assert_eq!(n.graph.calls().len(), 2, "{:?}", n.graph.calls());
+    assert_eq!(n.stored("card-1").await.state, CardState::Declined);
+    let audit = format!("audit ember=navi card=card-1 sponsor={SPONSOR_OID} decision=declined");
+    assert!(testutil::log_lines().iter().any(|l| l.contains(&audit)));
+    // Already gone (Sam deleted them himself): still declined.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.graph.answer("DELETE", HOLD_1, 404, json!({"error": {"code": "ErrorItemNotFound"}}));
+    n.graph.answer("DELETE", DRAFT_1, 404, json!({"error": {"code": "ErrorItemNotFound"}}));
+    assert_eq!(n.decline(SPONSOR_OID, "card-1").await.status, StatusCode::OK);
+    assert_eq!(n.stored("card-1").await.state, CardState::Declined);
+    // Graph failing: 502, and the card stays Open to decline again.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.graph.answer("DELETE", HOLD_1, 503, json!({"error": {"code": "ServiceUnavailable"}}));
+    assert_eq!(n.decline(SPONSOR_OID, "card-1").await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
+    // A chat card has no mail draft: only the hold goes.
+    let c = navi_lab().await.with_card(Channel::Chat).await;
+    assert_eq!(c.decline(SPONSOR_OID, "card-1").await.status, StatusCode::OK);
+    assert_eq!(c.graph.calls().len(), 1, "{:?}", c.graph.calls());
+    assert_eq!(c.graph_calls("DELETE", HOLD_1).len(), 1);
+}
+
+#[tokio::test]
+async fn edit_then_approve_sends_edited_text() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.lab.linked(SPONSOR_OID).await;
+    let r = n.approve(SPONSOR_OID, "card-1", Some(json!({"text": "  Thursday 12:30 instead?\n"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let patched = n.graph_calls("PATCH", DRAFT_1);
+    assert_eq!(patched.len(), 1, "{:?}", n.graph.calls());
+    let b = &patched[0].body;
+    assert_eq!(b["body"], json!({"contentType": "text", "content": "Thursday 12:30 instead?"}));
+    assert_eq!(b["toRecipients"], json!([{"emailAddress": {"address": JAMIE_UPN}}]));
+    assert_eq!((b["ccRecipients"].clone(), b["bccRecipients"].clone()), (json!([]), json!([])));
+    // Edit, then the read-back, then the send.
+    let paths: Vec<(String, String)> = n.graph.calls().into_iter().map(|c| (c.method, c.path)).collect();
+    let want = [("PATCH", DRAFT_1), ("GET", DRAFT_1), ("POST", NAVI_SEND)].map(|(m, p)| (m.to_string(), p.to_string()));
+    assert_eq!(paths, want.to_vec());
+    assert_eq!(
+        n.stored("card-1").await.draft,
+        Some(Draft::Mail { message_id: "draft-1".into(), text: "Thursday 12:30 instead?".into() })
+    );
+    // In a chat, the edited text is what's posted.
+    let c = navi_lab().await.with_card(Channel::Chat).await;
+    assert_eq!(c.approve(SPONSOR_OID, "card-1", Some(json!({"text": "12:30, then?"}))).await.status, StatusCode::OK);
+    let posted = c.graph_calls("POST", "/v1.0/chats/conv-1/messages");
+    assert_eq!(posted[0].body["body"]["content"], "12:30, then?");
+    assert_eq!(c.stored("card-1").await.draft, Some(Draft::Chat { text: "12:30, then?".into() }));
+    // An empty or unknown edit is refused before anything happens.
+    let e = navi_lab().await.with_card(Channel::Chat).await;
+    for body in [json!({"text": "  "}), json!({"txt": "x"}), json!({"text": "x".repeat(8001)})] {
+        assert_eq!(e.approve(SPONSOR_OID, "card-1", Some(body)).await.status, StatusCode::BAD_REQUEST);
+    }
+    assert!(e.graph.calls().is_empty());
 }

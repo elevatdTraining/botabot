@@ -19,6 +19,9 @@
 //! answers every call in one and returns `{"waiting": bool}`: whether the assistant's
 //! `request_approval` call was waiting and so got the answer (then the app sends no message).
 //!
+//! An ember's cards for its sponsor are here too: `GET /link/ember/cards`, `POST
+//! /link/ember/cards/{id}/approve` and `/decline` (see [`crate::ember_cards`]).
+//!
 //! `GET /link/taint/summary?context=<conversation id>` is the Info pane's count of one
 //! conversation's calls held for the person's OK: `{"held", "allowed", "denied", "pending",
 //! "tainted"}` (see [`crate::taint`]). The id is lowercased and must be `[a-z0-9_-]`, at most 128.
@@ -60,6 +63,9 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/link/taint/pending", get(taint_pending::<S>))
         .route("/link/taint/confirm", post(taint_confirm::<S>))
         .route("/link/taint/summary", get(taint_summary::<S>))
+        .route("/link/ember/cards", get(crate::ember_cards::list::<S>))
+        .route("/link/ember/cards/{id}/approve", post(crate::ember_cards::approve::<S>))
+        .route("/link/ember/cards/{id}/decline", post(crate::ember_cards::decline::<S>))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(broker)
 }
@@ -75,7 +81,7 @@ fn random(n: usize) -> Vec<u8> {
 /// `PERSON_CLIENTS` (its `azp`, or `appid` in a v1 token): an agent identity's on-behalf-of token
 /// carries the person's oid, the server API's audience and their role too, and is refused (403),
 /// as is the blueprint's, whatever the setting says.
-async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> Result<crate::Claims, Box<Response>> {
+pub(crate) async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> Result<crate::Claims, Box<Response>> {
     let Some(token) = bearer(headers) else {
         return Err(Box::new(error_json(StatusCode::UNAUTHORIZED, "sign in to Botabot first")));
     };
@@ -85,7 +91,10 @@ async fn person<S: LinkStore>(b: &Broker<S>, headers: &HeaderMap) -> Result<crat
         })?;
     let c = b.config();
     let client = claims.client.as_deref().unwrap_or("");
-    let agent = client == c.agent_ids.blueprint || c.agent_ids.map.values().any(|a| a == client);
+    let agent = client == c.agent_ids.blueprint
+        || c.agent_ids.map.values().any(|a| a == client)
+        || c.embers.iter().any(|e| e.identity == client)
+        || (!c.approvals_app_id.is_empty() && client == c.approvals_app_id);
     if agent || !c.person_clients.iter().any(|p| p == client) {
         log::info!(
             "audit person={} client={} decision=deny-not-the-person",

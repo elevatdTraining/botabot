@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use crate::ember_store::{Card, CardState, Channel, Draft, Request};
+use crate::ember_store::{Card, CardState, Channel, Draft, HoldTimes, Request};
 use crate::taint::shown;
 use crate::{Broker, Ember, IdentityError, LinkStore, Owner, OwnerKind, bearer, error_json};
 
@@ -66,7 +66,7 @@ pub const ASK_FOOTER: &str = "Open Botabot to approve.";
 /// The category on every hold.
 pub const HOLD_CATEGORY: &str = "Navi hold";
 
-const BODY_CHARS: usize = 8000;
+pub(crate) const BODY_CHARS: usize = 8000;
 const PREVIEW_CHARS: usize = 500;
 const TITLE_CHARS: usize = 200;
 const SUMMARY_CHARS: usize = 1000;
@@ -443,6 +443,58 @@ fn graph_time(t: OffsetDateTime) -> Value {
     json!({"dateTime": t.format(&local_format()).unwrap_or_default(), "timeZone": "UTC"})
 }
 
+/// A Graph call that failed: Graph's status (`None`: no answer), what to tell the caller, and the
+/// audit decision.
+pub(crate) struct GraphFail {
+    pub status: Option<u16>,
+    pub message: String,
+    pub decision: &'static str,
+}
+
+/// One Graph call to `url` (a full URL under the Graph base) with `token`. Graph's error code,
+/// never its message (which can quote what was sent), on a refusal.
+pub(crate) async fn graph_call<S: LinkStore>(
+    broker: &Broker<S>,
+    token: &Secret,
+    method: reqwest::Method,
+    url: &str,
+    query: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<Value, GraphFail> {
+    let fail = |status, message: String, decision| GraphFail { status, message, decision };
+    let base = format!("{}/v1.0/", broker.config().graph_base_url.trim_end_matches('/'));
+    if !url.starts_with(&base) {
+        return Err(fail(None, "Microsoft Graph pointed somewhere else".into(), "error-graph"));
+    }
+    let auth = token
+        .header_value(Some("Bearer"))
+        .ok_or_else(|| fail(None, "the ember's token is unusable".into(), "error-token"))?;
+    let mut req = broker.http.request(method, url).header(reqwest::header::AUTHORIZATION, auth);
+    if !query.is_empty() {
+        req = req.query(query);
+    }
+    // Mail bodies as text, not HTML.
+    req = req.header("prefer", "outlook.body-content-type=\"text\"");
+    if let Some(b) = body {
+        req = req.header("content-type", "application/json").body(b.to_string());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| fail(None, format!("Microsoft Graph couldn't be reached: {}", e.without_url()), "error-graph"))?;
+    let status = resp.status().as_u16();
+    let data = crate::identity::read_capped(resp, 4 << 20)
+        .await
+        .map_err(|e| fail(None, format!("Microsoft Graph's answer couldn't be read: {e}"), "error-graph"))?;
+    let v: Value = if data.is_empty() { Value::Null } else { serde_json::from_slice(&data).unwrap_or(Value::Null) };
+    if status >= 400 {
+        let code = v["error"]["code"].as_str().unwrap_or("").escape_default().to_string();
+        let message = format!("Microsoft Graph refused the call: HTTP {status} {code}").trim().to_string();
+        return Err(fail(Some(status), message, "error-graph"));
+    }
+    Ok(v)
+}
+
 fn new_card_id() -> String {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).expect("system randomness");
@@ -465,8 +517,7 @@ impl<S: LinkStore> Call<'_, S> {
         })
     }
 
-    /// One Graph call to `url` (a full URL under the Graph base). Graph's error code, never its
-    /// message (which can quote what was sent), on a refusal.
+    /// One Graph call to `url` (a full URL under the Graph base), as [`graph_call`].
     async fn graph_url(
         &self,
         token: &Secret,
@@ -475,39 +526,7 @@ impl<S: LinkStore> Call<'_, S> {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Value, Fail> {
-        let base = format!("{}/v1.0/", self.broker.config().graph_base_url.trim_end_matches('/'));
-        if !url.starts_with(&base) {
-            return Err(Fail("Microsoft Graph pointed somewhere else".into(), "error-graph"));
-        }
-        let auth = token
-            .header_value(Some("Bearer"))
-            .ok_or_else(|| Fail("the ember's token is unusable".into(), "error-token"))?;
-        let mut req = self.broker.http.request(method, url).header(reqwest::header::AUTHORIZATION, auth);
-        if !query.is_empty() {
-            req = req.query(query);
-        }
-        // Mail bodies as text, not HTML.
-        req = req.header("prefer", "outlook.body-content-type=\"text\"");
-        if let Some(b) = body {
-            req = req.header("content-type", "application/json").body(b.to_string());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Fail(format!("Microsoft Graph couldn't be reached: {}", e.without_url()), "error-graph"))?;
-        let status = resp.status().as_u16();
-        let data = crate::identity::read_capped(resp, 4 << 20)
-            .await
-            .map_err(|e| Fail(format!("Microsoft Graph's answer couldn't be read: {e}"), "error-graph"))?;
-        let v: Value = if data.is_empty() { Value::Null } else { serde_json::from_slice(&data).unwrap_or(Value::Null) };
-        if status >= 400 {
-            let code = v["error"]["code"].as_str().unwrap_or("").escape_default().to_string();
-            return Err(Fail(
-                format!("Microsoft Graph refused the call: HTTP {status} {code}").trim().into(),
-                "error-graph",
-            ));
-        }
-        Ok(v)
+        graph_call(self.broker, token, method, url, query, body).await.map_err(|e| Fail(e.message, e.decision))
     }
 
     /// One Graph call to `path` (under `/v1.0`).
@@ -536,6 +555,7 @@ impl<S: LinkStore> Call<'_, S> {
             request_id: self.request.id.clone(),
             summary: String::new(),
             hold_event_id: None,
+            hold: None,
             draft: None,
             asked: false,
             state: CardState::Open,
@@ -700,6 +720,8 @@ impl<S: LinkStore> Call<'_, S> {
             return Err(Fail("Microsoft Graph made no event".into(), "error-graph"));
         };
         card.hold_event_id = Some(id.to_string());
+        let rfc = |t: OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
+        card.hold = Some(HoldTimes { start: rfc(start), end: rfc(end) });
         self.save(&card).await?;
         Ok(json!({
             "held": true,
@@ -731,7 +753,7 @@ impl<S: LinkStore> Call<'_, S> {
             Channel::Mail => {
                 let token = self.token().await?;
                 let draft = match &card.draft {
-                    Some(Draft::Mail { message_id }) => message_id.clone(),
+                    Some(Draft::Mail { message_id, .. }) => message_id.clone(),
                     _ => {
                         let path = format!("/me/messages/{}/createReply", seg(&self.request.message_id));
                         let v = self.graph(&token, reqwest::Method::POST, &path, &[], Some(&json!({}))).await?;
@@ -739,7 +761,7 @@ impl<S: LinkStore> Call<'_, S> {
                             return Err(Fail("Microsoft Graph made no draft".into(), "error-graph"));
                         };
                         // Recorded at once: a failed PATCH below leaves no draft unaccounted for.
-                        card.draft = Some(Draft::Mail { message_id: id.to_string() });
+                        card.draft = Some(Draft::Mail { message_id: id.to_string(), text: String::new() });
                         self.save(&card).await?;
                         id.to_string()
                     }
@@ -754,7 +776,7 @@ impl<S: LinkStore> Call<'_, S> {
                 });
                 let path = format!("/me/messages/{}", seg(&draft));
                 self.graph(&token, reqwest::Method::PATCH, &path, &[], Some(&body)).await?;
-                card.draft = Some(Draft::Mail { message_id: draft });
+                card.draft = Some(Draft::Mail { message_id: draft, text: text.clone() });
             }
             Channel::Chat => card.draft = Some(Draft::Chat { text }),
         }

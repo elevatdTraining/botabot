@@ -4,7 +4,7 @@
 //! Each record is a ConfigMap in the broker's namespace, through the same store as the links
 //! ([`LinkStore::put_record`]): named `ember-rec-<first 20 hex of sha256(kind + id)>`, labelled
 //! `botabot.dev/ember-rec: <kind>`, holding `kind`, `id` and the record as JSON. Nothing token-like
-//! goes in one: ids, addresses, a subject, a summary and a chat draft's text.
+//! goes in one: ids, addresses, a subject, a summary, a hold's times and a draft's text.
 //!
 //! Kinds: `request` (by request id), `session` (by kagent session id: the session's latest
 //! request, `{"request": <id>}`), `card` (by card id), and for the wake ([`crate::ember_source`]):
@@ -70,8 +70,22 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Draft {
-    Mail { message_id: String },
-    Chat { text: String },
+    /// A draft in the ember's mailbox, and its text as last written (what the sponsor is shown).
+    Mail {
+        message_id: String,
+        #[serde(default)]
+        text: String,
+    },
+    Chat {
+        text: String,
+    },
+}
+
+/// When the tentative hold is, as placed: RFC 3339, UTC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldTimes {
+    pub start: String,
+    pub end: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +108,9 @@ pub struct Card {
     pub summary: String,
     /// The tentative hold on the sponsor's calendar.
     pub hold_event_id: Option<String>,
+    /// When that hold is (shown on the card).
+    #[serde(default)]
+    pub hold: Option<HoldTimes>,
     /// `None` until `navi_draft_reply`.
     pub draft: Option<Draft>,
     pub state: CardState,
@@ -134,6 +151,18 @@ impl<S: LinkStore> Broker<S> {
         Ok((r.session == session).then_some(r))
     }
 
+    /// The request `id`, if recorded.
+    pub(crate) async fn request(&self, id: &str) -> anyhow::Result<Option<Request>> {
+        let Some(r) = self.store().get_record(REQUEST, id).await? else { return Ok(None) };
+        Ok(Some(serde_json::from_value(r).context("reading an ember request")?))
+    }
+
+    /// The card `id`, if there is one.
+    pub(crate) async fn card(&self, id: &str) -> anyhow::Result<Option<Card>> {
+        let Some(c) = self.store().get_record(CARD, id).await? else { return Ok(None) };
+        Ok(Some(serde_json::from_value(c).context("reading an ember card")?))
+    }
+
     pub(crate) async fn put_card(&self, c: &Card) -> anyhow::Result<()> {
         self.store().put_record(CARD, &c.id, &serde_json::to_value(c)?).await
     }
@@ -143,8 +172,7 @@ impl<S: LinkStore> Broker<S> {
         Ok(self.store().records(CARD).await?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
     }
 
-    /// The Open cards whose sponsor is `sponsor_oid`. (Task 8's `/link/ember/cards` lists them.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The Open cards whose sponsor is `sponsor_oid` (`/link/ember/cards` lists them).
     pub(crate) async fn pending_cards(&self, sponsor_oid: &str) -> anyhow::Result<Vec<Card>> {
         let mut cards: Vec<Card> = self
             .cards()

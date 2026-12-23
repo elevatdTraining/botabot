@@ -29,6 +29,10 @@ use crate::{Broker, LinkStore, PersonToken, Purpose, TokenError, TokenReply};
 pub(crate) const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const OBO_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 pub(crate) const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
+/// What a "Botabot approvals" token is for: sending as a mailbox the person may send as.
+pub const APPROVALS_SCOPE: &str = "https://graph.microsoft.com/Mail.Send.Shared";
+/// The name "Botabot approvals" goes by in the caches and the log.
+pub(crate) const APPROVALS_AGENT: &str = "approvals";
 /// Cached tokens are used until this long before they expire.
 const MARGIN: Duration = Duration::from_secs(60);
 
@@ -170,11 +174,27 @@ impl<S: LinkStore> Broker<S> {
         person: &PersonToken,
         purpose: Purpose,
     ) -> Result<Secret, TokenError> {
-        let agents = &self.agents;
         let scope = purpose.scope(self.config());
-        let Some(identity) = agents.ids.identity(agent) else {
+        let Some(identity) = self.agents.ids.identity(agent) else {
             return Err(TokenError::NotSetUp(format!("{agent} has no agent identity")));
         };
+        self.obo(agent, identity, person, scope).await
+    }
+
+    /// A token for "Botabot approvals" (`APPROVALS_APP_ID`) acting for `person`, for
+    /// [`APPROVALS_SCOPE`] only: how an ember's approved mail is sent, on its sponsor's behalf.
+    pub(crate) async fn approvals_token(&self, person: &PersonToken) -> Result<Secret, TokenError> {
+        let identity = self.config().approvals_app_id.as_str();
+        if identity.is_empty() {
+            return Err(TokenError::NotSetUp("APPROVALS_APP_ID is not set".into()));
+        }
+        // `approvals` has no `/`: no agent in AGENT_IDS shares its cache entries.
+        self.obo(APPROVALS_AGENT, identity, person, APPROVALS_SCOPE).await
+    }
+
+    /// The OBO for `agent` (its agent identity `identity`) acting for `person`, for `scope`.
+    async fn obo(&self, agent: &str, identity: &str, person: &PersonToken, scope: &str) -> Result<Secret, TokenError> {
+        let agents = &self.agents;
         let person_oid = person.oid.as_str();
         let slot = agents.obo.get((person_oid.to_string(), agent.to_string(), scope.to_string()));
         let mut held = slot.lock().await;
