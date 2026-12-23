@@ -288,6 +288,15 @@ resource "azuread_app_role_assignment" "server_owner_user" {
   resource_object_id  = azuread_service_principal.server.object_id
 }
 
+# Each ember's agent user (embers.tf) is a Botabot user too, so kagent's trusted proxy accepts
+# the ember's own token.
+resource "azuread_app_role_assignment" "server_ember_user" {
+  for_each            = local.embers
+  app_role_id         = random_uuid.server_role_user.result
+  principal_object_id = local.ember_user_ids[each.key]
+  resource_object_id  = azuread_service_principal.server.object_id
+}
+
 # The lab's owners are also its admins: /events (lab/cluster/events.yaml) needs Botabot.Admin.
 resource "azuread_app_role_assignment" "server_owner_admin" {
   for_each            = toset(local.owners)
