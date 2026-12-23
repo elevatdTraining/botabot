@@ -82,6 +82,9 @@ pub struct Card {
     /// `None` until `navi_draft_reply`.
     pub draft: Option<Draft>,
     pub state: CardState,
+    /// Whether the sponsor was messaged in Teams about it: at most once per card.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 /// One lock per request, held while a tool reads, changes and writes back the request's card, so

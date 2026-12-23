@@ -365,9 +365,15 @@ fn odata_quoted(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Text as the agent sees it: hidden characters escaped, cut to `max` characters.
+/// Line ends as `\n`: Graph's text bodies use CRLF, and a lone `\r` would show escaped.
+fn lf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Text as the agent sees it: line ends as `\n`, hidden characters escaped, cut to `max`
+/// characters.
 fn safe(s: &str, max: usize) -> String {
-    shown(s, max).0
+    shown(&lf(s), max).0
 }
 
 /// A chat message's HTML as plain text: tags dropped (a `<br>` or a closing `</p>`/`</div>` as a
@@ -398,14 +404,10 @@ fn plain(html: &str) -> String {
         .to_string()
 }
 
-/// A Graph message body as plain text.
+/// A Graph message body as plain text, line ends as `\n`.
 fn body_text(body: &Value) -> String {
-    let content = body["content"].as_str().unwrap_or("");
-    if body["contentType"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("html")) {
-        plain(content)
-    } else {
-        content.to_string()
-    }
+    let content = lf(body["content"].as_str().unwrap_or(""));
+    if body["contentType"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("html")) { plain(&content) } else { content }
 }
 
 /// `start` and `end`, parsed (RFC 3339, or `YYYY-MM-DDTHH:MM:SS` as UTC), in order, at most
@@ -535,6 +537,7 @@ impl<S: LinkStore> Call<'_, S> {
             summary: String::new(),
             hold_event_id: None,
             draft: None,
+            asked: false,
             state: CardState::Open,
         }))
     }
@@ -740,7 +743,14 @@ impl<S: LinkStore> Call<'_, S> {
                         id.to_string()
                     }
                 };
-                let body = json!({"body": {"contentType": "text", "content": text}});
+                // createReply addresses the draft to the message's Reply-To when it has one: a header
+                // the sender chooses. The reply goes to the request's sender, and no one else.
+                let body = json!({
+                    "body": {"contentType": "text", "content": text},
+                    "toRecipients": [{"emailAddress": {"address": self.request.sender_address}}],
+                    "ccRecipients": [],
+                    "bccRecipients": [],
+                });
                 let path = format!("/me/messages/{}", seg(&draft));
                 self.graph(&token, reqwest::Method::PATCH, &path, &[], Some(&body)).await?;
                 card.draft = Some(Draft::Mail { message_id: draft });
@@ -768,14 +778,21 @@ impl<S: LinkStore> Call<'_, S> {
         if cut {
             return Err(Fail::invalid(format!("the summary is too long (at most {SUMMARY_CHARS} characters)")));
         }
-        let card = {
-            let lock = self.broker.ember_locks.get(&self.request.id);
-            let _held = lock.lock().await;
-            let mut card = self.card().await?;
-            card.summary = summary.clone();
-            self.save(&card).await?;
-            card
-        };
+        // Held through the post, so two calls at once post at most once.
+        let lock = self.broker.ember_locks.get(&self.request.id);
+        let _held = lock.lock().await;
+        let mut card = self.card().await?;
+        card.summary = summary.clone();
+        self.save(&card).await?;
+        // One Teams message per card: a later call only updates the summary.
+        if card.asked {
+            return Ok(json!({
+                "asked": true,
+                "card": card.id,
+                "messaged": false,
+                "note": "Your sponsor was already messaged about this request: the card's summary is updated, and no new message was sent. You're done.",
+            }));
+        }
         let token = self.token().await?;
         let chat = match self.sponsor_chat(&token).await? {
             Some(id) => id,
@@ -802,7 +819,14 @@ impl<S: LinkStore> Call<'_, S> {
         let message = json!({"body": {"contentType": "text", "content": format!("{summary}\n\n{ASK_FOOTER}")}});
         let path = format!("/chats/{}/messages", seg(&chat));
         self.graph(&token, reqwest::Method::POST, &path, &[], Some(&message)).await?;
-        Ok(json!({"asked": true, "card": card.id, "note": "Your sponsor has the card in Botabot. You're done."}))
+        card.asked = true;
+        self.save(&card).await?;
+        Ok(json!({
+            "asked": true,
+            "card": card.id,
+            "messaged": true,
+            "note": "Your sponsor has the card in Botabot. You're done.",
+        }))
     }
 
     /// The 1:1 chat between the ember and its sponsor (members exactly those two oids), if there

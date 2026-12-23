@@ -3399,6 +3399,7 @@ async fn draft_reply_creates_draft_not_send() {
     let patched = n.graph_calls("PATCH", "/v1.0/me/messages/draft-0");
     assert_eq!(patched.len(), 1, "{:?}", n.graph.calls());
     assert_eq!(patched[0].body["body"], json!({"contentType": "text", "content": "Thursday 12:00 works.⟨U+202E⟩"}));
+    assert_eq!(patched[0].body["toRecipients"], json!([{"emailAddress": {"address": JAMIE_UPN}}]));
     assert_eq!(n.card().await.draft, Some(Draft::Mail { message_id: "draft-0".into() }));
     // A second draft rewrites the same draft.
     n.tool("navi", "navi_draft_reply", json!({"text": "Thursday 12:30?"})).await.unwrap();
@@ -3497,6 +3498,7 @@ async fn cards_survive_a_restart() {
         hold_event_id: Some("evt-1".into()),
         draft: Some(Draft::Mail { message_id: "draft-1".into() }),
         state: CardState::Open,
+        asked: true,
     };
     first.put_card(&card).await.unwrap();
     drop(first);
@@ -3517,4 +3519,73 @@ async fn cards_survive_a_restart() {
     assert!(kinds.contains("request") && kinds.contains("card"), "{kinds:?}");
     let all = objects.values().map(Value::to_string).collect::<Vec<_>>().join("\n");
     assert!(!all.contains("kube-sa") && !all.contains("eyJ"), "{all}");
+}
+
+#[tokio::test]
+async fn draft_reply_ignores_reply_to() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    // Jamie's mail carried a Reply-To of pat@: createReply addresses the draft there (and copies
+    // someone in).
+    n.graph.answer(
+        "POST",
+        "/v1.0/me/messages/msg-1/createReply",
+        201,
+        json!({
+            "id": "draft-rt",
+            "replyTo": [{"emailAddress": {"address": "pat@insightfullens.com"}}],
+            "toRecipients": [{"emailAddress": {"address": "pat@insightfullens.com"}}],
+            "ccRecipients": [{"emailAddress": {"address": "outside@example.com"}}],
+        }),
+    );
+    n.tool("navi", "navi_draft_reply", json!({"text": "Thursday works."})).await.unwrap();
+    let patched = n.graph_calls("PATCH", "/v1.0/me/messages/draft-rt");
+    assert_eq!(patched.len(), 1, "{:?}", n.graph.calls());
+    let b = &patched[0].body;
+    assert_eq!(b["toRecipients"], json!([{"emailAddress": {"address": JAMIE_UPN}}]));
+    assert_eq!(b["ccRecipients"], json!([]));
+    assert_eq!(b["bccRecipients"], json!([]));
+    // A second draft re-pins the recipients too.
+    n.tool("navi", "navi_draft_reply", json!({"text": "Thursday 12:30?"})).await.unwrap();
+    let patched = n.graph_calls("PATCH", "/v1.0/me/messages/draft-rt");
+    assert_eq!(patched[1].body["toRecipients"], json!([{"emailAddress": {"address": JAMIE_UPN}}]));
+}
+
+#[tokio::test]
+async fn ask_sponsor_messages_once_per_card() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    let first = n.tool("navi", "navi_ask_sponsor", json!({"summary": "Lunch Thursday?"})).await.unwrap();
+    assert_eq!(first["messaged"], true);
+    for i in 0..3 {
+        let again = n.tool("navi", "navi_ask_sponsor", json!({"summary": format!("Lunch, take {i}")})).await.unwrap();
+        assert_eq!(again["messaged"], false, "{again}");
+        assert!(again["note"].as_str().unwrap().contains("no new message"), "{again}");
+    }
+    let posts: Vec<_> =
+        n.graph.calls().into_iter().filter(|c| c.method == "POST" && c.path.ends_with("/messages")).collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(n.graph_calls("POST", "/v1.0/chats").len(), 1);
+    let card = n.card().await;
+    assert_eq!(card.summary, "Lunch, take 2");
+    assert!(card.asked);
+}
+
+#[tokio::test]
+async fn read_request_normalizes_line_ends() {
+    let n = navi_lab().await.with_request(Channel::Mail).await;
+    n.graph.answer(
+        "GET",
+        "/v1.0/me/messages/msg-1",
+        200,
+        json!({"id": "msg-1", "body": {"contentType": "text", "content": "Hi Navi,\r\nLunch Thursday?\rThanks\r\n"}}),
+    );
+    n.graph.answer(
+        "GET",
+        "/v1.0/me/messages",
+        200,
+        json!({"value": [{"id": "msg-1", "receivedDateTime": "2026-12-23T10:00:00Z", "from": {"emailAddress": {"address": JAMIE_UPN}}, "bodyPreview": "Hi Navi,\r\nLunch"}]}),
+    );
+    let v = n.tool("navi", "navi_read_request", json!({})).await.unwrap();
+    assert_eq!(v["body"], "Hi Navi,\nLunch Thursday?\nThanks\n");
+    assert_eq!(v["history"][0]["text"], "Hi Navi,\nLunch");
+    assert!(!v.to_string().contains("U+000D"), "{v}");
 }
