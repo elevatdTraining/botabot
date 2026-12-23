@@ -76,8 +76,9 @@ NARROW = {
     "meter": [DNS,
               {"to": [pods("agentgateway-system", {"gateway.networking.k8s.io/gateway-name": "kagent"})],
                "ports": [{"protocol": "TCP", "port": 8083}]}],
-    # events (events.yaml): DNS only in the cluster. The event broker's only other reach is AWS,
-    # below (AWS_ONLY): it calls nothing in the cluster, the kagent gateway calls it.
+    # events (events.yaml): DNS only, for the namespace. The event broker's other reach is its
+    # own: ms-broker's wake port (POD_REACH) and AWS (AWS_ONLY). The kagent gateway and ms-broker
+    # call it (its ingress policy, events.yaml).
     "events": [DNS],
 }
 # Namespaces with no egress at all, not even DNS: only the default deny. attic (lab/attic) serves
@@ -111,6 +112,14 @@ INTERNET = [
 #   events/event-broker: SQS through its interface endpoint (private DNS on, so
 #   sqs.us-east-2.amazonaws.com resolves to the endpoint's ENI, TCP 443 only) and its credentials
 #   from Pod Identity's agent (169.254.170.23:80; the agent itself calls eks-auth, not the pod).
+# Pods with in-cluster reach beyond their namespace's: (namespace, app label, egress rules). Named
+# egress-cluster-<app>.
+#   events/event-broker: ms-broker's wake port (:8086, POST /ember/wake), the one in-cluster call
+#   it makes (an ember woken by a new event). mail.yaml's ingress lets only it in there.
+POD_REACH = [
+    ("events", "event-broker", [{"to": [pods("mail", {"app": "ms-broker"})], "ports": [{"protocol": "TCP", "port": 8086}]}]),
+]
+
 AWS_ONLY = [
     ("events", "event-broker",
      [POD_IDENTITY, {"to": [{"ipBlock": {"cidr": ip}} for ip in ENDPOINT_IPS["sqs"]], "ports": HTTPS}]),
@@ -147,6 +156,11 @@ def render():
         assert (ns, name) not in seen, (ns, name)
         seen.add((ns, name))
         docs.append(np(name, ns, sel, rules))
+    for ns, app, rules in POD_REACH:
+        name = f"egress-cluster-{app}"
+        assert (ns, name) not in seen, (ns, name)
+        seen.add((ns, name))
+        docs.append(np(name, ns, {"matchLabels": {"app": app}}, rules))
     for ns, app, rules in AWS_ONLY:
         name = f"egress-aws-{app}"
         assert (ns, name) not in seen, (ns, name)
@@ -229,6 +243,109 @@ def check(docs):
                 if b and b["cidr"] in ips:
                     assert (d["metadata"]["namespace"], d["spec"]["podSelector"].get("matchLabels", {}).get("app")) == \
                         endpoint_users.get(name), f"{name} endpoint reachable from {d['metadata']['namespace']}/{d['metadata']['name']}"
+    check_embers(docs)
+
+
+def _ports(rule):
+    """The TCP ports a rule names, or None for every port."""
+    if not rule.get("ports"):
+        return None
+    return {p["port"] for p in rule["ports"] if p.get("protocol", "TCP") == "TCP"}
+
+
+def egress_reach(docs, ns, app, to_ns, to_app, port):
+    """Does some egress policy let ns/app (by its app label) open to_ns/to_app:port?"""
+    for d in docs:
+        if d["metadata"]["namespace"] != ns:
+            continue
+        sel = d["spec"]["podSelector"]
+        if sel and sel.get("matchLabels", {}).get("app") != app:
+            continue
+        for rule in d["spec"].get("egress", []):
+            ports = _ports(rule)
+            if ports is not None and port not in ports:
+                continue
+            for peer in rule["to"]:
+                ns_sel = peer.get("namespaceSelector", {})
+                named = set(ns_sel.get("matchLabels", {}).values()) | \
+                    {v for e in ns_sel.get("matchExpressions", []) for v in e["values"]}
+                pod_sel = peer.get("podSelector", {}).get("matchLabels", {})
+                if to_ns in named and pod_sel in ({}, {"app": to_app}):
+                    return True
+    return False
+
+
+def ingress_callers(ns, app, port):
+    """Who the ingress NetworkPolicies in lab/cluster/*.yaml let reach ns/app on port: a set of
+    (namespace, pod labels as sorted items). Ingress rules add up, so every file is read; a rule
+    with no `from`, or a peer that isn't a named namespace plus a pod selector, is an error
+    (it would let anyone in)."""
+    try:
+        import yaml  # PyYAML, only for this check (the manifests are YAML, egress.yaml is JSON)
+    except ImportError:
+        raise AssertionError("egress.py --check needs PyYAML for the ingress checks (python3 -m pip install pyyaml)")
+    callers, selected = set(), False
+    for f in sorted(here.glob("*.yaml")):
+        if f.name == "egress.yaml":
+            continue
+        for d in yaml.safe_load_all(f.read_text()):
+            if not d or d.get("kind") != "NetworkPolicy" or d["metadata"].get("namespace") != ns:
+                continue
+            spec = d["spec"]
+            if "Ingress" not in spec.get("policyTypes", []):
+                continue
+            sel = spec.get("podSelector") or {}
+            if sel and sel.get("matchLabels", {}).get("app") != app:
+                continue
+            selected = True
+            for rule in spec.get("ingress", []):
+                ports = _ports(rule)
+                if ports is not None and port not in ports:
+                    continue
+                assert rule.get("from"), f"{f.name} {ns}/{d['metadata']['name']}: ingress rule open to everyone"
+                for peer in rule["from"]:
+                    names = peer.get("namespaceSelector", {}).get("matchLabels", {})
+                    pod = peer.get("podSelector", {}).get("matchLabels", {})
+                    assert set(peer) == {"namespaceSelector", "podSelector"} and \
+                        set(names) == {"kubernetes.io/metadata.name"} and pod, \
+                        f"{f.name} {ns}/{d['metadata']['name']}: ingress peer {peer} is not one named namespace's pods"
+                    callers.add((names["kubernetes.io/metadata.name"], tuple(sorted(pod.items()))))
+    assert selected, f"no ingress policy selects {ns}/{app}: anything could reach it"
+    return callers
+
+
+def check_embers(docs):
+    """The embers' paths (lab/cluster/README.md, "Embers"): the event broker and ms-broker reach
+    each other on exactly one port each, and nothing else reaches those ports."""
+    # Egress: allowed both ways.
+    assert egress_reach(docs, "events", "event-broker", "mail", "ms-broker", 8086), \
+        "events/event-broker can't reach mail/ms-broker:8086 (wake)"
+    assert egress_reach(docs, "mail", "ms-broker", "events", "event-broker", 8081), \
+        "mail/ms-broker can't reach events/event-broker:8081 (ingest)"
+    # ms-broker creates and wakes the embers' sessions through the kagent gateway.
+    assert egress_reach(docs, "mail", "ms-broker", "agentgateway-system", None, 8083), \
+        "mail/ms-broker can't reach the kagent gateway"
+    # The event broker's in-cluster reach is DNS and the wake port, nothing else in mail.
+    for d in docs:
+        if d["metadata"]["namespace"] != "events":
+            continue
+        for peer in peers(d):
+            ns_sel = peer.get("namespaceSelector")
+            if ns_sel:
+                named = set(ns_sel.get("matchLabels", {}).values())
+                assert named in ({"kube-system"}, {"mail"}), f"events/{d['metadata']['name']} reaches {sorted(named)}"
+                if named == {"mail"}:
+                    assert peer.get("podSelector") == {"matchLabels": {"app": "ms-broker"}}, f"events reaches mail beyond ms-broker: {peer}"
+    # Ingress: only these callers.
+    tools_gw = {("agentgateway-system", (("gateway.networking.k8s.io/gateway-name", "tools"),))}
+    want = {
+        ("mail", "ms-broker", 8086): {("events", (("app", "event-broker"),))},
+        ("mail", "ms-broker", 8085): tools_gw,
+        ("events", "event-broker", 8081): {("mail", (("app", "ms-broker"),))},
+    }
+    for (ns, app, port), callers in want.items():
+        got = ingress_callers(ns, app, port)
+        assert got == callers, f"{ns}/{app}:{port} reachable from {sorted(got)}, want only {sorted(callers)}"
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@
 #   - `attic-push` (the trusted builder's Job, lab/attic/push-job.yaml): DNS and Attic on 8080 only
 #     in the cluster (no Kubernetes API), plus the internet below.
 #   - `events` (events.yaml): DNS only in the cluster, and no internet. events/event-broker alone
-#     also reaches AWS, by address: TCP 443 to the VPC's SQS interface endpoint (private DNS, so
+#     also reaches ms-broker's wake port (mail/ms-broker :8086, egress-cluster-event-broker: an
+#     ember woken by a new event), and AWS, by address: TCP 443 to the VPC's SQS interface endpoint (private DNS, so
 #     the SDK's sqs.us-east-2.amazonaws.com lands there) and Pod Identity's agent
 #     (169.254.170.23:80) for its credentials (egress-aws-event-broker).
 #   - the internet (TCP 443 to public addresses only) for exactly these pods:
@@ -64,7 +65,10 @@
 # and after any cluster or node change; if it fails, rerun `eks-values.sh` and `egress.py`.
 # `python3 lab/cluster/egress.py --check` asserts the invariants (no IMDS, Pod Identity only for
 # atelet, ate-api-server and the event broker, the ECR endpoints only for atelet and the SQS one
-# only for the event broker, no reach into platform namespaces or raw subnet ranges).
+# only for the event broker, no reach into platform namespaces or raw subnet ranges), and the
+# embers' paths: only events/event-broker reaches mail/ms-broker:8086, only mail/ms-broker reaches
+# events/event-broker:8081, only the tools gateway reaches mail/ms-broker:8085 (those three read
+# from the ingress policies in lab/cluster/*.yaml, with PyYAML).
 # Check the running cluster with lab/isolation.sh and lab/egress-check.sh. Generated: edit the
 # lists at the top of lab/cluster/egress.py and rerun it, rather than editing this file.
 ---
@@ -143,5 +147,7 @@
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet-attic-push", "namespace": "attic-push", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "attic-push"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-internet-all", "namespace": "tailscale", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]}}], "ports": [{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 80}, {"protocol": "UDP", "port": 3478}, {"protocol": "UDP", "port": 41641}]}]}}
+---
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-cluster-event-broker", "namespace": "events", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "event-broker"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mail"}}, "podSelector": {"matchLabels": {"app": "ms-broker"}}}], "ports": [{"protocol": "TCP", "port": 8086}]}]}}
 ---
 {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "egress-aws-event-broker", "namespace": "events", "labels": {"botabot.dev/policy": "egress"}}, "spec": {"podSelector": {"matchLabels": {"app": "event-broker"}}, "policyTypes": ["Egress"], "egress": [{"to": [{"ipBlock": {"cidr": "169.254.170.23/32"}}], "ports": [{"protocol": "TCP", "port": 80}]}, {"to": [{"ipBlock": {"cidr": "10.60.16.37/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}]}}

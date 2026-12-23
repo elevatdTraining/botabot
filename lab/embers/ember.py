@@ -18,6 +18,11 @@ LISTENS = {"mail.received", "chat.message"}
 MENUS = {"calendar": ["read_freebusy", "hold_tentative", "draft_reply", "message_sponsor"]}
 TOOLS = ["navi_read_request", "navi_free_busy", "navi_hold", "navi_draft_reply", "navi_ask_sponsor"]
 TOOLS_URL = "http://tools.agentgateway-system.svc.cluster.local:8080/ember/mcp"
+# The tool server's name. Claude Code names its tools mcp__<server>__<tool>, and the ember harness
+# (lab/harness-ember/managed-settings.json) allows exactly mcp__ember__<each of TOOLS>: one word,
+# so no character of it can be rewritten on the way.
+SERVER = "ember"
+HARNESS = "claude-ember"  # lab/cluster/claude-ember.yaml: no built-in tools, only the ember tools
 REGISTRY_NAMESPACES = ["mail", "events"]  # ms-broker reads it in mail, the event broker in events
 
 
@@ -105,21 +110,25 @@ def render(path):
     preamble = (here / "preamble.md").read_text().strip().replace("{name}", e["name"]).replace("{sponsor}", e["sponsor"])
     registry = {k: v for k, v in e.items() if k != "brief"}
     docs = [
+        # With actorJwt, Substrate's egress adds the session's signed token on the way out: the
+        # broker resolves it to the ember (lab/cluster/embers.yaml keeps it on the route).
         {"apiVersion": "api.kagent.dev/v1alpha3", "kind": "RemoteMCPServer",
-         "metadata": {"name": "ember-tools", "namespace": "kagent"},
+         "metadata": {"name": SERVER, "namespace": "kagent"},
          "spec": {"description": "The ember tools (ms-broker), through agentgateway.",
-                  "protocol": "STREAMABLE_HTTP", "url": TOOLS_URL}},
+                  "protocol": "STREAMABLE_HTTP", "url": TOOLS_URL,
+                  "actorJwt": {"audiences": ["kagent-agent-info"], "expirationSeconds": 900}}},
         {"apiVersion": "api.kagent.dev/v1alpha3", "kind": "AgentTemplate",
          "metadata": {"name": n, "namespace": "kagent"},
          "spec": {"description": f"{e['name']}, {e['sponsor']}'s ember.",
                   "modelConfig": {"name": "claude-coder"},
                   "systemPrompt": preamble + "\n\n" + e["brief"],
-                  "tools": [{"mcp": {"server": {"kind": "RemoteMCPServer", "name": "ember-tools"},
+                  "tools": [{"mcp": {"server": {"kind": "RemoteMCPServer", "name": SERVER},
                                      "tools": TOOLS}}]}},
-        # No built-in tools at all (claude-noshell.yaml): the ember tools are all it can use.
+        # No built-in tools at all (claude-ember.yaml): the ember tools are all it can use. No
+        # egressPolicyRefs: its sandbox reaches nothing but its one tool server, the tools gateway.
         {"apiVersion": "api.kagent.dev/v1alpha3", "kind": "Agent",
          "metadata": {"name": n, "namespace": "kagent", "labels": {"botabot.dev/kind": "ember"}},
-         "spec": {"template": {"ref": {"name": n}}, "harnessRef": {"name": "claude-noshell"}}},
+         "spec": {"template": {"ref": {"name": n}}, "harnessRef": {"name": HARNESS}}},
     ]
     for ns in REGISTRY_NAMESPACES:
         docs.append({"apiVersion": "v1", "kind": "ConfigMap",

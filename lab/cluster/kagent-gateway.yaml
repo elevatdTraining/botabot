@@ -56,9 +56,13 @@ spec:
         - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
     # Connect Microsoft 365 and D1 confirmations (ms-broker :8080, mail.yaml): the same Entra
     # sign-in and role check; the broker verifies the token again. /link/m365, /link/m365/status,
-    # /link/m365/unlink, /link/taint/pending, /link/taint/confirm, /link/taint/summary (below). The
+    # /link/m365/unlink, /link/taint/pending, /link/taint/confirm, /link/taint/summary (below), and
+    # the embers' person routes (Navi's cards for the sponsor and the pinned assistant's mail
+    # answers): /link/ember/cards, /link/ember/cards/{id}/approve|decline|dismiss,
+    # /link/ember/mine, /link/shown, /link/shown/{id}/use, all under the /link/ prefix. The
     # old /mail/* paths stay as aliases for older app builds. Nothing else of the broker is
-    # published.
+    # published: only its :8080 listener is a backend here (the embers' tools, :8085, are the
+    # tools gateway's, embers.yaml; wake, :8086, is the event broker's alone).
     #
     # The Info pane's count of a conversation's held calls (GET /link/taint/summary?context=<id>):
     # its own named rule (an Exact match wins over the /link/ prefix), so the per-person rate limit

@@ -43,6 +43,7 @@ jobs:
           - { repository: botabot/llm-guard,        dockerfile: lab/llm-guard/Dockerfile,         context: lab/llm-guard }
           - { repository: botabot/whoami-mcp,       dockerfile: lab/whoami-mcp/Dockerfile,        context: lab/whoami-mcp }
           - { repository: botabot/claude-noshell,   dockerfile: lab/harness-noshell/Dockerfile,   context: lab/harness-noshell }
+          - { repository: botabot/claude-ember,     dockerfile: lab/harness-ember/Dockerfile,     context: lab/harness-ember }
           - { repository: botabot/claude-assistant, dockerfile: lab/harness-assistant/Dockerfile, context: lab/harness-assistant }
     uses: ./.github/workflows/push-image.yml
     with:

@@ -27,6 +27,7 @@ git-broker lab/cluster/git-broker.yaml
 llm-guard lab/cluster/llm-guard.yaml
 whoami-mcp lab/cluster/whoami-mcp.yaml
 claude-noshell lab/cluster/claude-noshell.yaml
+claude-ember lab/cluster/claude-ember.yaml
 claude-assistant lab/cluster/claude-assistant.yaml
 claude-locked lab/cluster/claude-locked.yaml
 claude-forge lab/cluster/claude-forge.yaml

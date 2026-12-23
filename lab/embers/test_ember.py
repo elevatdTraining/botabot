@@ -63,13 +63,42 @@ class EmberTest(unittest.TestCase):
         template = next(d for d in docs if d["kind"] == "AgentTemplate")
         self.assertEqual(len(template["spec"]["tools"]), 1)
         mcp = template["spec"]["tools"][0]["mcp"]
-        self.assertEqual(mcp["server"]["name"], "ember-tools")
+        self.assertEqual(mcp["server"]["name"], "ember")
         self.assertEqual(mcp["tools"], ["navi_read_request", "navi_free_busy", "navi_hold",
                                         "navi_draft_reply", "navi_ask_sponsor"])
         agent = next(d for d in docs if d["kind"] == "Agent")
         self.assertEqual((agent["metadata"]["namespace"], agent["metadata"]["name"]), ("kagent", "navi"))
         server = next(d for d in docs if d["kind"] == "RemoteMCPServer")
-        self.assertTrue(server["spec"]["url"].endswith("/ember/mcp"))
+        self.assertEqual(server["metadata"]["name"], "ember")
+        self.assertEqual(server["spec"]["url"], "http://tools.agentgateway-system.svc.cluster.local:8080/ember/mcp")
+        # The broker knows the session only by its actor token.
+        self.assertEqual(server["spec"]["actorJwt"]["audiences"], ["kagent-agent-info"])
+
+    def test_render_agent_runs_on_ember_harness_without_egress(self):
+        agent = next(d for d in ember.render(NAVI) if d["kind"] == "Agent")
+        self.assertEqual(agent["spec"]["harnessRef"], {"name": "claude-ember"})
+        self.assertNotIn("egressPolicyRefs", agent["spec"])
+        self.assertEqual(sorted(agent["spec"]), ["harnessRef", "template"])
+
+    def test_ember_harness_allows_exactly_the_tools(self):
+        settings = json.loads((here / ".." / "harness-ember" / "managed-settings.json").read_text())
+        self.assertEqual(sorted(settings["permissions"]["allow"]),
+                         sorted(f"mcp__{ember.SERVER}__{t}" for t in ember.TOOLS))
+        self.assertEqual(settings["permissions"]["defaultMode"], "dontAsk")
+        self.assertTrue(settings["allowManagedPermissionRulesOnly"])
+        self.assertEqual(sorted(s["serverName"] for s in settings["allowedMcpServers"]),
+                         sorted([ember.SERVER, "kagent_hitl"]))
+        # The mail harness gains none of them.
+        mail = json.loads((here / ".." / "harness-noshell" / "managed-settings.json").read_text())
+        self.assertFalse(any(a.startswith(f"mcp__{ember.SERVER}__") for a in mail["permissions"]["allow"]))
+        self.assertFalse(any(a.startswith("mcp__mail__") for a in settings["permissions"]["allow"]))
+        # Same built-in deny list as the mail harness.
+        self.assertEqual(settings["permissions"]["deny"], mail["permissions"]["deny"])
+
+    def test_gateway_allows_exactly_the_tools(self):
+        text = (here / ".." / "cluster" / "embers.yaml").read_text()
+        import re
+        self.assertEqual(sorted(re.findall(r"mcp\.tool\.name == \"(\w+)\"", text)), sorted(ember.TOOLS))
 
     def test_brief_after_preamble(self):
         docs = ember.render(NAVI)

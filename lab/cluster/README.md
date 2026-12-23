@@ -19,12 +19,14 @@ is retired (Task 9 of `docs/superpowers/plans/2026-12-22-lab-on-eks.md`).
 | `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
 | `claude-locked.yaml` | The `claude-locked` harness: kagent's Claude Code runtime plus managed settings that deny WebSearch and WebFetch, with Python (pandas), curl and jq added (`lab/harness/`). Agents use it instead of `claude-default`. |
 | `claude-noshell.yaml` | The `claude-noshell` harness: the stock runtime (no Python, curl or jq) with managed settings that refuse any call no managed allow rule covers (dontAsk; allowed: the three mail tools), deny every built-in tool (shells, file reads and writes, subagents, skills, the web), load only the `mail` and `kagent_hitl` MCP servers and run no hooks (`lab/harness-noshell/`). For agents that need only their MCP tools: `mail`. |
+| `claude-ember.yaml` | The `claude-ember` harness: built like `claude-noshell` (no built-in tools, dontAsk, no hooks), but its only allow rules are Navi's five ember tools (`mcp__ember__navi_*`) and only the `ember` and `kagent_hitl` MCP servers load (`lab/harness-ember/`). For the embers (Navi, rendered by `lab/embers/ember.py`). Neither it nor `claude-noshell` allows the other's tools. |
+| `embers.yaml` | The tools gateway's `/ember/mcp` route: Navi's five tools (allow-list), to `ms-broker :8085`, keeping the actor token (the broker refuses anything but an ember's session). "Embers" below. |
 | `claude-assistant.yaml` | The `claude-assistant` harness: the stock runtime with managed settings like `claude-noshell`'s, but allowing the assistant's own MCP tools (Exa, Polygon, Linear, delegate) and `AskUserQuestion`, loading only those MCP servers and `kagent_hitl`, and keeping kagent's loopback HTTP hooks (they park a question for the app's card) (`lab/harness-assistant/`). For `assistant`. |
 | `llm-guard.yaml` | The model gateway refuses Anthropic's server-side tools (web search, web fetch, code execution): agentgateway asks `llm-guard` (`lab/llm-guard/`) about every model request, with its body, and fails closed. |
 | `exa.yaml` | Web search and page reading through Exa only: agentgateway's `tools` gateway serves Exa's MCP server with the key added at the gateway, allows only `web_search_exa` and `web_fetch_exa`, and logs every call (`kubectl -n agentgateway-system logs deploy/tools`). In a session tainted by mail, both tools wait for the person's confirmation (ext_authz to `ms-broker :8084` with the request body; Linear's writes too; that ext_authz is fail-closed, so Exa and Linear reads depend on `ms-broker` being up). `lab/tools-gateway-check.sh` proves the header rules against mocks: Exa never sees `authorization`, Linear sees only its key, Polygon never sees a caller's token. Needs the `exa-api-key` Secret (see the file). |
 | `polygon.yaml` + `connectors/polygon/` | US market data through Polygon only: our own MCP wrapper (`connectors/polygon/`, Rust, built and `kind`-loaded like `llm-guard`) holds the key in its pod env and calls `api.polygon.io`; the `tools` gateway allows four read-only tools and logs every call. Needs the `polygon-api-key` Secret (see the file). |
 | `linear.yaml` | Creating, updating, commenting on and reading Linear issues: the `tools` gateway serves Linear's hosted MCP (`mcp.linear.app`) with the user's key added at the gateway as a `Bearer` token, allows only the tools it names exactly (`CreateIssue`, `UpdateIssue`, `PostComment`, and Linear's `Get*`/`List*` reads and `RetrieveEntities`, each by name; after mail ms-broker holds every Linear call but those reads), and refuses deletes/admin, search, file readers and any tool Linear adds later. Needs the `linear-api-key` Secret (see the file). |
-| `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` (see the file); the link and confirmation routes are in `kagent-gateway.yaml`, the callback reaches it through `tailnet.yaml`. |
+| `mail.yaml` + `connectors/mail/`, `connectors/ms-broker/` | Reading the signed-in person's own Outlook mail, read-only (`docs/wiki/Mail-Architecture.md`), on Entra Agent ID: namespace `mail` with `mail-mcp` (Graph, no credential of its own) and `ms-broker` (each person connects Microsoft 365 once; the broker turns that into one agent's own token for that person, and keeps D1's taint and confirmations), and the `mail` gateway (strip, ext_authz returning the mail agent's Graph token, allow-list of three tools; no token exchange of its own). The `mail` agent runs on `claude-noshell` (no built-in tools: no shell, no file reads or writes); `mail-probe` keeps `claude-locked`'s shell for the isolation proof. Needs the `ms-broker` Secret from `lab/out/agents.env` and `lab/out/embers.env` (see the file), and the `ember-navi` ConfigMap ("Embers" below); the link and confirmation routes are in `kagent-gateway.yaml`, the callback reaches it through `tailnet.yaml`. |
 | `delegate.yaml` + `connectors/delegate/` | Agent delegation (`docs/superpowers/specs/2026-12-14-agent-delegation-design.md`): the `delegate` gateway (strip, ext_authz to `ms-broker :8082`, `ask_agent` only) in front of `delegate-mcp` (namespace `delegate`), which asks another agent through the `kagent` gateway as the same person and taints the session after a mail answer. The assistant and `probe` have the tool; `delegate-probe` has it but may not use it. |
 | `assistant.yaml` | The everyday assistant (label `botabot.dev/kind=assistant`) on `claude-assistant`, no shell: Exa for the web, Polygon, Linear, AskUserQuestion, and `ask_agent` to `kagent/mail` for mail questions and to `kagent/forge` for code and data work (one coder conversation per assistant conversation, so its workspace carries across asks). |
 | `meter.yaml` + `connectors/meter/` | Conversation info: model usage per conversation from the `llm` gateway's access log (OTLP, usage records only, off the request path), child conversations reported by delegate-mcp, and the app's per-conversation notes. The app reaches `/usage/` and `/conversation-meta/` through the `kagent` route (Entra-checked, per-person rate limit); meter checks with kagent, as the caller, that the conversation is theirs. Ids and counts only, on a PVC; reaches only the kagent gateway. Needs two random token Secrets (head comment). |
@@ -69,8 +71,9 @@ values on a command line. The templates are rendered with `envsubst` and an expl
 7. `kagent-gateway.yaml`, `kagent-auth.yaml`, `kagent-runtime.yaml`, then the kagent helm upgrade
    with `install/values/kagent.yaml` (trusted-proxy and the runtime URLs, "People" below).
 8. `whoami-mcp.yaml`; the harnesses `claude-locked.yaml`, `claude-noshell.yaml`,
-   `claude-assistant.yaml`, `claude-forge.yaml`.
-9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`.
+   `claude-assistant.yaml`, `claude-forge.yaml`, `claude-ember.yaml` (once pinned).
+9. The tools: `exa.yaml` (the `tools` gateway), `polygon.yaml`, `linear.yaml`, `charts.yaml`,
+   `embers.yaml`. The ember ConfigMaps (`ember.py render`, "Embers" below) before step 10.
 10. `mail.yaml`, `meter.yaml`, `delegate.yaml`, `namer.yaml`, `lab/attic/attic.yaml`, `events.yaml`
     (after `lab/aws/events`' apply with `eks_cluster_name = "anvil-lab"`: its Pod Identity
     association; "Events" below).
@@ -125,6 +128,65 @@ Then the broker is Ready (`kubectl -n events get pods`), its log shows no `queue
 `GET https://botabot.snowy-geological.ts.net/events` answers 401 without a token, 403 for a
 `Botabot.User` or a token from any other client than the Botabot app, and the list for an admin
 in the app (the Events page). `lab/isolation.sh`'s "events (cluster)" section checks all of it.
+
+## Embers
+
+An ember is an agent with an identity of its own (Navi, `navi@insightfullens.com`, Sam's
+scheduling assistant), described by one file, `lab/embers/navi.md`.
+`python3 lab/embers/ember.py render lab/embers/navi.md` gives its kagent objects (the
+`ember` RemoteMCPServer with `actorJwt`, the `navi` AgentTemplate, and the `navi` Agent on
+`claude-ember`, with no `egressPolicyRefs`) and its registry ConfigMap `ember-navi` (key
+`ember.json`) in both `mail` and `events`. The paths:
+
+- **Ingest:** ms-broker's Graph source (Navi's mailbox and chats, the sponsor's Inbox) posts each
+  new message's CloudEvent to the event broker's `POST /ingest` on `:8081` (`INGEST_ADDR`), which
+  only `mail/ms-broker` may reach (events.yaml's ingress).
+- **Wake:** a new event for an ember that listens for its type: the event broker calls
+  `POST http://ms-broker.mail.svc.cluster.local:8086/ember/wake` (`MS_BROKER_WAKE_URL`), which only
+  `events/event-broker` may reach (mail.yaml's ingress; egress.py's `egress-cluster-event-broker`).
+  ms-broker then starts or continues Navi's session through the kagent gateway
+  (`KAGENT_GATEWAY_URL`).
+- **Tools:** Navi's sandbox has one tool server, the tools gateway's `/ember/mcp` (embers.yaml):
+  five tools, to `ms-broker :8085`, which only the tools gateway may reach. The broker refuses any
+  session that isn't an ember's.
+- **The person:** the app reaches Navi's cards and the pinned assistant's mail answers on the
+  kagent route's `/link/` prefix (`/link/ember/cards`, `…/{id}/approve|decline|dismiss`,
+  `/link/ember/mine`, `/link/shown`, `/link/shown/{id}/use`; ms-broker `:8080`). delegate-mcp
+  posts a mail answer for the person to `POST /shown` on the taint API (`:8083`), which it could
+  already reach.
+
+`python3 lab/cluster/egress.py --check` asserts the three ports' callers (read from the ingress
+policies in `lab/cluster/*.yaml`) and that the event broker reaches nothing else in the cluster but
+DNS. `python3 -m unittest discover -s lab/embers` checks the render and that the ember harness
+allows exactly the five tools (and the mail harness none of them).
+
+**The event broker loads the embers once, at start** (`EMBERS_DIR`): after adding, removing or
+changing an ember, apply its ConfigMaps and `kubectl -n events rollout restart deploy/event-broker`.
+ms-broker reads them at start too: restart it as well (`-n mail rollout restart deploy/ms-broker`).
+Every ember in `EMBER_IDS` (the `ms-broker` Secret, from `lab/out/embers.env`) needs its
+ConfigMap mounted in both Deployments (one projected item per ember), or ms-broker won't start.
+
+Order, after `lab/tofu`'s apply has written `lab/out/embers.env`, with `kubectl diff` before each:
+
+1. Prerequisites: the ECR repository `botabot/claude-ember` (`~/anvil/infra/eks/main.tf`), CI's
+   images for this commit, and `lab/cluster/pin-images.sh <sha>` (ms-broker, event-broker,
+   delegate-mcp, mail-mcp, claude-ember).
+2. `python3 lab/cluster/egress.py --check`, then `egress.yaml` (the new
+   `egress-cluster-event-broker`; not the `tailscale` namespace's policies, as above).
+3. `claude-ember.yaml`.
+4. The ConfigMaps: `python3 lab/embers/ember.py render lab/embers/navi.md > lab/out/ember-navi.yaml`,
+   then apply only its ConfigMap documents.
+5. The `ms-broker` Secret again, with `lab/out/embers.env` (mail.yaml's head), then `mail.yaml`
+   (Role, env, ports, the ConfigMap volume, ingress).
+6. `events.yaml` (rendered as in "Events"): ingest port, wake URL, the ConfigMap volume, ingress.
+7. `embers.yaml`, then `kagent-gateway.yaml` (comments only).
+8. The rest of `lab/out/ember-navi.yaml`: the `ember` RemoteMCPServer, the `navi` AgentTemplate
+   and Agent.
+
+Then: ms-broker's log has `ms-broker ember tools listening on 0.0.0.0:8085` and `ms-broker ember
+wake listening on 0.0.0.0:8086` (it stops at start if Navi's ConfigMap or `APPROVALS_APP_ID` is
+missing), the event broker's `event-broker ingest listening on 0.0.0.0:8081`, and the `navi` Agent
+is Ready.
 
 ## Model access without a key (Anthropic WIF)
 

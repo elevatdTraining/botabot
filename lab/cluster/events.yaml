@@ -8,18 +8,26 @@
 #   Botabot ──Entra token──▶ agentgateway "kagent" ──▶ event-broker :8080 GET /events,
 #     GET /events/<id>  (the `events` rule of the kagent HTTPRoute, kagent-gateway.yaml; the
 #     policy below: Botabot.Admin, and only the Botabot app's own tokens)
+#   ms-broker (the embers' Graph source) ──POST /ingest──▶ event-broker :8081 (INGEST_ADDR; no
+#     auth: only ms-broker may reach it) ──a new event for an ember that listens for its type──▶
+#     ms-broker :8086 POST /ember/wake (MS_BROKER_WAKE_URL)
+#
+# Embers: the broker reads each ember's registry ConfigMap (ember-<name>, rendered into this
+# namespace and mail by lab/embers/ember.py) from EMBERS_DIR, ONCE, at start: after adding,
+# removing or changing an ember, `kubectl -n events rollout restart deploy/event-broker`.
 #
 # Event titles are text from Linear and GitHub, untrusted. Only an admin, in the app, sees them: an
 # agent's token minted on a person's behalf (azp = the agent's identity) passes kagent-entra but
 # not this route's policy, so no agent pulls event text into its context with nobody behind it.
 #
 # Reach (enforced here and in egress.py):
-#   in:  :8080 from the kagent gateway's pods only (NetworkPolicy below). The broker has no auth
-#        of its own: the gateway is the only way in.
-#   out: DNS, TCP 443 to the SQS interface endpoint's address, and Pod Identity's agent
-#        (169.254.170.23:80) for its credentials, nothing else (egress.py: NARROW["events"] and
-#        AWS_ONLY). No internet, no IMDS (also anvil's deny-instance-metadata), nothing in the
-#        cluster but CoreDNS.
+#   in:  :8080 from the kagent gateway's pods only, :8081 (ingest) from mail/ms-broker only
+#        (NetworkPolicy below; egress.py --check asserts the :8081 callers). The broker has no auth
+#        of its own: the gateway, and the policy, are the only way in.
+#   out: DNS, ms-broker's wake port (mail/ms-broker :8086), TCP 443 to the SQS interface
+#        endpoint's address, and Pod Identity's agent (169.254.170.23:80) for its credentials,
+#        nothing else (egress.py: NARROW["events"], POD_REACH and AWS_ONLY). No internet, no IMDS
+#        (also anvil's deny-instance-metadata), nothing else in the cluster.
 #
 # AWS credentials: EKS Pod Identity. lab/aws/events (eks_cluster_name = anvil-lab) associates
 # events/event-broker with the role botabot-event-broker (ReceiveMessage, DeleteMessage,
@@ -87,12 +95,16 @@ spec:
           image: 676607241783.dkr.ecr.us-east-2.amazonaws.com/botabot/event-broker@sha256:b5cc14e9b48c012061708b6ecdb9e73e6d1af18c128728e4bb185b9301f02752
           ports:
             - {name: http, containerPort: 8080}
+            - {name: ingest, containerPort: 8081}   # POST /ingest, from ms-broker only
           env:
             - {name: QUEUE_URL, value: "${QUEUE_URL}"}
             # IMDS is blocked, so nothing else supplies a region.
             - {name: AWS_REGION, value: us-east-2}
             - {name: DB_PATH, value: /data/events.db}
             - {name: RUST_LOG, value: info}
+            - {name: INGEST_ADDR, value: "0.0.0.0:8081"}
+            - {name: MS_BROKER_WAKE_URL, value: "http://ms-broker.mail.svc.cluster.local:8086/ember/wake"}
+            - {name: EMBERS_DIR, value: /etc/embers}   # read once at start (see the head)
           # /healthz is 503 once no queue receive has succeeded for 5 minutes (also the startup
           # grace): not ready, and restarted, while it can't reach SQS.
           readinessProbe:
@@ -105,6 +117,7 @@ spec:
             - {name: db, mountPath: /data}
             # The root filesystem is read-only, and SQLite spills temp files to /tmp.
             - {name: tmp, mountPath: /tmp}
+            - {name: embers, mountPath: /etc/embers, readOnly: true}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -117,6 +130,14 @@ spec:
           persistentVolumeClaim: {claimName: event-broker-db}
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}
+        # Each ember's registry ConfigMap (lab/embers/ember.py render; this namespace's copy), as
+        # <name>.json, as in mail.yaml's ms-broker.
+        - name: embers
+          projected:
+            sources:
+              - configMap:
+                  name: ember-navi
+                  items: [{key: ember.json, path: navi.json}]
 ---
 apiVersion: v1
 kind: Service
@@ -127,8 +148,10 @@ spec:
   selector: {app: event-broker}
   ports:
     - {name: http, port: 8080, targetPort: http}
+    - {name: ingest, port: 8081, targetPort: ingest}
 ---
-# Only the kagent gateway may reach the broker. Kubelet probes come from the node and aren't affected.
+# Only the kagent gateway may reach the broker's API (:8080), and only ms-broker its ingest
+# (:8081). Kubelet probes come from the node and aren't affected.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -145,6 +168,13 @@ spec:
             matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
       ports:
         - {port: 8080, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: mail}
+          podSelector:
+            matchLabels: {app: ms-broker}
+      ports:
+        - {port: 8081, protocol: TCP}
 ---
 # The kagent route's `events` rule may send to the broker's Service.
 apiVersion: gateway.networking.k8s.io/v1beta1

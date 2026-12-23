@@ -45,6 +45,7 @@ All build for `linux/amd64` (the lab node is an `m7a.2xlarge`).
 | `botabot/llm-guard` | `lab/llm-guard/Dockerfile` | `lab/llm-guard` | |
 | `botabot/claude-locked` | `lab/harness/Dockerfile` | `lab/harness` | harness |
 | `botabot/claude-noshell` | `lab/harness-noshell/Dockerfile` | `lab/harness-noshell` | harness |
+| `botabot/claude-ember` | `lab/harness-ember/Dockerfile` | `lab/harness-ember` | harness (embers: Navi); **not yet an ECR repository**: add it to `botabot_images` in `~/anvil/infra/eks/main.tf` |
 | `botabot/claude-assistant` | `lab/harness-assistant/Dockerfile` | `lab/harness-assistant` | harness |
 | `botabot/claude-forge` | `lab/harness-forge/Dockerfile` | `.` | **built on claude-locked** (below) |
 | `botabot/whoami-mcp` | `lab/whoami-mcp/Dockerfile` | `lab/whoami-mcp` | |
@@ -170,6 +171,7 @@ jobs:
           - { repository: botabot/git-broker,   dockerfile: lab/git-broker/Dockerfile, context: lab/git-broker }
           - { repository: botabot/llm-guard,    dockerfile: lab/llm-guard/Dockerfile,  context: lab/llm-guard }
           - { repository: botabot/claude-noshell,   dockerfile: lab/harness-noshell/Dockerfile,   context: lab/harness-noshell }
+          - { repository: botabot/claude-ember,     dockerfile: lab/harness-ember/Dockerfile,     context: lab/harness-ember }
           - { repository: botabot/claude-assistant, dockerfile: lab/harness-assistant/Dockerfile, context: lab/harness-assistant }
     uses: ./.github/workflows/push-image.yml
     with:
