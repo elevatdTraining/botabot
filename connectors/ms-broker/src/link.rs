@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::store::{Link, LinkStore};
+use crate::taint::Who;
 use crate::{Broker, Cached, Pending, PersonToken, USER_ROLE, bearer, error_json};
 
 /// The person-facing routes (`:8080`).
@@ -305,7 +306,7 @@ async fn taint_pending<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: H
         Ok(c) => c,
         Err(r) => return *r,
     };
-    axum::Json(b.taints.held_for(&who.oid, Instant::now())).into_response()
+    axum::Json(b.taints.held_for(&Who::of(&who), Instant::now())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -338,7 +339,7 @@ async fn taint_confirm<S: LinkStore>(
     let decision = if req.allow { "confirmed" } else { "declined" };
     if let Some(batch) = &req.batch {
         // Someone else's batch is the same 404 as an unknown one.
-        let Some((batch, waiting, settled)) = b.taints.answer(&who.oid, batch, req.allow, Instant::now()) else {
+        let Some((batch, waiting, settled)) = b.taints.answer(&Who::of(&who), batch, req.allow, Instant::now()) else {
             return error_json(StatusCode::NOT_FOUND, "no such request waiting for your answer");
         };
         crate::taint::count(&b, &batch.session, crate::taint::decided(req.allow, settled));
@@ -357,7 +358,7 @@ async fn taint_confirm<S: LinkStore>(
     }
     let id = req.id.unwrap_or_default();
     // Someone else's id is the same 404 as an unknown one.
-    let (held, counts) = match b.taints.confirm(&who.oid, &id, req.allow, Instant::now()) {
+    let (held, counts) = match b.taints.confirm(&Who::of(&who), &id, req.allow, Instant::now()) {
         Ok(h) => h,
         Err(crate::taint::Settle::NotFound) => {
             return error_json(StatusCode::NOT_FOUND, "no such call waiting for your confirmation");
@@ -464,7 +465,7 @@ async fn taint_summary<S: LinkStore>(
             );
         }
     };
-    let pending = b.taints.pending_in(&ctx, &who.oid, Instant::now());
+    let pending = b.taints.pending_in(&ctx, &Who::of(&who), Instant::now());
     let c = counts.unwrap_or_default();
     axum::Json(json!({
         "held": c.held, "allowed": c.allowed, "denied": c.denied, "pending": pending, "tainted": counts.is_some(),

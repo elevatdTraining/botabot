@@ -38,7 +38,7 @@ pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredentia
 pub use authz::authz_router;
 pub use ember::{Ember, Embers};
 pub use entra::{Claims, EntraVerifier};
-pub use identity::{Identity, IdentityError, Owner};
+pub use identity::{Identity, IdentityError, Owner, OwnerKind};
 pub use link::link_router;
 pub use store::{Counts, KubeStore, Link, LinkStore, MemoryStore};
 pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
@@ -395,6 +395,19 @@ impl<S: LinkStore> Broker<S> {
         ];
         body.extend_from_slice(form);
         self.token_post(&body).await
+    }
+
+    /// Whose session `actor` (the bare actor token) belongs to, with its kind: an ember's when the
+    /// creator's oid is a registered ember's agent user, otherwise a person's (whose link, or its
+    /// absence, decides the rest as before). Every request that names its session by actor token
+    /// comes through here.
+    pub async fn resolve(&self, actor: &str) -> Result<Owner, IdentityError> {
+        let mut owner = self.identity.owner(actor).await?;
+        owner.kind = match self.config.embers.by_oid(&owner.creator) {
+            Some(e) => OwnerKind::Ember(e.name.clone()),
+            None => OwnerKind::Person,
+        };
+        Ok(owner)
     }
 
     /// Verifies a person's token for the blueprint (audience the blueprint's appId or

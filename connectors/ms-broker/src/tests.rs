@@ -102,7 +102,8 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
 /// Sessions: `a` (mail, created by oid-a), `b` (mail, oid-b), `c` (mail, oid-c, never linked),
 /// `sched` (a service account, as a run with no person behind it), `assist` and `assist-b` (the
 /// assistant, for oid-a and oid-b), `probe` (mail-probe, oid-a), `dprobe` (kagent/probe, oid-a),
-/// `forge` (an agent with no identity, on no list unless a test adds it).
+/// `forge` (an agent with no identity, on no list unless a test adds it), `navi-mail` (mail) and
+/// `navi` (the assistant), created by Navi's agent user ([`NAVI_OID`]).
 async fn lab_with(ttl: Duration) -> Lab {
     lab_custom(ttl, |_| {}).await
 }
@@ -120,6 +121,9 @@ async fn lab_custom(ttl: Duration, change: impl FnOnce(&mut Config)) -> Lab {
         FakeSession { agent: "forge".into(), ..session("forge", creator_id(ISSUER, "oid-a")) },
         FakeSession { agent: "assistant".into(), ..session("assist-b", creator_id(ISSUER, "oid-b")) },
         FakeSession { agent: "assistant".into(), ..session("sched-assist", "system:serviceaccount:kagent:x".into()) },
+        // Navi's own sessions: created with its agent user's token, so their creator is its oid.
+        session("navi-mail", creator_id(ISSUER, NAVI_OID)),
+        FakeSession { agent: "assistant".into(), ..session("navi", creator_id(ISSUER, NAVI_OID)) },
     ];
     let kagent = testutil::fake_kagent(sessions, SA).await;
     let (entra_url, entra) = testutil::fake_entra(TENANT).await;
@@ -1289,6 +1293,117 @@ async fn ember_check_refuses_another_users_token() {
     for s in lab.entra.secrets.lock().unwrap().iter() {
         assert!(!msg.contains(s.as_str()));
     }
+}
+
+const SPONSOR_UPN: &str = "sam@insightfullens.com";
+
+/// Sam's Botabot sign-in, his UPN as Entra writes it (any case: UPNs are case-insensitive).
+fn sams_sign_in() -> String {
+    signed_in_with("oid-sam", json!({ "azp": BOTABOT_APP, "upn": "Sam@InsightfulLens.com" }))
+}
+
+#[tokio::test]
+async fn sessions_resolve_to_a_person_or_an_ember() {
+    let lab = ember_lab().await;
+    let navi = lab.broker.resolve(&actor("navi")).await.unwrap();
+    assert_eq!(navi.kind, crate::OwnerKind::Ember("navi".into()));
+    assert_eq!(navi.creator, NAVI_OID);
+    let sam = lab.broker.resolve(&actor("assist")).await.unwrap();
+    assert_eq!(sam.kind, crate::OwnerKind::Person);
+    // With no embers registered, Navi's oid is just someone (unlinked).
+    let plain = self::lab().await;
+    assert_eq!(plain.broker.resolve(&actor("navi")).await.unwrap().kind, crate::OwnerKind::Person);
+}
+
+#[tokio::test]
+async fn ember_session_cannot_get_mail_or_delegate_token() {
+    let lab = ember_lab().await;
+    // Even if someone had linked Microsoft 365 under Navi's oid.
+    lab.linked(NAVI_OID).await;
+    let before = lab.entra.grants().len();
+    let r = lab.authz(Some(&actor("navi-mail"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], "embers can't use mail");
+    assert!(r.headers.get("authorization").is_none());
+    let r = lab.delegate(Some(&actor("navi"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], "embers can't use delegate");
+    assert!(r.headers.get("authorization").is_none() && r.headers.get("x-botabot-session").is_none());
+    assert_eq!(lab.entra.grants().len(), before, "no token request reached Entra");
+}
+
+#[tokio::test]
+async fn unknown_oid_is_refused() {
+    let lab = ember_lab().await;
+    // oid-c is neither an ember nor linked: refused as before.
+    let r = lab.authz(Some(&actor("c"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], UNLINKED);
+    let r = lab.authz(Some(&actor("sched"))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(lab.entra.grants().is_empty());
+}
+
+#[tokio::test]
+async fn ember_held_call_goes_to_sponsor() {
+    let lab = ember_lab().await;
+    lab.taint("session-navi").await;
+    let r = lab.tool("navi", "web_search_exa", json!({"query": "free slots"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let pending = |token: String| {
+        let b = lab.broker.clone();
+        async move {
+            let r = call(link_router(b), "GET", "/link/taint/pending", Some(&token)).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            r.json().as_array().unwrap().clone()
+        }
+    };
+    let confirm = |token: String, id: String| {
+        let b = lab.broker.clone();
+        async move {
+            let body = json!({ "id": id, "allow": true }).to_string();
+            send(link_router(b), "POST", "/link/taint/confirm", Some(&token), body).await.status
+        }
+    };
+    let sams = pending(sams_sign_in()).await;
+    assert_eq!(sams.len(), 1, "{sams:?}");
+    assert_eq!(sams[0]["ember"], "navi");
+    assert_eq!(sams[0]["session"], "session-navi");
+    assert_eq!(sams[0]["tool"], "web_search_exa");
+    let id = sams[0]["id"].as_str().unwrap().to_string();
+    // Jamie sees nothing of it and can't confirm it; nor can anyone signed in as Navi's oid.
+    let jamie = signed_in_with("oid-jamie", json!({ "azp": BOTABOT_APP, "upn": "jamie@insightfullens.com" }));
+    assert!(pending(jamie.clone()).await.is_empty());
+    assert_eq!(confirm(jamie, id.clone()).await, StatusCode::NOT_FOUND);
+    let as_navi = signed_in_with(NAVI_OID, json!({ "azp": BOTABOT_APP, "upn": NAVI_UPN }));
+    assert!(pending(as_navi.clone()).await.is_empty());
+    assert_eq!(confirm(as_navi, id.clone()).await, StatusCode::NOT_FOUND);
+    // A token that carries the sponsor's UPN but comes from an agent, not Sam's own sign-in.
+    let agents = signed_in_with("oid-sam", json!({ "azp": ASSIST_ID, "upn": SPONSOR_UPN }));
+    assert_eq!(confirm(agents, id.clone()).await, StatusCode::FORBIDDEN);
+    // Sam confirms it: the call passes, once.
+    assert_eq!(confirm(sams_sign_in(), id.clone()).await, StatusCode::NO_CONTENT);
+    assert!(pending(sams_sign_in()).await.is_empty());
+    assert_eq!(lab.tool("navi", "web_search_exa", json!({"query": "free slots"})).await.status, StatusCode::OK);
+    // A person's own held calls carry no ember.
+    lab.taint("session-assist").await;
+    assert_eq!(lab.tool("assist", "web_search_exa", json!({"query": "a"})).await.status, StatusCode::FORBIDDEN);
+    let mine = lab.pending("oid-a").await;
+    assert_eq!(mine.len(), 1);
+    assert!(mine[0].get("ember").is_none(), "{mine:?}");
+    assert!(pending(sams_sign_in()).await.is_empty(), "oid-a's call isn't Sam's");
+}
+
+#[tokio::test]
+async fn ember_git_check_goes_to_sponsor() {
+    let lab = ember_lab().await;
+    lab.taint("session-navi").await;
+    let r = lab.check("navi", "git push origin main", "push").await;
+    assert_eq!(r["allow"], false, "{r}");
+    let r = call(link_router(lab.broker.clone()), "GET", "/link/taint/pending", Some(&sams_sign_in())).await;
+    let held = r.json();
+    assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held[0]["ember"], "navi");
 }
 
 #[tokio::test]
