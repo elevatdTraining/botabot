@@ -59,13 +59,13 @@ pub use taint::{CHARTS_PATH, taint_router, tools_authz_router};
 /// The role a Botabot sign-in must carry to link, check or unlink.
 pub const USER_ROLE: &str = "Botabot.User";
 /// What a mail agent's token is for. Fixed here: no caller chooses a scope.
-pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+pub const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
 
 /// What an ext_authz listener hands out tokens for. Each purpose has its own listener, its own
 /// allowed callers and its own scope, all fixed by the broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read`.
+    /// `:8081`, the `mail` gateway: callers `MAIL_AGENTS`, scope Graph `Mail.Read` and `Calendars.Read`.
     Mail,
     /// `:8082`, the `delegate` gateway: callers `DELEGATE_FROM`, scope `SERVER_SCOPE`.
     Delegate,

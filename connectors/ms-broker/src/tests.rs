@@ -25,7 +25,7 @@ const TENANT: &str = "tenant-1";
 const AUDIENCE: &str = "botabot-server";
 const SA: &str = "kagent-sa-token";
 const SERVER_SCOPE: &str = "api://botabot-server/access_as_user";
-const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read";
 const MAIL_ID: &str = "mail-agent-id";
 const MAIL_PROBE_ID: &str = "mail-probe-agent-id";
 const ASSIST_ID: &str = "assistant-agent-id";
@@ -568,7 +568,7 @@ fn agent_list_settings() {
 #[test]
 fn purposes_fix_their_scopes() {
     let c = config("http://127.0.0.1:9", Duration::from_secs(1));
-    assert_eq!(Purpose::Mail.scope(&c), "https://graph.microsoft.com/Mail.Read");
+    assert_eq!(Purpose::Mail.scope(&c), MAIL_SCOPE);
     assert_eq!(Purpose::Delegate.scope(&c), SERVER_SCOPE);
     assert_eq!(Purpose::Mail.callers(&c), crate::mail_agents(None).as_slice());
     assert_eq!(Purpose::Delegate.callers(&c), crate::delegate_from(None).as_slice());

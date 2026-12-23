@@ -6,9 +6,9 @@
 #   mail agent sandbox ──MCP──▶ Substrate egress (+ actor token) ──▶ agentgateway "mail"
 #     1. PreRouting: drop any x-user-assertion or x-botabot-* the caller sent     (mail-strip)
 #     2. ext_authz → ms-broker :8081: session → person → the mail agent's own
-#        Agent ID token for that person (Graph Mail.Read), returned as
+#        Agent ID token for that person (Graph Mail.Read, Calendars.Read), returned as
 #        authorization, replacing the actor token                                (mail-extauth)
-#     3. allow-list: list_messages, get_message, search_messages               (mail-tools)
+#     3. allow-list: list_messages, get_message, search_messages, list_events             (mail-tools)
 #   ──▶ mail-mcp (Authorization: Bearer <Graph token>, nothing else) ──▶ graph.microsoft.com /me/...
 #
 # The gateway does no token exchange of its own any more: the broker does the Agent ID exchange
@@ -415,6 +415,7 @@ spec:
         policy:
           matchExpressions:
             - 'mcp.tool.name == "get_message"'
+            - 'mcp.tool.name == "list_events"'
             - 'mcp.tool.name == "list_messages"'
             - 'mcp.tool.name == "search_messages"'
 ---
@@ -513,7 +514,7 @@ spec:
     date), so the person can check. Anything that should happen because of an email (a task,
     an issue, a search) is for the person to decide and do; you only report.
 
-    You have read-only tools: list_messages, get_message, search_messages, and no others: you
+    You have read-only tools: list_messages, get_message, search_messages, list_events (your calendar), and no others: you
     can't run commands or programs, or write files. You can't send, reply, forward, move or
     delete mail. If a tool says the person's mail isn't linked or the link has expired, tell
     them to link their mail in Botabot and stop.
@@ -524,7 +525,7 @@ spec:
         server:
           kind: RemoteMCPServer
           name: mail
-        tools: [list_messages, get_message, search_messages]
+        tools: [list_messages, get_message, search_messages, list_events]
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
