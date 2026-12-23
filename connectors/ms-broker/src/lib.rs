@@ -19,6 +19,7 @@
 
 pub mod agentid;
 pub mod authz;
+pub mod ember;
 pub mod entra;
 pub mod identity;
 pub mod link;
@@ -35,6 +36,7 @@ use serde::Deserialize;
 
 pub use agentid::{AgentIds, BlueprintCredential, FileCredential, StaticCredential};
 pub use authz::authz_router;
+pub use ember::{Ember, Embers};
 pub use entra::{Claims, EntraVerifier};
 pub use identity::{Identity, IdentityError, Owner};
 pub use link::link_router;
@@ -119,6 +121,8 @@ pub struct Config {
     /// [`DEFAULT_KAGENT_GATEWAY_URL`]): whether a conversation is the caller's is asked there, with
     /// the caller's own token, as meter does (`/link/taint/summary`).
     pub kagent_gateway_url: String,
+    /// The embers: `EMBER_IDS` and their ConfigMaps in `EMBERS_DIR` ([`Embers::load`]).
+    pub embers: Embers,
 }
 
 /// The `kagent` gateway, in the cluster.
@@ -177,7 +181,8 @@ impl Config {
     /// which only work together: `BLUEPRINT_APP_ID`, `AGENT_IDS` ([`AgentIds::parse`]),
     /// `BLUEPRINT_ASSERTION_FILE`, `LINK_APP_ID`, `SERVER_SCOPE`, `PERSON_CLIENTS`. Optional: `MAIL_AGENTS` ([`mail_agents`]),
     /// `DELEGATE_FROM` ([`delegate_from`]), `CHARTS_FROM` ([`charts_from`]),
-    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]) and
+    /// `KAGENT_GATEWAY_URL` (default [`DEFAULT_KAGENT_GATEWAY_URL`]), `EMBER_IDS` with
+    /// `EMBERS_DIR` (default [`ember::DEFAULT_EMBERS_DIR`]; see [`Embers::load`]) and
     /// `TOKEN_BASE_URL` (a test override; default `https://login.microsoftonline.com`).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         let optional = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -217,6 +222,13 @@ impl Config {
             Ok(v)
         };
         let assertion_file = std::path::PathBuf::from(var("BLUEPRINT_ASSERTION_FILE")?);
+        let embers = match optional("EMBER_IDS") {
+            None => Embers::default(),
+            Some(ids) => {
+                let dir = optional("EMBERS_DIR").unwrap_or_else(|| ember::DEFAULT_EMBERS_DIR.into());
+                Embers::load(&ids, std::path::Path::new(&dir))?
+            }
+        };
         Ok(Config {
             entra_audience: var("ENTRA_AUDIENCE")?,
             tenant_id: tenant,
@@ -244,9 +256,11 @@ impl Config {
                 if list.is_empty() || !list.iter().all(|c| plain_id(c)) {
                     bail!("PERSON_CLIENTS must list appIds, comma-separated");
                 }
-                if let Some(c) =
-                    list.iter().find(|c| **c == agent_ids.blueprint || agent_ids.map.values().any(|a| a == *c))
-                {
+                if let Some(c) = list.iter().find(|c| {
+                    **c == agent_ids.blueprint
+                        || agent_ids.map.values().any(|a| a == *c)
+                        || embers.iter().any(|e| e.identity == **c)
+                }) {
                     bail!(
                         "PERSON_CLIENTS names {c}, an agent identity or the blueprint: agents never act as the person"
                     );
@@ -256,6 +270,7 @@ impl Config {
             agent_ids,
             assertion_file,
             kagent_gateway_url: url_setting("KAGENT_GATEWAY_URL", DEFAULT_KAGENT_GATEWAY_URL)?,
+            embers,
         })
     }
 
@@ -310,6 +325,8 @@ pub struct Broker<S: LinkStore> {
     slots: Mutex<HashMap<String, Slot>>,
     /// Entra Agent ID: the agents' identities, the SPIRE credential, the caches.
     pub(crate) agents: agentid::Agents,
+    /// The embers' T2s and agent-user tokens.
+    pub(crate) ember_tokens: ember::Tokens,
     /// D1: tainted sessions seen, calls held for confirmation, approvals.
     pub(crate) taints: taint::Taints,
 }
@@ -350,6 +367,7 @@ impl<S: LinkStore> Broker<S> {
             pending: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             agents,
+            ember_tokens: ember::Tokens::default(),
             taints: taint::Taints::default(),
         }))
     }

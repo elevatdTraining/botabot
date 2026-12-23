@@ -28,7 +28,7 @@ use crate::{Broker, LinkStore, PersonToken, Purpose, TokenError, TokenReply};
 
 pub(crate) const JWT_BEARER_ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const OBO_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
-const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
+pub(crate) const EXCHANGE_SCOPE: &str = "api://AzureADTokenExchange/.default";
 /// Cached tokens are used until this long before they expire.
 const MARGIN: Duration = Duration::from_secs(60);
 
@@ -117,27 +117,27 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    fn new(token: Secret, expires_in: Duration) -> Held {
+    pub(crate) fn new(token: Secret, expires_in: Duration) -> Held {
         Held { token, until: Instant::now() + expires_in.saturating_sub(MARGIN) }
     }
 
-    fn fresh(held: &Option<Held>) -> Option<Secret> {
+    pub(crate) fn fresh(held: &Option<Held>) -> Option<Secret> {
         held.as_ref().filter(|h| h.until > Instant::now()).map(|h| h.token.clone())
     }
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Held>>>;
+pub(crate) type Slot = Arc<tokio::sync::Mutex<Option<Held>>>;
 
 /// Token slots by key. A slot's async mutex is held across its fetch, so concurrent callers for
 /// the same key wait for one request instead of each making their own.
 pub(crate) struct Slots<K>(Mutex<HashMap<K, Slot>>);
 
 impl<K: Eq + Hash> Slots<K> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Slots(Mutex::new(HashMap::new()))
     }
 
-    fn get(&self, key: K) -> Slot {
+    pub(crate) fn get(&self, key: K) -> Slot {
         self.0.lock().unwrap().entry(key).or_default().clone()
     }
 }
@@ -149,7 +149,7 @@ pub(crate) struct Agents {
     /// The blueprint's credential, and the link app's.
     pub credential: FileCredential,
     /// agent identity appId -> T1.
-    t1: Slots<String>,
+    pub(crate) t1: Slots<String>,
     /// (person oid, agent, scope) -> the agent's token for that person.
     obo: Slots<(String, String, String)>,
 }
@@ -217,7 +217,7 @@ impl<S: LinkStore> Broker<S> {
     }
 
     /// T1 for the agent identity `identity`: the blueprint's token, pointed at that identity.
-    async fn t1(&self, agents: &Agents, agent: &str, identity: &str) -> Result<Secret, TokenError> {
+    pub(crate) async fn t1(&self, agents: &Agents, agent: &str, identity: &str) -> Result<Secret, TokenError> {
         let slot = agents.t1.get(identity.to_string());
         let mut held = slot.lock().await;
         if let Some(t) = Held::fresh(&held) {

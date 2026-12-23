@@ -2,12 +2,16 @@
 //! `:8081` for the `mail` gateway's ext_authz, `:8082` for the `delegate` gateway's ext_authz,
 //! `:8083` for the internal taint API (`delegate-mcp`, `git-broker`) and `:8084` for the tools
 //! gateway's ext_authz. See `README.md` for the environment.
+//!
+//! `ms-broker ember-check <name> [scope]` starts no listener: it signs in as the ember's agent
+//! user, prints `upn=… oid=… scp=… aud=…` from the token's claims (never the token) and exits, 1
+//! with Entra's error code if the sign-in fails.
 
 use anyhow::Context;
 use connector_core::serve::{init_logging, serve};
 use ms_broker::{
-    Broker, Config, EntraVerifier, Identity, KubeStore, Purpose, authz_router, link_router, taint_router,
-    tools_authz_router,
+    Broker, Config, EntraVerifier, Identity, KubeStore, MemoryStore, Purpose, TokenError, authz_router, link_router,
+    taint_router, tools_authz_router,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -22,16 +26,53 @@ fn required(k: &str) -> anyhow::Result<String> {
     Ok(v)
 }
 
+fn identity(issuer: &str) -> Identity {
+    Identity::new(
+        &env_or("KAGENT_URL", "http://kagent-controller.kagent.svc.cluster.local:8083"),
+        &env_or("KAGENT_TOKEN_FILE", "/var/run/secrets/kagent/token"),
+        issuer,
+    )
+}
+
+/// `ember-check <name> [scope]`: the ember's agent-user sign-in, once. No store is touched.
+async fn ember_check(args: &[String]) -> anyhow::Result<()> {
+    let (Some(name), scope, None) = (args.first(), args.get(1), args.get(2)) else {
+        anyhow::bail!("usage: ms-broker ember-check <name> [scope]");
+    };
+    let config = Config::from_env()?;
+    let issuer = required("ENTRA_ISSUER")?;
+    let entra = EntraVerifier::new(&issuer, &required("ENTRA_JWKS_URI")?);
+    let broker = Broker::new(config, identity(&issuer), entra, MemoryStore::default())?;
+    match ms_broker::ember::check(&broker, name, scope.map(String::as_str)).await {
+        Ok(line) => {
+            println!("{line}");
+            Ok(())
+        }
+        Err(e) => {
+            // Only the error code, as the token endpoint gave it: never a token.
+            let (kind, code) = match e {
+                TokenError::Grant(c) => ("grant", c),
+                TokenError::Consent(c) => ("consent", c),
+                TokenError::NotSetUp(c) => ("not set up", c),
+                TokenError::Refused(c) => ("refused", c),
+                TokenError::Unreachable(c) => ("unreachable", c),
+            };
+            eprintln!("ember-check {name}: {kind}: {code}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("ember-check") {
+        return ember_check(&args[1..]).await;
+    }
     let config = Config::from_env()?;
     let issuer = required("ENTRA_ISSUER")?;
-    let identity = Identity::new(
-        &env_or("KAGENT_URL", "http://kagent-controller.kagent.svc.cluster.local:8083"),
-        &env_or("KAGENT_TOKEN_FILE", "/var/run/secrets/kagent/token"),
-        &issuer,
-    );
+    let identity = identity(&issuer);
     let entra = EntraVerifier::new(&issuer, &required("ENTRA_JWKS_URI")?);
     let store = KubeStore::in_cluster(&env_or("STORE_NAMESPACE", ""))?;
     let broker = Broker::new(config, identity, entra, store)?;

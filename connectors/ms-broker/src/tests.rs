@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
 use crate::agentid::{AgentIds, BlueprintCredential as _, FileCredential, StaticCredential};
+use crate::ember::Embers;
 use crate::identity::Identity;
 use crate::store::{Link, LinkStore, MemoryStore};
 use crate::testutil::{self, BLUEPRINT, CALLBACK, FakeEntra, FakeSession, ISSUER, LINK_APP, creator_id, jwt};
@@ -94,6 +95,7 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
         assertion_file: svid_file(),
         person_clients: vec![BOTABOT_APP.into(), AZ_CLI.into()],
         kagent_gateway_url: "http://127.0.0.1:9".into(),
+        embers: Embers::default(),
     }
 }
 
@@ -102,6 +104,11 @@ fn config(entra_url: &str, ttl: Duration) -> Config {
 /// assistant, for oid-a and oid-b), `probe` (mail-probe, oid-a), `dprobe` (kagent/probe, oid-a),
 /// `forge` (an agent with no identity, on no list unless a test adds it).
 async fn lab_with(ttl: Duration) -> Lab {
+    lab_custom(ttl, |_| {}).await
+}
+
+/// [`lab_with`], with `change` applied to the config before the broker starts.
+async fn lab_custom(ttl: Duration, change: impl FnOnce(&mut Config)) -> Lab {
     let sessions = vec![
         session("a", creator_id(ISSUER, "oid-a")),
         session("b", creator_id(ISSUER, "oid-b")),
@@ -125,6 +132,7 @@ async fn lab_with(ttl: Duration) -> Lab {
     let mut cfg = config(&entra_url, ttl);
     // The fake kagent serves the gateway's /mcp too.
     cfg.kagent_gateway_url = kagent.clone();
+    change(&mut cfg);
     let broker = Broker::new(
         cfg,
         Identity::new(&kagent, sa_file.to_str().unwrap(), ISSUER),
@@ -1091,6 +1099,248 @@ fn agent_ids_parse() {
     for bad in ["kagent/mail", "kagent/mail=", "=abc", "mail=abc", "kagent/mail=a,kagent/mail=b", "kagent/mail=a b"] {
         assert!(AgentIds::parse(bad).is_err(), "{bad}");
     }
+}
+
+// --- Embers: an agent with its own agent user ---------------------------------------------------
+
+const NAVI_ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+const NAVI_OID: &str = "22222222-aaaa-4bbb-8ccc-000000000002";
+const NAVI_UPN: &str = "navi@insightfullens.com";
+const GRAPH_DEFAULT: &str = "https://graph.microsoft.com/.default";
+const USER_FIC: &str = "user_fic";
+const EXCHANGE: &str = "api://AzureADTokenExchange/.default";
+
+/// The registry file `ember.py render` puts in Navi's ConfigMap.
+fn navi_json() -> Value {
+    json!({
+        "name": "Navi", "address": NAVI_UPN, "sponsor": "sam@insightfullens.com", "kind": "calendar",
+        "listens": ["mail.received", "chat.message"],
+        "can": ["read_freebusy", "hold_tentative", "draft_reply", "message_sponsor"],
+    })
+}
+
+/// A fresh `EMBERS_DIR` holding `files` (`<name>.json`).
+fn embers_dir(files: &[(&str, Value)]) -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ms-broker-embers-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in files {
+        std::fs::write(dir.join(format!("{name}.json")), v.to_string()).unwrap();
+    }
+    dir
+}
+
+async fn ember_lab() -> Lab {
+    let dir = embers_dir(&[("navi", navi_json())]);
+    let embers = Embers::load(&format!("navi={NAVI_ID}:{NAVI_OID}"), &dir).unwrap();
+    lab_custom(Duration::from_secs(600), |c| c.embers = embers).await
+}
+
+impl Lab {
+    async fn ember(&self, name: &str, scope: &str) -> Result<String, TokenError> {
+        let ember = self.broker.config().embers.get(name).unwrap().clone();
+        self.broker.ember_token(&ember, scope).await.map(|t| t.expose_secret().to_string())
+    }
+}
+
+#[tokio::test]
+async fn ember_token_runs_the_three_steps() {
+    let lab = ember_lab().await;
+    let token = lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    assert_eq!(
+        lab.entra.fics.lock().unwrap().get(&token).cloned(),
+        Some((NAVI_ID.to_string(), NAVI_UPN.to_string(), GRAPH_DEFAULT.to_string())),
+        "the agent user's token, as the tenant issued it"
+    );
+
+    let reqs = lab.entra.requests.lock().unwrap().clone();
+    assert_eq!(lab.entra.grants(), [CC, CC, USER_FIC], "T1, T2, then user_fic");
+    let t1s: Vec<String> = lab.entra.t1s.lock().unwrap().keys().cloned().collect();
+    let t2s: Vec<String> = lab.entra.t2s.lock().unwrap().keys().cloned().collect();
+    assert_eq!((t1s.len(), t2s.len()), (1, 1));
+    let (one, two, three) = (&reqs[0], &reqs[1], &reqs[2]);
+    // 1. T1: the blueprint, with the JWT-SVID, pointed at Navi's agent identity.
+    assert_eq!(one["client_id"], BLUEPRINT);
+    assert_eq!(one["client_assertion"], testutil::SVID);
+    assert_eq!(one["scope"], EXCHANGE);
+    assert_eq!(one["fmi_path"], NAVI_ID);
+    // 2. T2: the agent identity itself, with T1.
+    assert_eq!(two["client_id"], NAVI_ID);
+    assert_eq!(two["client_assertion_type"], testutil::JWT_BEARER);
+    assert_eq!(two["client_assertion"], t1s[0]);
+    assert_eq!(two["scope"], EXCHANGE);
+    assert!(!two.contains_key("fmi_path") && !two.contains_key("username"));
+    // 3. user_fic: T1 again as the client's credential, T2 as the agent user's.
+    assert_eq!(three["client_id"], NAVI_ID);
+    assert_eq!(three["client_assertion_type"], testutil::JWT_BEARER);
+    assert_eq!(three["client_assertion"], t1s[0]);
+    assert_eq!(three["user_federated_identity_credential"], t2s[0]);
+    assert_eq!(three["username"], NAVI_UPN);
+    assert_eq!(three["scope"], GRAPH_DEFAULT);
+}
+
+#[tokio::test]
+async fn ember_token_is_cached_per_scope() {
+    let lab = ember_lab().await;
+    let first = lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    let again = lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(lab.entra.grants(), [CC, CC, USER_FIC], "the same scope again: one chain");
+    // Another scope: T1 and T2 are kept (both are per agent identity), only user_fic is new.
+    let other = lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await.unwrap();
+    assert_ne!(other, first);
+    assert_eq!(lab.entra.grants(), [CC, CC, USER_FIC, USER_FIC]);
+    assert_eq!(lab.entra.requests.lock().unwrap()[3]["scope"], "https://graph.microsoft.com/Calendars.Read");
+}
+
+#[tokio::test]
+async fn ember_token_concurrent_is_single_flight() {
+    let lab = ember_lab().await;
+    let ember = lab.broker.config().embers.get("navi").unwrap().clone();
+    let calls = (0..10).map(|_| {
+        let (broker, ember) = (lab.broker.clone(), ember.clone());
+        tokio::spawn(
+            async move { broker.ember_token(&ember, GRAPH_DEFAULT).await.unwrap().expose_secret().to_string() },
+        )
+    });
+    let tokens: HashSet<String> = futures_join(calls).await.into_iter().collect();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(lab.entra.grants(), [CC, CC, USER_FIC]);
+}
+
+#[tokio::test]
+async fn ember_token_logs_no_token() {
+    testutil::log_lines();
+    let lab = ember_lab().await;
+    lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await.unwrap();
+    // A refusal is logged too.
+    lab.entra.no_consent.lock().unwrap().insert(NAVI_ID.into());
+    assert!(lab.ember("navi", "https://graph.microsoft.com/Mail.Send").await.is_err());
+    let lines = testutil::log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ember=navi") && l.contains(NAVI_OID) && l.contains(GRAPH_DEFAULT)),
+        "the issue is logged by ember name, oid and scope"
+    );
+    let secrets = lab.entra.secrets.lock().unwrap().clone();
+    assert!(secrets.iter().any(|s| s.starts_with("t1-")) && secrets.iter().any(|s| s.starts_with("t2-")));
+    for s in &secrets {
+        let needles: Vec<&str> = std::iter::once(s.as_str()).chain(s.split('.').filter(|p| p.len() > 20)).collect();
+        for line in &lines {
+            for n in &needles {
+                assert!(!line.contains(n), "a secret was logged: {line}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ember_refusals_map_like_agent_token() {
+    let lab = ember_lab().await;
+    // No permission grant for the agent identity: the lab's setup.
+    lab.entra.no_consent.lock().unwrap().insert(NAVI_ID.into());
+    let r = lab.ember("navi", GRAPH_DEFAULT).await;
+    assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
+    lab.entra.no_consent.lock().unwrap().clear();
+    lab.ember("navi", GRAPH_DEFAULT).await.unwrap();
+    assert_eq!(lab.count(CC), 2, "failures aren't cached; T1 and T2 were kept");
+    // Entra stops taking the T1 (invalid_client at step 2 or 3): it's fetched again next time.
+    lab.entra.t1s.lock().unwrap().clear();
+    let r = lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await;
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_client"), "{r:?}");
+    lab.ember("navi", "https://graph.microsoft.com/Calendars.Read").await.unwrap();
+    let t1_requests = lab.entra.requests.lock().unwrap().iter().filter(|f| f.get("fmi_path").is_some()).count();
+    assert_eq!(t1_requests, 2, "a new T1 after invalid_client");
+    // Entra stops taking the T2: a step-3 invalid_grant drops it, and is never "link again".
+    lab.entra.t2s.lock().unwrap().clear();
+    let r = lab.ember("navi", "https://graph.microsoft.com/Mail.Send").await;
+    assert!(matches!(&r, Err(TokenError::Refused(c)) if c == "invalid_grant"), "{r:?}");
+    lab.ember("navi", "https://graph.microsoft.com/Mail.Send").await.unwrap();
+}
+
+#[tokio::test]
+async fn ember_check_prints_only_the_claims() {
+    let lab = ember_lab().await;
+    let line = crate::ember::check(&lab.broker, "navi", None).await.unwrap();
+    assert_eq!(
+        line,
+        format!("upn={NAVI_UPN} oid=oid-{NAVI_UPN} scp=Calendars.ReadWrite Mail.Send aud=https://graph.microsoft.com")
+    );
+    assert_eq!(lab.entra.requests.lock().unwrap()[2]["scope"], GRAPH_DEFAULT, "the default scope");
+    for s in lab.entra.secrets.lock().unwrap().iter() {
+        assert!(!line.contains(s.as_str()));
+    }
+    let r = crate::ember::check(&lab.broker, "nobody", None).await;
+    assert!(matches!(r, Err(TokenError::NotSetUp(_))), "{r:?}");
+    lab.entra.no_consent.lock().unwrap().insert(NAVI_ID.into());
+    let r = crate::ember::check(&lab.broker, "navi", Some("https://graph.microsoft.com/Mail.Send")).await;
+    assert!(matches!(&r, Err(TokenError::NotSetUp(c)) if c.contains("AADSTS65001")), "{r:?}");
+}
+
+#[test]
+fn embers_registry_reads_ids_and_configmap() {
+    let dir = embers_dir(&[("navi", navi_json())]);
+    let ids = format!(" navi={NAVI_ID}:{NAVI_OID} ,");
+    let c = Config::from_lookup(env(&[("EMBER_IDS", Some(&ids)), ("EMBERS_DIR", dir.to_str())])).unwrap();
+    let navi = c.embers.get("navi").unwrap();
+    assert_eq!((navi.name.as_str(), navi.identity.as_str(), navi.user_oid.as_str()), ("navi", NAVI_ID, NAVI_OID));
+    assert_eq!((navi.address.as_str(), navi.sponsor.as_str()), (NAVI_UPN, "sam@insightfullens.com"));
+    assert_eq!(navi.listens, ["mail.received", "chat.message"]);
+    assert_eq!(navi.can.len(), 4);
+    assert_eq!(c.embers.by_oid(NAVI_OID).map(|e| e.name.as_str()), Some("navi"));
+    assert!(c.embers.by_oid(NAVI_ID).is_none() && c.embers.get("Navi").is_none());
+    // No EMBER_IDS, or a blank one: no embers, and the directory is never read.
+    for v in [None, Some(" ")] {
+        let c = Config::from_lookup(env(&[("EMBER_IDS", v), ("EMBERS_DIR", Some("/nonexistent"))])).unwrap();
+        assert!(c.embers.get("navi").is_none());
+    }
+}
+
+#[test]
+fn embers_registry_rejects_missing_configmap() {
+    let empty = embers_dir(&[]);
+    let ids = format!("navi={NAVI_ID}:{NAVI_OID}");
+    let e = Config::from_lookup(env(&[("EMBER_IDS", Some(&ids)), ("EMBERS_DIR", empty.to_str())])).unwrap_err();
+    assert!(format!("{e:#}").contains("navi.json"), "{e:#}");
+    // ...nor a broken one, or bad ids.
+    let dir = embers_dir(&[
+        ("navi", navi_json()),
+        ("bad", json!({"name": "Bad"})),
+        (
+            "other",
+            json!({"name": "Navi", "address": NAVI_UPN, "sponsor": "s@x", "kind": "calendar", "listens": [], "can": []}),
+        ),
+    ]);
+    for bad in [
+        "bad=aa-1:bb-2".to_string(),
+        "other=aa-1:bb-2".to_string(),
+        "navi".to_string(),
+        format!("navi={NAVI_ID}"),
+        format!("navi=:{NAVI_OID}"),
+        format!("navi={NAVI_ID}:"),
+        format!("navi={NAVI_ID}:a b"),
+        format!("navi=a/b:{NAVI_OID}"),
+        format!("../navi={NAVI_ID}:{NAVI_OID}"),
+        format!("Navi={NAVI_ID}:{NAVI_OID}"),
+        format!("navi={NAVI_ID}:{NAVI_OID},navi={NAVI_ID}:{NAVI_OID}"),
+    ] {
+        assert!(Embers::load(&bad, &dir).is_err(), "{bad} accepted");
+    }
+    // An ember's agent identity is never a person's client.
+    let ids = format!("navi={NAVI_ID}:{NAVI_OID}");
+    let clients = format!("dd-4,{NAVI_ID}");
+    assert!(
+        Config::from_lookup(env(&[
+            ("EMBER_IDS", Some(&ids)),
+            ("EMBERS_DIR", dir.to_str()),
+            ("PERSON_CLIENTS", Some(&clients))
+        ]))
+        .is_err()
+    );
 }
 
 // --- D1: the taint store and confirmations ---

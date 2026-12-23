@@ -229,6 +229,10 @@ pub struct FakeEntra {
     pub requests: Mutex<Vec<HashMap<String, String>>>,
     /// T1 -> the agent identity it was issued for (`fmi_path`).
     pub t1s: Mutex<HashMap<String, String>>,
+    /// T2 (an agent identity's own exchange token, for its agent user) -> that agent identity.
+    pub t2s: Mutex<HashMap<String, String>>,
+    /// An agent user's token (`user_fic`) -> (agent identity, username, scope).
+    pub fics: Mutex<HashMap<String, (String, String, String)>>,
     /// Agent identities with no delegated permission grant: their OBO fails with AADSTS65001.
     pub no_consent: Mutex<HashSet<String>>,
     /// code -> who signs in, the link's PKCE challenge, the audience of the token it redeems for.
@@ -373,6 +377,19 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
             let (access, new_rt) = fake.mint(&oid, &aud);
             ok(&access, Some(&new_rt))
         }
+        // T2: the agent identity's own client_credentials, with its T1 as the assertion.
+        "client_credentials" if get("client_id") != BLUEPRINT => {
+            let agent = get("client_id");
+            if fake.t1s.lock().unwrap().get(get("client_assertion")).map(String::as_str) != Some(agent)
+                || get("scope") != "api://AzureADTokenExchange/.default"
+                || form.contains_key("fmi_path")
+            {
+                return bad("invalid_client", 700024);
+            }
+            let t2 = fake.issue("t2");
+            fake.t2s.lock().unwrap().insert(t2.clone(), agent.to_string());
+            ok(&t2, None)
+        }
         "client_credentials" => {
             if get("client_id") != BLUEPRINT
                 || get("scope") != "api://AzureADTokenExchange/.default"
@@ -413,6 +430,32 @@ async fn token_endpoint(fake: &FakeEntra, form: HashMap<String, String>) -> Repl
             }
             let t = fake.issue(&format!("obo-{agent}-user-{oid}"));
             fake.obos.lock().unwrap().insert(t.clone(), (agent.to_string(), oid, get("scope").to_string()));
+            ok(&t, None)
+        }
+        // The agent user's token: T1 as the client's assertion, T2 as the user's credential.
+        "user_fic" => {
+            let agent = get("client_id");
+            if fake.t1s.lock().unwrap().get(get("client_assertion")).map(String::as_str) != Some(agent) {
+                return bad("invalid_client", 700024);
+            }
+            let t2 = get("user_federated_identity_credential");
+            if fake.t2s.lock().unwrap().get(t2).map(String::as_str) != Some(agent) {
+                return bad("invalid_grant", 700211);
+            }
+            let (user, scope) = (get("username"), get("scope"));
+            if user.is_empty() || scope.is_empty() {
+                return bad("invalid_request", 900144);
+            }
+            if fake.no_consent.lock().unwrap().contains(agent) {
+                return bad("invalid_grant", 65001);
+            }
+            let n = fake.n.fetch_add(1, Ordering::SeqCst);
+            let t = jwt(json!({
+                "aud": "https://graph.microsoft.com", "upn": user, "oid": format!("oid-{user}"),
+                "scp": "Calendars.ReadWrite Mail.Send", "azp": agent, "n": n,
+            }));
+            fake.secrets.lock().unwrap().push(t.clone());
+            fake.fics.lock().unwrap().insert(t.clone(), (agent.to_string(), user.to_string(), scope.to_string()));
             ok(&t, None)
         }
         _ => bad("unsupported_grant_type", 70003),
