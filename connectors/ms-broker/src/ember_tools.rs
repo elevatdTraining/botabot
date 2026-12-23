@@ -332,6 +332,9 @@ impl<S: LinkStore> EmberTools<S> {
 /// Why a step failed: what the agent is told, and the audit decision.
 struct Fail(String, &'static str);
 
+/// What a tool is told when its thread's card is Sending.
+pub const MAYBE_SENT_TOOL: &str = "a reply in this thread may have been sent; wait for the sponsor";
+
 impl Fail {
     fn invalid(m: impl Into<String>) -> Fail {
         Fail(m.into(), "deny-invalid")
@@ -542,12 +545,17 @@ impl<S: LinkStore> Call<'_, S> {
         self.graph_url(token, method, &url, query, body).await
     }
 
-    /// The Open card of the request's thread, or a new one (not yet stored).
+    /// The Open card of the request's thread, or a new one (not yet stored). A thread whose card
+    /// is Sending (its reply may have gone) gets neither: the tool is refused until the sponsor
+    /// settles it.
     async fn card(&self) -> Result<Card, Fail> {
         let found = self.broker.open_card_in_thread(self.request).await.map_err(|e| {
             log::error!("ember tools: reading cards failed: {e:#}");
             Fail("the broker couldn't read the card: try again shortly".into(), "error-store")
         })?;
+        if found.as_ref().is_some_and(|c| c.state == CardState::Sending) {
+            return Err(Fail(MAYBE_SENT_TOOL.into(), "deny-maybe-sent"));
+        }
         Ok(found.unwrap_or_else(|| Card {
             id: new_card_id(),
             ember: self.ember.name.clone(),

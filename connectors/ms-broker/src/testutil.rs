@@ -527,6 +527,11 @@ impl FakeGraph {
         self.queued.lock().unwrap().entry((method.into(), path.into())).or_default().push_back((status, body));
     }
 
+    /// The next `method path` gets no answer: the connection is dropped once the request is in.
+    pub fn hang_up_once(&self, method: &str, path: &str) {
+        self.answer_once(method, path, 0, Value::Null);
+    }
+
     pub fn delay(&self, method: &str, path: &str, d: std::time::Duration) {
         self.delays.lock().unwrap().insert((method.into(), path.into()), d);
     }
@@ -584,6 +589,8 @@ pub async fn fake_graph() -> (String, Arc<FakeGraph>) {
                         }
                     }
                 };
+                // 0: hang up (the task serving the connection ends without an answer).
+                assert!(status != 0, "fake Graph hangs up on {path}");
                 (StatusCode::from_u16(status).unwrap(), axum::Json(body))
             }
         }

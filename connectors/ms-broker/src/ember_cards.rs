@@ -31,11 +31,15 @@
 //!   so the reply may have gone): it becomes Dismissed, and the hold stays.
 //!
 //! Once only: each runs under the lock of the card's thread (the one the ember's tools take), and
-//! approve and decline only on an Open card; the card's request is read again under the lock (the
-//! sponsor's copy of a mail may have taken it over). An approve saves the card **Sending** before
-//! its Graph send and **Approved** after; a failed send puts it back Open (502) to try again. A
-//! card found Sending is 409 [`MAYBE_SENT`] to approve or decline: it can only be dismissed. Any
-//! other settled state is 409. The locked part runs in its own task, so a caller hanging up
+//! approve and decline only on an Open card. The card's request is read again under the lock (the
+//! sponsor's copy of a mail may have taken it over); if that moved it to another thread, the lock
+//! is dropped and the new thread's taken (at most 3 tries, then 409 `try again`). An approve saves
+//! the card **Sending** before its Graph send and **Approved** after. A send Graph surely refused
+//! (any 4xx or 5xx but 502/503/504, or a failed create-chat) puts it back Open (502) to try again;
+//! no answer (unreachable, timed out, unreadable) or 502/503/504 from the sending call leaves it
+//! Sending, 502 [`MAYBE_SENT`]. A card found Sending is 409 [`MAYBE_SENT`] to approve or decline:
+//! it can only be dismissed. Any other settled state is 409. A request whose sender is the sponsor
+//! is 409 `can't reply to yourself`, before any token is asked for. The locked part runs in its own task, so a caller hanging up
 //! mid-way can't leave a sent card unrecorded. A card with no draft yet is 409 `nothing to send
 //! yet`.
 //!
@@ -239,6 +243,32 @@ async fn card_now<S: LinkStore>(b: &Broker<S>, id: &str) -> Result<Card, Answer>
     }
 }
 
+/// How often [`lock_thread`] follows a request that moved to another thread.
+const LOCK_TRIES: usize = 3;
+
+/// The lock of `first`'s thread, and the request as it is under it. A takeover re-points the
+/// request's thread while holding the old thread's lock, so the key read before locking may be
+/// stale: then the lock is dropped and the new thread's taken, a few times at most (then 409).
+async fn lock_thread<S: LinkStore>(
+    b: &Broker<S>,
+    first: &Request,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, Request), Answer> {
+    let mut key = first.lock_key();
+    for _ in 0..LOCK_TRIES {
+        let held = b.ember_locks.get(&key).lock_owned().await;
+        let now = match b.request(&first.id).await.map_err(store_failed)? {
+            Some(r) => r,
+            None => return Err(fail(StatusCode::BAD_GATEWAY, "the card's request is missing", "error-store")),
+        };
+        if now.lock_key() == key {
+            return Ok((held, now));
+        }
+        drop(held);
+        key = now.lock_key();
+    }
+    Err(fail(StatusCode::CONFLICT, "try again", "deny-moved"))
+}
+
 /// The card as it is now, if still Open.
 async fn open_now<S: LinkStore>(b: &Broker<S>, id: &str) -> Result<Card, Answer> {
     let c = card_now(b, id).await?;
@@ -272,9 +302,9 @@ async fn graph<S: LinkStore>(
     method: reqwest::Method,
     path: &str,
     body: Option<&Value>,
-) -> Result<Value, Answer> {
+) -> Result<Value, GraphFail> {
     let url = format!("{}/v1.0{path}", b.config().graph_base_url.trim_end_matches('/'));
-    graph_call(b, token, method, &url, &[], body).await.map_err(graph_failed)
+    graph_call(b, token, method, &url, &[], body).await
 }
 
 /// A DELETE that's done when the item is already gone.
@@ -397,14 +427,42 @@ fn recipient(address: &str) -> Value {
     json!([{"emailAddress": {"address": address}}])
 }
 
+/// Why a send failed: whether it surely didn't go (`maybe_sent: false`: the card can be Open
+/// again) or it may have.
+struct SendFail {
+    answer: Answer,
+    maybe_sent: bool,
+}
+
+impl SendFail {
+    /// Before the sending call: nothing went.
+    fn before(e: GraphFail) -> SendFail {
+        SendFail { answer: graph_failed(e), maybe_sent: false }
+    }
+
+    /// The sending call itself: no answer (unreachable, timed out, unreadable), or 502/503/504
+    /// (a gateway's answer, after the request may have reached Exchange or Teams), may have
+    /// sent; any other refusal didn't.
+    fn sending(e: GraphFail) -> SendFail {
+        let maybe_sent = matches!(e.status, None | Some(502..=504));
+        SendFail { answer: graph_failed(e), maybe_sent }
+    }
+}
+
 /// Sends `text` as the sponsor `oid`, with the approvals `token`.
-async fn send<S: LinkStore>(b: &Broker<S>, token: &Secret, oid: &str, reply: &Reply, text: &str) -> Result<(), Answer> {
+async fn send<S: LinkStore>(
+    b: &Broker<S>,
+    token: &Secret,
+    oid: &str,
+    reply: &Reply,
+    text: &str,
+) -> Result<(), SendFail> {
     let post = reqwest::Method::POST;
     match reply {
         Reply::Inbox { message_id, to } => {
             let body = json!({"message": {"toRecipients": recipient(to)}, "comment": text});
             let path = format!("/me/messages/{}/reply", seg(message_id));
-            graph(b, token, post, &path, Some(&body)).await?;
+            graph(b, token, post, &path, Some(&body)).await.map_err(SendFail::sending)?;
         }
         Reply::NewMail { subject, to } => {
             let body = json!({
@@ -415,7 +473,7 @@ async fn send<S: LinkStore>(b: &Broker<S>, token: &Secret, oid: &str, reply: &Re
                 },
                 "saveToSentItems": true,
             });
-            graph(b, token, post, "/me/sendMail", Some(&body)).await?;
+            graph(b, token, post, "/me/sendMail", Some(&body)).await.map_err(SendFail::sending)?;
         }
         Reply::Chat { with } => {
             let member = |id: &str| {
@@ -427,13 +485,14 @@ async fn send<S: LinkStore>(b: &Broker<S>, token: &Secret, oid: &str, reply: &Re
             };
             // A oneOnOne create gives back the chat the two already have, if they do.
             let chat = json!({"chatType": "oneOnOne", "members": [member(oid), member(with)]});
-            let made = graph(b, token, post.clone(), "/chats", Some(&chat)).await?;
+            let made = graph(b, token, post.clone(), "/chats", Some(&chat)).await.map_err(SendFail::before)?;
             let Some(id) = made["id"].as_str().filter(|i| !i.is_empty()) else {
                 let msg = "Microsoft Graph didn't say which chat to reply in";
-                return Err(fail(StatusCode::BAD_GATEWAY, msg, "error-graph"));
+                return Err(SendFail { answer: fail(StatusCode::BAD_GATEWAY, msg, "error-graph"), maybe_sent: false });
             };
             let message = json!({"body": {"contentType": "text", "content": text}});
-            graph(b, token, post, &format!("/chats/{}/messages", seg(id)), Some(&message)).await?;
+            let path = format!("/chats/{}/messages", seg(id));
+            graph(b, token, post, &path, Some(&message)).await.map_err(SendFail::sending)?;
         }
     }
     Ok(())
@@ -461,13 +520,16 @@ async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, bo
     let none = |a: Answer| (Tag::none(), a);
     let (seen, text) = approve_body(body).map_err(none)?;
     let t = target(b, oid, id).await.map_err(none)?;
-    let lock = b.ember_locks.get(&t.request.lock_key());
-    let _held = lock.lock().await;
-    let card = open_now(b, id).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
-    // Read again under the lock: the sponsor's copy of the mail may have taken the request over.
-    let request = request_of(b, &card).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
+    // The request as it is under its thread's lock: the sponsor's copy of the mail may have
+    // taken it over (and moved it to another thread) meanwhile.
+    let (_held, request) = lock_thread(b, &t.request).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
     let tag = Tag::of(&t.ember, &request);
     let at = |a: Answer| (tag.clone(), a);
+    let card = open_now(b, id).await.map_err(at)?;
+    // Never to the sponsor themself (their own message should never have woken the ember).
+    if !request.sender_oid.is_empty() && request.sender_oid.eq_ignore_ascii_case(oid) {
+        return Err(at(fail(StatusCode::CONFLICT, "can't reply to yourself", "deny-self")));
+    }
     if card.draft.is_none() {
         return Err(at(fail(StatusCode::CONFLICT, NOTHING_TO_SEND, "deny-no-draft")));
     }
@@ -494,13 +556,19 @@ async fn approve_inner<S: LinkStore>(b: &Arc<Broker<S>>, oid: &str, id: &str, bo
         let msg = "the broker couldn't record the approval, so nothing was sent: try again";
         at(fail(StatusCode::BAD_GATEWAY, msg, "error-store"))
     })?;
-    if let Err(a) = send(b, &token, oid, &reply, &text).await {
+    if let Err(f) = send(b, &token, oid, &reply, &text).await {
+        let maybe = || at(fail(StatusCode::BAD_GATEWAY, MAYBE_SENT, "error-maybe-sent"));
+        if f.maybe_sent {
+            // It may have gone: the card stays Sending, never to be sent again.
+            return Err(maybe());
+        }
         // Not sent: Open again, as the sponsor last saw it. (If that can't be saved, it stays
-        // Sending: they're told to check their Sent Items, never sent it twice.)
+        // Sending, and they're told to check their Sent Items: never sent twice.)
         if let Err(e) = b.put_card(&card).await {
             log::error!("ember cards: putting card {} back to open failed: {e:#}", card.id);
+            return Err(maybe());
         }
-        return Err(at(a));
+        return Err(at(f.answer));
     }
     sending.state = CardState::Approved;
     save(b, &sending, "the reply was sent").await.map_err(at)?;
@@ -523,10 +591,9 @@ pub(crate) async fn decline<S: LinkStore>(
 
 async fn decline_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Settled {
     let t = target(b, oid, id).await.map_err(|a| (Tag::none(), a))?;
-    let tag = Tag::of(&t.ember, &t.request);
+    let (_held, request) = lock_thread(b, &t.request).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
+    let tag = Tag::of(&t.ember, &request);
     let at = |a: Answer| (tag.clone(), a);
-    let lock = b.ember_locks.get(&t.request.lock_key());
-    let _held = lock.lock().await;
     let mut card = open_now(b, id).await.map_err(at)?;
     let token = ember_token(b, &t.ember).await.map_err(at)?;
     if let Some(event) = &card.hold_event_id {
@@ -535,7 +602,7 @@ async fn decline_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Sett
     }
     card.state = CardState::Declined;
     save(b, &card, "the hold was removed").await.map_err(at)?;
-    Ok((tag, view(&card, Some(t.request.channel))))
+    Ok((tag, view(&card, Some(request.channel))))
 }
 
 pub(crate) async fn dismiss<S: LinkStore>(
@@ -555,10 +622,9 @@ pub(crate) async fn dismiss<S: LinkStore>(
 /// A Sending card becomes Dismissed; nothing in Graph changes (the hold stays).
 async fn dismiss_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Settled {
     let t = target(b, oid, id).await.map_err(|a| (Tag::none(), a))?;
-    let tag = Tag::of(&t.ember, &t.request);
+    let (_held, request) = lock_thread(b, &t.request).await.map_err(|a| (Tag::of(&t.ember, &t.request), a))?;
+    let tag = Tag::of(&t.ember, &request);
     let at = |a: Answer| (tag.clone(), a);
-    let lock = b.ember_locks.get(&t.request.lock_key());
-    let _held = lock.lock().await;
     let mut card = card_now(b, id).await.map_err(at)?;
     if card.state != CardState::Sending {
         let msg = "only a card whose reply may have been sent can be dismissed";
@@ -566,5 +632,5 @@ async fn dismiss_inner<S: LinkStore>(b: &Broker<S>, oid: &str, id: &str) -> Sett
     }
     card.state = CardState::Dismissed;
     save(b, &card, "dismissed").await.map_err(at)?;
-    Ok((tag, view(&card, Some(t.request.channel))))
+    Ok((tag, view(&card, Some(request.channel))))
 }

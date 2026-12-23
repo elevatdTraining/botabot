@@ -4913,9 +4913,10 @@ async fn sending_card_is_never_resent() {
     assert_eq!(approving.await.unwrap().status, StatusCode::OK);
     assert_eq!(n.stored("card-1").await.state, CardState::Approved);
 
-    // Graph failing: back to Open (with the draft as it was), 502, and it can be tried again.
+    // Graph refusing the send outright: back to Open (with the draft as it was), 502, and it can
+    // be tried again.
     let f = navi_lab().await.with_card(Channel::Mail).await;
-    f.graph.answer_once("POST", SEND_MAIL, 503, json!({"error": {"code": "ServiceUnavailable", "message": "Lunch?"}}));
+    f.graph.answer_once("POST", SEND_MAIL, 500, json!({"error": {"code": "InternalServerError", "message": "Lunch?"}}));
     let r = f.approve(SPONSOR_OID, "card-1", Some(json!({"text": "12:30?"}))).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
     assert!(!r.body.contains("Lunch?"), "{}", r.body);
@@ -4924,6 +4925,49 @@ async fn sending_card_is_never_resent() {
     assert_eq!(card.draft, Some(Draft::Mail { text: "Thursday 12:00 works.".into() }));
     assert_eq!(f.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::OK);
     assert_eq!(f.sends().len(), 2);
+
+    // No answer to the send (dropped, timed out) or a gateway's 502/503/504: it may have gone.
+    // The card stays Sending (502 "may have been sent"), and approving again is 409.
+    for (channel, path, status) in [
+        (Channel::Mail, SEND_MAIL, 0),
+        (Channel::Mail, SEND_MAIL, 504),
+        (Channel::Mail, SAM_REPLY, 503),
+        (Channel::Chat, SAM_CHAT_POST, 0),
+        (Channel::Chat, SAM_CHAT_POST, 502),
+    ] {
+        let m = if path == SAM_REPLY {
+            navi_lab().await.with_inbox_card().await
+        } else {
+            navi_lab().await.with_card(channel).await
+        };
+        if status == 0 {
+            m.graph.hang_up_once("POST", path);
+        } else {
+            m.graph.answer_once("POST", path, status, json!({"error": {"code": "Gateway"}}));
+        }
+        let r = m.approve(SPONSOR_OID, "card-1", None).await;
+        assert_eq!(
+            (r.status, r.json()["error"].clone()),
+            (StatusCode::BAD_GATEWAY, json!(MAYBE_SENT)),
+            "{path} {status}"
+        );
+        assert_eq!(m.stored("card-1").await.state, CardState::Sending, "{path} {status}");
+        let r = m.approve(SPONSOR_OID, "card-1", None).await;
+        assert_eq!((r.status, r.json()["error"].clone()), (StatusCode::CONFLICT, json!(MAYBE_SENT)));
+        assert_eq!(m.graph_calls("POST", path).len(), 1, "sent twice: {path} {status}");
+    }
+    // A chat whose create-chat fails sent nothing: Open again, whatever the status.
+    for status in [0, 503] {
+        let c = navi_lab().await.with_card(Channel::Chat).await;
+        if status == 0 {
+            c.graph.hang_up_once("POST", CREATE_CHAT);
+        } else {
+            c.graph.answer_once("POST", CREATE_CHAT, status, json!({"error": {"code": "Gateway"}}));
+        }
+        assert_eq!(c.approve(SPONSOR_OID, "card-1", None).await.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(c.stored("card-1").await.state, CardState::Open, "{status}");
+        assert!(c.posts().is_empty());
+    }
 
     // A card found Sending (the broker restarted mid-send): listed, never approved again,
     // not declined, only dismissed — and the hold stays.
@@ -5022,7 +5066,12 @@ async fn approve_is_once_only() {
 #[tokio::test]
 async fn failed_send_leaves_the_card_open() {
     let n = navi_lab().await.with_card(Channel::Chat).await;
-    n.graph.answer("POST", SAM_CHAT_POST, 503, json!({"error": {"code": "ServiceUnavailable", "message": "Thursday"}}));
+    n.graph.answer(
+        "POST",
+        SAM_CHAT_POST,
+        500,
+        json!({"error": {"code": "InternalServerError", "message": "Thursday"}}),
+    );
     let r = n.approve(SPONSOR_OID, "card-1", None).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
     assert!(!r.body.contains("Thursday"), "{}", r.body);
@@ -5231,4 +5280,94 @@ async fn a_sending_card_keeps_its_thread_session() {
     assert!(l.n.lab.broker.thread_settled("navi", "conv-1").await.unwrap());
     assert_eq!(l.wake_mail("msg-3", "conv-1").await, 202);
     assert_eq!(l.gateway.creates().len(), 2);
+}
+
+#[tokio::test]
+async fn tools_refuse_a_thread_whose_card_is_sending() {
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.set_state("card-1", CardState::Sending).await;
+    // Jamie writes again in the thread: a new request, the same session.
+    let r = crate::ember_store::Request { id: "req-2".into(), ..jamies_request("session-navi", Channel::Mail) };
+    n.lab.broker.put_request(&r).await.unwrap();
+    let before = n.stored("card-1").await;
+    let calls = [
+        ("navi_draft_reply", json!({"text": "Friday?"})),
+        ("navi_hold", json!({"start": "2026-12-28T12:00:00Z", "end": "2026-12-28T13:00:00Z", "title": "Lunch"})),
+        ("navi_ask_sponsor", json!({"summary": "Friday?"})),
+    ];
+    for (tool, args) in calls {
+        let e = n.tool("navi", tool, args).await.unwrap_err();
+        assert_eq!(e, crate::ember_tools::MAYBE_SENT_TOOL, "{tool}");
+    }
+    // No second card, the Sending one unchanged, nothing in Graph.
+    let cards = n.lab.broker.cards().await.unwrap();
+    assert_eq!(cards, vec![before]);
+    assert!(n.graph.calls().iter().all(|c| c.method == "GET"), "{:?}", n.graph.calls());
+}
+
+#[tokio::test]
+async fn approve_follows_a_request_moved_to_another_thread() {
+    // Two clicks, with the sponsor's Inbox copy taking the request over (to `sam-conv-1`) between
+    // them: the first waited on the old thread's lock, the second takes the new one. Still once.
+    let n = navi_lab().await.with_card(Channel::Mail).await;
+    n.graph.delay("POST", SAM_REPLY, Duration::from_millis(300));
+    let old = n.lab.broker.ember_locks.get("navi:conv-1");
+    let held = old.lock().await;
+    let click = |n: &NaviLab| {
+        let b = n.lab.broker.clone();
+        let token = n.sign_in(SPONSOR_OID);
+        async move {
+            let seen = crate::ember_cards::draft_hash(&b.card("card-1").await.unwrap().unwrap());
+            let body = json!({"seen": seen}).to_string();
+            send(link_router(b), "POST", "/link/ember/cards/card-1/approve", Some(&token), body).await
+        }
+    };
+    let first = tokio::spawn(click(&n));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let moved = crate::ember_store::Request {
+        source: Source::SponsorInbox,
+        message_id: "sam-msg-1".into(),
+        thread: "sam-conv-1".into(),
+        ..jamies_request("session-navi", Channel::Mail)
+    };
+    n.lab.broker.put_request(&moved).await.unwrap();
+    drop(held);
+    let second = tokio::spawn(click(&n));
+    let (a, b) = (first.await.unwrap(), second.await.unwrap());
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT], "{} / {}", a.body, b.body);
+    assert_eq!(n.sends().len(), 1, "{:?}", n.graph.calls());
+    // A request that keeps moving: 409 "try again" after a few tries, nothing sent.
+    let m = navi_lab().await.with_card(Channel::Chat).await;
+    let mut held = m.lab.broker.ember_locks.get("navi:conv-1").lock_owned().await;
+    let going = tokio::spawn(click(&m));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 2..5 {
+        // Moved on while the approve waits: it finds the key changed each time it gets a lock.
+        let thread = format!("conv-{i}");
+        let next = m.lab.broker.ember_locks.get(&format!("navi:{thread}")).lock_owned().await;
+        let r = crate::ember_store::Request { thread, ..jamies_request("session-navi", Channel::Chat) };
+        m.lab.broker.put_request(&r).await.unwrap();
+        drop(std::mem::replace(&mut held, next));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = tokio::time::timeout(Duration::from_secs(5), going).await.expect("the approve gave up").unwrap();
+    drop(held);
+    assert_eq!((r.status, r.json()["error"].clone()), (StatusCode::CONFLICT, json!("try again")), "{}", r.body);
+    assert!(m.sends().is_empty());
+    assert_eq!(m.stored("card-1").await.state, CardState::Open);
+}
+
+#[tokio::test]
+async fn approve_never_replies_to_the_sponsor() {
+    let n = navi_lab().await.with_card(Channel::Chat).await;
+    let r =
+        crate::ember_store::Request { sender_oid: SPONSOR_OID.into(), ..jamies_request("session-navi", Channel::Chat) };
+    n.lab.broker.put_request(&r).await.unwrap();
+    let r = n.approve(SPONSOR_OID, "card-1", None).await;
+    assert_eq!((r.status, r.json()["error"].clone()), (StatusCode::CONFLICT, json!("can't reply to yourself")));
+    assert!(n.obo_forms().is_empty());
+    assert!(n.graph.calls().is_empty());
+    assert_eq!(n.stored("card-1").await.state, CardState::Open);
 }

@@ -222,12 +222,20 @@ impl<S: LinkStore> Broker<S> {
         Ok(self.cards().await?.into_iter().find(|c| c.request_id == request_id && c.state == CardState::Open))
     }
 
-    /// The Open card `r` works on: its own, or the one an earlier request in its thread left.
+    /// The card `r` works on: its own, or the one an earlier request in its thread left, while
+    /// it is Open or Sending (an Open one first). The tools refuse to change a Sending one.
     pub(crate) async fn open_card_in_thread(&self, r: &Request) -> anyhow::Result<Option<Card>> {
-        Ok(self.cards().await?.into_iter().find(|c| {
-            c.state == CardState::Open
-                && (c.request_id == r.id || (c.ember == r.ember && !c.thread.is_empty() && c.thread == r.thread))
-        }))
+        let mine: Vec<Card> = self
+            .cards()
+            .await?
+            .into_iter()
+            .filter(|c| {
+                matches!(c.state, CardState::Open | CardState::Sending)
+                    && (c.request_id == r.id || (c.ember == r.ember && !c.thread.is_empty() && c.thread == r.thread))
+            })
+            .collect();
+        let open = mine.iter().position(|c| c.state == CardState::Open);
+        Ok(open.or((!mine.is_empty()).then_some(0)).map(|i| mine[i].clone()))
     }
 
     /// Whether `ember`'s `thread` has cards and none of them is Open or Sending: its work is
