@@ -383,7 +383,11 @@ impl Fleet {
             cx.notify()
         }));
         self._subs.push(cx.subscribe(&session, |this, _, _: &crate::session::ConfigChanged, cx| this.save(cx)));
-        session.update(cx, |s, cx| s.load_history(cx));
+        // Another account's pinned conversation is kept, never loaded.
+        let hidden = store::is_hidden(&session.read(cx).config, self.pinned_owner_ref());
+        if !hidden {
+            session.update(cx, |s, cx| s.load_history(cx));
+        }
         self.sessions.push(session.clone());
         session
     }
@@ -500,6 +504,7 @@ impl Fleet {
             demo: false,
             pinned: false,
             earlier: Vec::new(),
+            owner: None,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -558,6 +563,8 @@ impl Fleet {
         self.account = auth::account();
         self.reset_events();
         self.reset_embers();
+        // The new account's own pinned conversation, never the last one's.
+        self.switch_pinned(cx);
         // A different person may have signed in: their account, not the last one's.
         self.m365 = Default::default();
         // Names and Info on their way back were asked for by the previous account: dropped.
@@ -737,6 +744,7 @@ impl Fleet {
             demo: false,
             pinned: false,
             earlier: Vec::new(),
+            owner: None,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -790,7 +798,12 @@ impl Fleet {
         let configs: Vec<&SessionConfig> = self.sessions.iter().map(|s| &s.read(cx).config).collect();
         let mut groups: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
         let mut leads = Vec::new();
+        let owner = self.pinned_owner_ref();
         for (i, c) in configs.iter().enumerate() {
+            // Another account's pinned conversation isn't listed.
+            if store::is_hidden(c, owner) {
+                continue;
+            }
             match c.conversation.as_deref() {
                 Some(conv) => {
                     let members = groups.entry(conv).or_default();
@@ -1103,6 +1116,7 @@ impl Fleet {
             demo: false,
             pinned: false,
             earlier: Vec::new(),
+            owner: None,
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -2851,6 +2865,7 @@ fn quick_config(kagent_url: &str, agent: &str, cwd: &str, model: &str, mode: Per
         demo: false,
         pinned: false,
         earlier: Vec::new(),
+        owner: None,
     })
 }
 

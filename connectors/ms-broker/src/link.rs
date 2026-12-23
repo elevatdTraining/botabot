@@ -20,7 +20,8 @@
 //! `request_approval` call was waiting and so got the answer (then the app sends no message).
 //!
 //! An ember's cards for its sponsor are here too: `GET /link/ember/cards`, `POST
-//! /link/ember/cards/{id}/approve`, `/decline` and `/dismiss` (see [`crate::ember_cards`]).
+//! /link/ember/cards/{id}/approve`, `/decline` and `/dismiss`, and `GET /link/ember/mine` (see
+//! [`crate::ember_cards`]).
 //!
 //! Mail answers shown to the person instead of the assistant: `GET /link/shown?session=<id>` and
 //! `POST /link/shown/{id}/use` ("Use this": taints the session, then gives the text; see
@@ -68,6 +69,7 @@ pub fn link_router<S: LinkStore>(broker: Arc<Broker<S>>) -> Router {
         .route("/link/taint/confirm", post(taint_confirm::<S>))
         .route("/link/taint/summary", get(taint_summary::<S>))
         .route("/link/ember/cards", get(crate::ember_cards::list::<S>))
+        .route("/link/ember/mine", get(crate::ember_cards::mine::<S>))
         .route("/link/ember/cards/{id}/approve", post(crate::ember_cards::approve::<S>))
         .route("/link/ember/cards/{id}/decline", post(crate::ember_cards::decline::<S>))
         .route("/link/ember/cards/{id}/dismiss", post(crate::ember_cards::dismiss::<S>))

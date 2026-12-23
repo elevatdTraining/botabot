@@ -3414,8 +3414,11 @@ async fn hold_goes_on_sponsor_calendar_tentative() {
     assert_eq!(e["subject"], "Lunch⟨U+200B⟩ with Jamie");
     assert_eq!(e["start"], json!({"dateTime": "2026-12-24T12:00:00", "timeZone": "UTC"}));
     assert!(n.navi_tokens().contains(&calls[0].bearer));
-    // The hold is on the request's open card.
+    // The hold is on the request's open card, made just now.
     let card = n.card().await;
+    let made =
+        card.created.as_deref().map(|t| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339));
+    assert!(matches!(made, Some(Ok(_))), "{:?}", card.created);
     assert_eq!(card.hold_event_id.as_deref(), Some("events-0"));
     let times = card.hold.clone().map(|h| (h.start, h.end));
     assert_eq!(times, Some(("2026-12-24T12:00:00Z".into(), "2026-12-24T13:00:00Z".into())));
@@ -3570,6 +3573,7 @@ async fn cards_survive_a_restart() {
         state: CardState::Open,
         asked: true,
         thread: "conv-1".into(),
+        created: None,
     };
     first.put_card(&card).await.unwrap();
     drop(first);
@@ -4600,6 +4604,7 @@ impl NaviLab {
             state: CardState::Open,
             asked: true,
             thread: "conv-1".into(),
+            created: Some("2026-12-23T07:00:00Z".into()),
         };
         self.lab.broker.put_card(&card).await.unwrap();
     }
@@ -4701,6 +4706,31 @@ impl NaviLab {
 }
 
 #[tokio::test]
+async fn mine_names_the_callers_ember() {
+    let n = navi_lab().await;
+    let r = n.person_call(Some(SPONSOR_OID), "GET", "/link/ember/mine", None).await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!({"name": "navi"})));
+    // Anyone else has none.
+    let r = n.person_call(Some(JAMIE_OID), "GET", "/link/ember/mine", None).await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!({"name": null})));
+    // Only the person's own sign-in.
+    assert_eq!(n.person_call(None, "GET", "/link/ember/mine", None).await.status, StatusCode::UNAUTHORIZED);
+    let agents = signed_in_with(SPONSOR_OID, json!({"azp": NAVI_ID}));
+    let r = send(link_router(n.lab.broker.clone()), "GET", "/link/ember/mine", Some(&agents), String::new()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_old_card_reads_with_no_created() {
+    let old: Card = serde_json::from_value(json!({
+        "id": "c", "ember": "navi", "sponsor_oid": SPONSOR_OID, "request_id": "r", "summary": "",
+        "hold_event_id": null, "draft": null, "state": "open"
+    }))
+    .unwrap();
+    assert_eq!(old.created, None);
+}
+
+#[tokio::test]
 async fn only_sponsor_sees_cards() {
     let n = navi_lab().await.with_card(Channel::Mail).await;
     // A settled card isn't listed.
@@ -4715,6 +4745,7 @@ async fn only_sponsor_sees_cards() {
             "draft_text": "Thursday 12:00 works.",
             "draft_hash": hex::encode(Sha256::digest(b"Thursday 12:00 works.")),
             "hold": {"start": "2026-12-24T12:00:00Z", "end": "2026-12-24T13:00:00Z"}, "state": "open",
+            "created": "2026-12-23T07:00:00Z",
         }])
     );
     // Jamie (or anyone but the sponsor) sees none, and can't settle Sam's.

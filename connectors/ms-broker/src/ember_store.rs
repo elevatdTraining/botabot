@@ -148,6 +148,10 @@ pub struct Card {
     /// is Open, and makes no second one.
     #[serde(default)]
     pub thread: String,
+    /// When the card was made (RFC 3339, UTC): where the app places it among the sponsor's
+    /// messages. None: a card from before this was kept.
+    #[serde(default)]
+    pub created: Option<String>,
 }
 
 /// One lock per thread (`<ember>:<thread>`), held while a tool reads, changes and writes back the

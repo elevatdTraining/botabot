@@ -41,6 +41,8 @@ pub struct EmberCard {
     pub draft_hash: String,
     pub hold: Option<Hold>,
     pub state: String,
+    /// When the ember made it (RFC 3339), if the broker says.
+    pub created: Option<String>,
 }
 
 /// What the broker said to an approve or a decline.
@@ -87,6 +89,7 @@ pub fn parse_cards(v: &Value) -> Vec<EmberCard> {
                 draft_hash: s("draft_hash"),
                 hold,
                 state: s("state"),
+                created: c.get("created").and_then(Value::as_str).map(str::to_owned),
             })
         })
         .collect()
@@ -130,6 +133,23 @@ pub fn cards(kagent_url: &str) -> anyhow::Result<Vec<EmberCard>> {
         return Err(explain_status(status, &text));
     }
     Ok(parse_cards(&serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// The broker's `/link/ember/mine`: the person's ember's name, None when they have none.
+pub fn parse_mine(v: &Value) -> Option<String> {
+    v.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned)
+}
+
+/// Your ember's name (`GET /link/ember/mine`), None when you have none.
+pub fn mine(kagent_url: &str) -> anyhow::Result<Option<String>> {
+    let url = format!("{}/link/ember/mine", base_url(kagent_url));
+    let resp = with_auth(agent().get(&url), Some(&token()?)).call().with_context(|| format!("GET {url}"))?;
+    let status = resp.status();
+    let text = resp.into_body().read_to_string().unwrap_or_default();
+    if !status.is_success() {
+        return Err(explain_status(status, &text));
+    }
+    Ok(parse_mine(&serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
 /// Approves card `id`: sends its draft as `seen` (its `draft_hash`), or `text` instead.
@@ -196,6 +216,7 @@ pub fn demo_cards() -> Vec<EmberCard> {
             draft_hash: draft_hash(None),
             hold: Some(Hold { start: "2026-12-29T16:00:00Z".into(), end: "2026-12-29T16:30:00Z".into() }),
             state: "open".into(),
+            created: None,
         },
         EmberCard {
             id: "demo-chat".into(),
@@ -206,6 +227,7 @@ pub fn demo_cards() -> Vec<EmberCard> {
             draft_hash: draft_hash(Some(chat)),
             hold: None,
             state: "sending".into(),
+            created: None,
         },
     ]
 }
@@ -217,7 +239,8 @@ mod tests {
     const SAMPLE: &str = r#"[
       {"id": "card-1", "ember": "navi", "summary": "Dana asks to meet Tuesday about the Q1 plan", "channel": "mail",
        "draft_text": null, "draft_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-       "hold": {"start": "2026-12-29T16:00:00Z", "end": "2026-12-29T16:30:00Z"}, "state": "open"},
+       "hold": {"start": "2026-12-29T16:00:00Z", "end": "2026-12-29T16:30:00Z"}, "state": "open",
+       "created": "2026-12-23T07:00:00Z"},
       {"id": "card-2", "ember": "navi", "summary": "Lee asks if Friday works", "channel": "chat",
        "draft_text": "Friday works. 2pm?", "draft_hash": "ab12", "hold": null, "state": "open", "extra": 1},
       {"ember": "navi", "summary": "no id"}
@@ -238,13 +261,23 @@ mod tests {
                 draft_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
                 hold: Some(Hold { start: "2026-12-29T16:00:00Z".into(), end: "2026-12-29T16:30:00Z".into() }),
                 state: "open".into(),
+                created: Some("2026-12-23T07:00:00Z".into()),
             }
         );
+        assert_eq!(got[1].created, None);
         assert_eq!(got[1].channel, Channel::Chat);
         assert_eq!(got[1].draft_text.as_deref(), Some("Friday works. 2pm?"));
         assert_eq!(got[1].hold, None);
         assert!(parse_cards(&serde_json::json!({"error": "nope"})).is_empty());
         assert!(parse_cards(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn mine_is_the_ember_or_none() {
+        assert_eq!(parse_mine(&json!({"name": "navi"})).as_deref(), Some("navi"));
+        assert_eq!(parse_mine(&json!({"name": null})), None);
+        assert_eq!(parse_mine(&json!({"name": " "})), None);
+        assert_eq!(parse_mine(&Value::Null), None);
     }
 
     #[test]

@@ -4,7 +4,10 @@
 //!
 //! - `GET /link/ember/cards`: the caller's Open and Sending cards, each `{id, ember, summary,
 //!   channel, draft_text, draft_hash, hold: {start, end} | null, state}` (`state`: `open` or
-//!   `sending`). `draft_hash` is the lowercase sha256 hex of `draft_text` (of `""` when null).
+//!   `sending`), and `created` (RFC 3339, null for a card from before it was kept). `draft_hash`
+//!   is the lowercase sha256 hex of `draft_text` (of `""` when null).
+//! - `GET /link/ember/mine`: `{"name"}`, the caller's ember (the one whose `sponsor_oid` is
+//!   theirs), or `{"name": null}`. The app names the pinned conversation after it.
 //! - `POST /link/ember/cards/{id}/approve {seen, text?}`: `seen` is the card's `draft_hash` as
 //!   listed, required: if the ember rewrote the draft since, it's 409 `the draft changed since you
 //!   looked` and nothing is sent. `text` (Edit) replaces the draft first. A mail card whose text
@@ -139,7 +142,23 @@ fn view(card: &Card, channel: Option<Channel>) -> Value {
         "draft_hash": draft_hash(card),
         "hold": card.hold.as_ref().map(|h| json!({"start": h.start, "end": h.end})),
         "state": card.state,
+        "created": card.created,
     })
+}
+
+/// `GET /link/ember/mine`: the caller's ember's name, or null.
+pub(crate) async fn mine<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {
+    let who = match crate::link::person(&b, &headers).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let name = b
+        .config()
+        .embers
+        .iter()
+        .find(|e| !e.sponsor_oid.is_empty() && e.sponsor_oid == who.oid)
+        .map(|e| e.name.clone());
+    axum::Json(json!({ "name": name })).into_response()
 }
 
 pub(crate) async fn list<S: LinkStore>(State(b): State<Arc<Broker<S>>>, headers: HeaderMap) -> Response {

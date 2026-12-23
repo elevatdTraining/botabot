@@ -119,6 +119,10 @@ pub struct SessionConfig {
     /// Start fresh so their messages still show above the divider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<String>,
+    /// Whose pinned conversation this is (the account's Entra oid; None where sign-in isn't set
+    /// up). Each account has its own; another's is never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// The local chart demo (`BOTABOT_CHART_DEMO=1`): made-up data, never saved to fleet.json.
     #[serde(skip)]
     pub demo: bool,

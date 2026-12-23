@@ -411,6 +411,9 @@ pub struct Session {
     charts_loading: std::collections::HashSet<String>,
     /// Failed loads per child conversation, since the last that worked or the last reload.
     charts_failed: std::collections::HashMap<String, u32>,
+    /// Bumped when the transcript is dropped (a reload, an account switch): a history load
+    /// started before lands nowhere.
+    history_gen: u64,
 }
 
 /// Questions left open in a session that's over (started fresh): closed.
@@ -479,6 +482,7 @@ impl Session {
             _retry: None,
             charts_loading: Default::default(),
             charts_failed: Default::default(),
+            history_gen: 0,
         }
     }
 
@@ -490,6 +494,7 @@ impl Session {
         }
         self.transcript.clear();
         self.times.clear();
+        self.history_gen += 1;
         // Charts that couldn't be loaded are tried afresh.
         self.charts_failed.clear();
         self.load_history(cx);
@@ -509,6 +514,7 @@ impl Session {
             return;
         }
         let config = self.config.clone();
+        let generation = self.history_gen;
         cx.spawn(async move |this, cx| {
             let (entries, source) = cx
                 .background_executor()
@@ -552,6 +558,10 @@ impl Session {
                 return;
             }
             let _ = this.update(cx, |s, cx| {
+                // Dropped since (an account switch, a reload): this load is for what was.
+                if s.history_gen != generation {
+                    return;
+                }
                 let count = entries.iter().filter(|(_, e)| !matches!(e, Entry::Fresh)).count();
                 let last = entries.last().map(|(t, _)| *t).unwrap_or(SystemTime::UNIX_EPOCH);
                 let (mut times, mut merged): (Vec<SystemTime>, Vec<Entry>) = entries.into_iter().unzip();
@@ -591,6 +601,21 @@ impl Session {
         }
         self.push(Entry::Fresh, cx);
         cx.emit(ConfigChanged);
+    }
+
+    /// Another account signed in: this (their pinned) conversation is stopped and its messages
+    /// dropped from memory. They're loaded afresh when its account is back.
+    pub fn forget_history(&mut self, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self._pump = None;
+        self.transcript.clear();
+        self.times.clear();
+        self.inflight = 0;
+        self.auto = None;
+        self._retry = None;
+        self.unread = false;
+        self.history_gen += 1;
+        cx.notify();
     }
 
     /// The embers demo's Use this: the message is shown as the person's, and never sent.

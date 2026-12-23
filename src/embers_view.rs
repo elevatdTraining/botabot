@@ -61,8 +61,9 @@ pub struct Embers {
     settled: Vec<(SystemTime, String)>,
     /// The broker needs your Microsoft 365 connected to send mail for you.
     needs_link: bool,
-    /// Mail answers shown in the pinned conversation's sessions (earlier ones included).
-    shown: Vec<ShownBlock>,
+    /// Mail answers shown in the pinned conversation's sessions (earlier ones included), by
+    /// session, oldest session first. An earlier session's are asked once.
+    shown: Vec<(String, Vec<ShownBlock>)>,
     shown_error: Option<String>,
     /// Use this, on its way / done.
     using: HashSet<String>,
@@ -92,7 +93,8 @@ impl Embers {
     /// Card `id` is settled: off the list, with `what` said where it was.
     fn settle(&mut self, id: &str, what: String) {
         self.notes.remove(id);
-        let at = self.first_seen.get(id).copied().unwrap_or_else(SystemTime::now);
+        let seen = self.first_seen.get(id).copied();
+        let at = self.list.iter().find(|c| c.id == id).and_then(|c| card_time(c, seen)).or(seen).unwrap_or_else(SystemTime::now);
         self.settled.push((at, what));
         let list = self.list.iter().filter(|c| c.id != id).cloned().collect();
         self.set(list);
@@ -113,6 +115,28 @@ fn ember_name(raw: &str) -> String {
 /// one (the name stays as it is).
 pub fn pinned_name(cards: &[EmberCard]) -> Option<String> {
     cards.iter().map(|c| one_line(&c.ember, 40)).find(|e| !e.trim().is_empty()).map(|e| ember_name(&e))
+}
+
+/// The pinned conversation's name: the broker's word on the person's ember (`/link/ember/mine`:
+/// their ember's name, or "Assistant" when they have none); when it couldn't be asked, from
+/// their cards ([`pinned_name`]). None: leave it as it is.
+pub fn pinned_title(mine: Option<Option<&str>>, cards: &[EmberCard]) -> Option<String> {
+    match mine {
+        Some(Some(name)) => Some(ember_name(name)),
+        Some(None) => Some(store::PINNED_NAME.to_owned()),
+        None => pinned_name(cards),
+    }
+}
+
+/// RFC 3339 as a time; None when it can't be read (or is before 1970).
+fn rfc3339(t: &str) -> Option<SystemTime> {
+    let ts = t.trim().parse::<jiff::Timestamp>().ok()?;
+    u64::try_from(ts.as_millisecond()).ok().map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+/// Where a card sits: when the ember made it, if the broker says, else when it was first listed.
+pub fn card_time(card: &EmberCard, first_seen: Option<SystemTime>) -> Option<SystemTime> {
+    card.created.as_deref().and_then(rfc3339).or(first_seen)
 }
 
 /// The draft as shown: its own lines, anything invisible or look-alike named (`⟨U+…⟩`).
@@ -172,6 +196,12 @@ pub fn use_this(block_session: &str, current: Option<&str>, text: &str) -> Optio
     can_use(block_session, current).then(|| format!("{FROM_MY_MAIL}\n\n{text}"))
 }
 
+/// The sessions whose mail answers to ask for: the current one every time, an earlier one (from
+/// before Start fresh: nothing new is shown there) only until its answers have been read once.
+pub fn shown_to_ask(sessions: &[String], current: Option<&str>, have: &[(String, Vec<ShownBlock>)]) -> Vec<String> {
+    sessions.iter().filter(|s| current == Some(s.as_str()) || !have.iter().any(|(h, _)| h == *s)).cloned().collect()
+}
+
 /// Where an inline item goes among the conversation's entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -205,8 +235,7 @@ pub fn block_time(block: &ShownBlock, results: &[(SystemTime, String)]) -> Optio
     {
         return Some(*at);
     }
-    let ts = block.created.trim().parse::<jiff::Timestamp>().ok()?;
-    u64::try_from(ts.as_millisecond()).ok().map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms))
+    rfc3339(&block.created)
 }
 
 impl Fleet {
@@ -214,10 +243,42 @@ impl Fleet {
         self.form.kagent_url.read(cx).value().trim().to_owned()
     }
 
-    /// The pinned conversation (in the demo, the demo's).
+    /// Whose pinned conversation shows ([`store::PinnedOwner`]).
+    pub(super) fn pinned_owner_ref(&self) -> store::PinnedOwner<'_> {
+        if !self.auth_configured {
+            Some(None)
+        } else {
+            self.account.as_ref().map(|a| Some(a.object_id.as_str()))
+        }
+    }
+
+    /// The signed-in account's pinned conversation (in the demo, the demo's).
     pub(super) fn pinned_ix(&self, cx: &gpui::App) -> Option<usize> {
-        let pinned = |demo: bool| self.sessions.iter().position(|s| s.read(cx).config.pinned && s.read(cx).config.demo == demo);
-        if demo() { pinned(true) } else { pinned(false) }
+        if demo() {
+            return self.sessions.iter().position(|s| s.read(cx).config.pinned && s.read(cx).config.demo);
+        }
+        store::pinned_for(self.sessions.iter().map(|s| &s.read(cx).config), self.pinned_owner_ref())
+    }
+
+    /// The account changed: every other account's pinned conversation is stopped and dropped
+    /// from memory (its transcript, history and name stay theirs), the new account's own is loaded
+    /// afresh, as them. Nothing of another's stays selected.
+    pub(super) fn switch_pinned(&mut self, cx: &mut Context<Self>) {
+        for session in self.sessions.clone() {
+            let config = &session.read(cx).config;
+            if !config.pinned || config.demo {
+                continue;
+            }
+            if store::is_hidden(config, self.pinned_owner_ref()) {
+                session.update(cx, |s, cx| s.forget_history(cx));
+            } else {
+                session.update(cx, |s, cx| s.reload_history(cx));
+            }
+        }
+        let hidden = self.selected.and_then(|i| self.sessions.get(i)).is_some_and(|s| store::is_hidden(&s.read(cx).config, self.pinned_owner_ref()));
+        if hidden {
+            self.selected = self.leads(cx).first().copied();
+        }
     }
 
     /// The pinned conversation is what's showing.
@@ -237,7 +298,8 @@ impl Fleet {
             }
             return;
         }
-        if self.pinned_ix(cx).is_some() || (self.auth_configured && self.account.is_none()) {
+        let Some(owner) = self.pinned_owner_ref().map(|o| o.map(str::to_owned)) else { return };
+        if self.pinned_ix(cx).is_some() {
             return;
         }
         let url = self.embers_url(cx);
@@ -245,7 +307,7 @@ impl Fleet {
             return;
         }
         let cwd = self.form.cwd.read(cx).value().trim().to_owned();
-        self.add_session(store::pinned_config(&url, &cwd), cx);
+        self.add_session(store::pinned_config(&url, &cwd, owner.as_deref()), cx);
         self.save(cx);
     }
 
@@ -293,7 +355,7 @@ impl Fleet {
         self.embers.first_seen.insert(cards[0].id.clone(), ago(120));
         self.embers.first_seen.insert(cards[1].id.clone(), ago(60));
         self.embers.set(cards);
-        self.embers.shown = vec![shown::demo_block(DEMO_SESSION, "")];
+        self.embers.shown = vec![(DEMO_SESSION.to_owned(), vec![shown::demo_block(DEMO_SESSION, "")])];
     }
 
     /// Asks the broker for your cards (and names the pinned conversation after your ember). A
@@ -305,16 +367,21 @@ impl Fleet {
         let url = self.embers_url(cx);
         let epoch = auth::account_epoch();
         self.embers._task = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { embers::cards(&url) }).await;
+            let (result, mine) =
+                cx.background_executor().spawn(async move { (embers::cards(&url), embers::mine(&url)) }).await;
             let _ = this.update(cx, |this, cx| {
                 // Another person signed in meanwhile: this answer was for the last one.
                 if auth::account_epoch() != epoch {
                     return;
                 }
+                if let Err(e) = &mine {
+                    log::info!("embers: your ember's name: {e:#}");
+                }
                 match result {
                     Ok(list) => {
                         this.embers.error = None;
-                        if let (Some(name), Some(ix)) = (pinned_name(&list), this.pinned_ix(cx))
+                        let mine = mine.ok();
+                        if let (Some(name), Some(ix)) = (pinned_title(mine.as_ref().map(|m| m.as_deref()), &list), this.pinned_ix(cx))
                             && this.sessions[ix].read(cx).config.name != name
                         {
                             this.sessions[ix].update(cx, |s, _| s.config.name = name);
@@ -340,37 +407,40 @@ impl Fleet {
         }
         let Some(ix) = self.pinned_ix(cx) else { return };
         let config = &self.sessions[ix].read(cx).config;
-        let sessions: Vec<String> = config.earlier.iter().cloned().chain(config.resume.clone()).filter(|s| !s.is_empty()).collect();
-        if sessions.is_empty() {
+        let order: Vec<String> = config.earlier.iter().cloned().chain(config.resume.clone()).filter(|s| !s.is_empty()).collect();
+        let ask = shown_to_ask(&order, config.resume.as_deref(), &self.embers.shown);
+        if ask.is_empty() {
             return;
         }
         let url = config.kagent_url.clone();
         let epoch = auth::account_epoch();
         self.embers._shown_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
+            // Each session on its own: one that fails is skipped (and asked again next time).
+            let results = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut all = Vec::new();
-                    for s in &sessions {
-                        all.extend(shown::list(&url, s)?);
-                    }
-                    anyhow::Ok(all)
-                })
+                .spawn(async move { ask.into_iter().map(|s| (shown::list(&url, &s), s)).collect::<Vec<_>>() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if auth::account_epoch() != epoch {
                     return;
                 }
-                match result {
-                    Ok(list) => {
-                        this.embers.shown_error = None;
-                        this.embers.shown = list;
-                    }
-                    Err(e) => {
-                        log::info!("shown answers: {e:#}");
-                        this.embers.shown_error = Some(format!("{e:#}"));
+                let mut failed = None;
+                for (result, session) in results {
+                    match result {
+                        Ok(list) => match this.embers.shown.iter_mut().find(|(s, _)| *s == session) {
+                            Some((_, blocks)) => *blocks = list,
+                            None => this.embers.shown.push((session, list)),
+                        },
+                        Err(e) => {
+                            log::info!("shown answers for {session}: {e:#}");
+                            failed = Some(format!("{e:#}"));
+                        }
                     }
                 }
+                // The pinned conversation's sessions in their own order (oldest first).
+                this.embers.shown.retain(|(s, _)| order.contains(s));
+                this.embers.shown.sort_by_key(|(s, _)| order.iter().position(|o| o == s));
+                this.embers.shown_error = failed;
                 cx.notify();
             });
         }));
@@ -515,9 +585,12 @@ impl Fleet {
                         this.check_embers(cx);
                     }
                     Ok(Reply::MaybeSent) => {
-                        // The card comes back as Sending, with Dismiss.
+                        // Shown as Sending at once (its own line says it may have gone, with
+                        // Dismiss), and the broker's list is asked again.
                         e.editing.remove(&card.id);
-                        e.notes.insert(card.id.clone(), format!("{MAYBE_SENT_LINE}."));
+                        if let Some(c) = e.list.iter_mut().find(|c| c.id == card.id) {
+                            c.state = "sending".into();
+                        }
                         this.check_embers(cx);
                     }
                     Ok(Reply::Refused(why)) => {
@@ -667,13 +740,13 @@ impl Fleet {
         let tz = jiff::tz::TimeZone::system();
         let mut out: Vec<(SystemTime, AnyElement)> = Vec::new();
         for card in &self.embers.list {
-            let at = self.embers.first_seen.get(&card.id).copied().unwrap_or(now);
+            let at = card_time(card, self.embers.first_seen.get(&card.id).copied()).unwrap_or(now);
             out.push((at, self.render_ember_card(card, &tz, cx)));
         }
         for (at, line) in &self.embers.settled {
             out.push((*at, div().text_xs().text_color(theme::green()).child(SharedString::from(line.clone())).into_any_element()));
         }
-        for block in &self.embers.shown {
+        for block in self.embers.shown.iter().flat_map(|(_, b)| b) {
             let at = block_time(block, &results).unwrap_or(now);
             out.push((at, self.render_shown_block(block, current.as_deref(), cx)));
         }
@@ -901,9 +974,35 @@ mod tests {
 
     #[test]
     fn pinned_is_named_after_the_ember() {
+        // The broker's word first; the cards only when it couldn't be asked.
+        assert_eq!(pinned_title(Some(Some("navi")), &[]).as_deref(), Some("Navi"));
+        assert_eq!(pinned_title(Some(None), &[card(None)]).as_deref(), Some("Assistant"));
+        assert_eq!(pinned_title(None, &[card(None)]).as_deref(), Some("Navi"));
+        assert_eq!(pinned_title(None, &[]), None);
         assert_eq!(pinned_name(&[card(None)]).as_deref(), Some("Navi"));
         assert_eq!(pinned_name(&[]), None);
         assert_eq!(pinned_name(&[EmberCard { ember: " ".into(), ..card(None) }]), None);
+    }
+
+    #[test]
+    fn a_card_sits_when_it_was_made() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let made = EmberCard { created: Some("1970-01-01T00:01:40Z".into()), ..card(None) };
+        assert_eq!(card_time(&made, Some(t(500))), Some(t(100)));
+        // Not said (an older card), or unreadable: when it was first listed.
+        assert_eq!(card_time(&card(None), Some(t(500))), Some(t(500)));
+        assert_eq!(card_time(&EmberCard { created: Some("soon".into()), ..card(None) }, Some(t(500))), Some(t(500)));
+    }
+
+    #[test]
+    fn earlier_sessions_answers_are_asked_once() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sessions = ids(&["ctx-1", "ctx-2", "ctx-3"]);
+        // Nothing read yet: all of them.
+        assert_eq!(shown_to_ask(&sessions, Some("ctx-3"), &[]), sessions);
+        // ctx-1 read, ctx-2 failed last time: ctx-2 again, and the current one always.
+        let have = vec![("ctx-1".to_owned(), vec![]), ("ctx-3".to_owned(), vec![])];
+        assert_eq!(shown_to_ask(&sessions, Some("ctx-3"), &have), ids(&["ctx-2", "ctx-3"]));
     }
 
     #[test]

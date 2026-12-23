@@ -568,6 +568,7 @@ impl<S: LinkStore> Call<'_, S> {
             asked: false,
             state: CardState::Open,
             thread: self.request.thread.clone(),
+            created: Some(crate::shown::rfc3339_now()),
         }))
     }
 
