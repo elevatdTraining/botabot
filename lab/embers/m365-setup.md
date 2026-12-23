@@ -53,6 +53,6 @@ record the answer in the ledger.
 lab/embers/ember-check.sh setup
 ```
 
-It reads only, using your `az` sign-in. Expected: every line `ok` (the Inbox line may say
+It reads only, using your `az` sign-in. The calendar check needs `Calendars.Read` on the az token; if it says 403, run `az login --scope https://graph.microsoft.com/Calendars.Read` and retry. Expected: every line `ok` (the Inbox line may say
 `skipped` until `ms-broker ember-check` has an inbox probe). Graph cannot read the Exchange or Teams
 settings above, so the script prints them as a reminder: confirm them yourself.
